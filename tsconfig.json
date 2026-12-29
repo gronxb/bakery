@@ -6,6 +6,7 @@
     "allowImportingTsExtensions": true,
     "erasableSyntaxOnly": true,
     "jsx": "react-jsx",
+    "jsxImportSource": "@bake-native/react",
     "types": ["node", "react"],
     "skipLibCheck": true,
     "noEmit": true

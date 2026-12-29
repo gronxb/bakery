@@ -1,5 +1,5 @@
 import React, { memo, useState, useRef, useEffect } from 'react'
-import { View as V, Text as T, Pressable, TextInput } from '@bake-native/react'
+import { type ViewRef } from '@bake-native/react'
 import { measureText } from '@bake-native/core'
 import { openLink, copyText, ios } from './mobile'
 import { Action } from './Workspace'
@@ -7,7 +7,7 @@ import { textLines, offsetAt } from './selection.ts'
 
 type Run = { text: string; style?: string; href?: string }
 type MarkdownBlock = { kind: string; quote?: boolean; depth?: number; bullet?: string; runs?: Run[]; cells?: Run[][]; text?: string; lang?: string; header?: boolean }
-type Entry = { ref: React.RefObject<React.ComponentRef<typeof V>>; text: string; kind: string }
+type Entry = { ref: React.RefObject<ViewRef>; text: string; kind: string }
 
 function Selectable({ selection, text, kind, children }) {
   const ref = useRef(null)
@@ -18,10 +18,10 @@ function Selectable({ selection, text, kind, children }) {
     return () => selection.current.delete(entry)
   }, [selection, text, kind])
   return (
-    <V ref={ref} className="selectable">
+    <view ref={ref} className="relative cursor-text">
       {children}
-      {ios && <TextInput multiline readOnly value={text} className={'touchSelection ' + kind} />}
-    </V>
+      {ios && <input multiline readOnly value={text} className={'touchSelection ' + kind} />}
+    </view>
   )
 }
 
@@ -132,68 +132,68 @@ function Runs({ runs, heading, selection }) {
       kind={heading ? 'mdHeading' : 'prose'}
       text={runs.map((r) => r.text).join('')}
     >
-      <T className={heading ? 'mdHeading' : 'prose'}>
+      <text className={heading ? 'mdHeading' : 'prose'}>
         {runs.map((r, i) =>
           r.style ? (
-            <T key={i} className={'md-' + r.style}>
+            <text key={i} className={'md-' + r.style}>
               {r.text}
-            </T>
+            </text>
           ) : (
             r.text
           ),
         )}
-      </T>
+      </text>
     </Selectable>
   )
 }
 const Block = memo(function Block({ block: b, selection }: {block: MarkdownBlock; selection: React.RefObject<Set<Entry>>}) {
-  if (b.kind === 'rule') return <V className="rule" />
+  if (b.kind === 'rule') return <view className="rule" />
   const links = (b.runs || b.cells?.flat() || []).filter((r) => r.href)
   return (
-    <V className={'mdBlock ' + (b.quote ? 'quote' : '') + (b.depth > 1 ? ' nested' : '')}>
-      {!!b.bullet && <T className="bullet">{b.bullet}</T>}
-      <V className="grow">
+    <view className={'flex-row items-start ' + (b.quote ? 'quote ' : '') + (b.depth > 1 ? 'pl-5' : b.quote ? 'pl-2.5' : '')}>
+      {!!b.bullet && <text className="w-6 text-[#656875]">{b.bullet}</text>}
+      <view className="flex-1 min-h-0 min-w-0">
         {b.kind === 'code' ? (
-          <V className="codeBox">
-            {!!b.lang && <T className="muted">{b.lang}</T>}
+          <view className="codeBox">
+            {!!b.lang && <text className="text-xs text-muted">{b.lang}</text>}
             <Selectable selection={selection} kind="md-code" text={b.text}>
-              <T className="md-code">{b.text}</T>
+              <text className="md-code">{b.text}</text>
             </Selectable>
-          </V>
+          </view>
         ) : b.cells ? (
-          <V className={'mdBlock ' + (b.header ? 'tableHead' : '')}>
+          <view className={'flex-row items-start ' + (b.header ? 'tableHead' : '')}>
             {b.cells.map((runs, i) => (
-              <V key={i} className="grow cell">
+              <view key={i} className="flex-1 min-h-0 min-w-0 cell">
                 <Runs selection={selection} runs={runs} heading={b.header} />
-              </V>
+              </view>
             ))}
-          </V>
+          </view>
         ) : (
           <Runs selection={selection} runs={b.runs} heading={b.kind === 'heading'} />
         )}
         {links.map((l, i) => (
-          <Pressable key={i} onPress={() => openLink(l.href)}>
-            <T className="md-link" numberOfLines={1}>
+          <pressable key={i} onPress={() => openLink(l.href)}>
+            <text className="md-link" numberOfLines={1}>
               ↗ {l.href}
-            </T>
-          </Pressable>
+            </text>
+          </pressable>
         ))}
-      </V>
-    </V>
+      </view>
+    </view>
   )
 })
 export const Markdown = memo(function Markdown({ blocks }: {blocks: MarkdownBlock[]}) {
   const { entries, events, marks } = useSelection(blocks)
   const [count, more] = useState(60)
   return (
-    <V className="markdown" {...events}>
+    <view className="relative gap-[7px]" {...events}>
       {blocks.slice(0, count).map((b, i) => (
         <Block key={i} block={b} selection={entries} />
       ))}
       {marks.map((style, i) => (
-        <V key={'mark' + i} className="highlight" style={style} />
+        <view key={'mark' + i} className="highlight" style={style} />
       ))}
       {blocks.length > count && <Action on={() => more(count + 60)}>Show more</Action>}
-    </V>
+    </view>
   )
 })

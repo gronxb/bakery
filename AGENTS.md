@@ -11,6 +11,10 @@ Bakery is an agent-first project manager. Its job is to help many independent wo
 - Expose shared behavior through the same typed domain and portable stdio MCP. Keep the UI responsive from SQLite, preserve positions while syncing and render useful errors. Never put tokens, private paths or task contents in public artifacts.
 - Default to inspection. Separate planning, claiming, paid dispatch and publishing. Require explicit authority for each scope, protect unrelated labels, and make retries safe. Never run two merge writers for a repository.
 
+## Native UI
+
+Use Tailwind utilities and BakeNative's lowercase JSX tags such as `<view>`, `<text>` and `<pressable>`. Keep the full component name for APIs without an intrinsic tag, such as `SafeAreaView`. Avoid aliases like `View as V`.
+
 ## Required philosophy review for every feature
 
 The owner explicitly requests a separate, read-only philosophy-review subagent for each feature. This standing request is limited to review. Do not delegate implementation or recursively review a review. A later explicit user instruction to skip delegation takes precedence.

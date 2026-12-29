@@ -1,3 +1,31 @@
+@import 'tailwindcss/utilities.css' source(none);
+@source './*.tsx';
+/* These are local identifiers in TSX, not utility classes. */
+@source not inline("visible block ring filter");
+
+/* Native views use a four-point grid and provide their own element defaults. */
+@theme inline {
+  --spacing: 4px;
+  --font-mono: Geist Mono;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --text-xs: 12px;
+  --text-sm: 14px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-2xl: 16px;
+  --color-white: #fff;
+  --color-ink: #19191b;
+  --color-paper: #f3f0ed;
+  --color-muted: #747582;
+  --color-heading: #555965;
+  --color-card: #f7f8fb;
+  --color-selected: #f0f1fc;
+  --color-chosen: #e9eaee;
+  --color-danger: #ac2825;
+  --color-pending: #a96212;
+}
+
 body {
   margin: 0;
 }
@@ -8,50 +36,13 @@ body {
   color: #22232a;
   font-family: Geist;
   font-size: 13px;
-}
-.app,
-.line,
-.content {
   flex-direction: row;
-}
-.line {
-  align-items: center;
-  gap: 8px;
-}
-.grow,
-.content {
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
-}
-.title {
-  font-size: 16px;
-  font-weight: 600;
-}
-.muted,
-.notice,
-.id {
-  color: #747582;
-  font-size: 12px;
-}
-.id {
-  font-family: Geist Mono;
-  width: 52px;
 }
 .detail {
   flex-shrink: 0;
   max-width: 54%;
   width: 510px;
   border-left: 1px solid #e8e8ee;
-}
-.panel {
-  padding: 14px;
-  gap: 10px;
-}
-.heading {
-  font-weight: 600;
-  color: #555965;
-  margin-top: 10px;
 }
 @keyframes enter {
   from {
@@ -70,22 +61,11 @@ body {
   border-right: 1px solid #e7e8eb;
   gap: 2px;
 }
-.workspace {
-  padding: 6px 8px 0;
-}
-.account {
-  color: #858791;
-  font-size: 12px;
-  padding-left: 32px;
-}
 .caption,
 .footer {
   font-size: 12px;
   color: #888994;
   padding: 18px 9px 5px;
-}
-.subject {
-  font-weight: 500;
 }
 .action,
 .repoRow,
@@ -96,9 +76,6 @@ body {
   padding: 6px 8px;
   border-radius: 6px;
   min-height: 30px;
-}
-.chosen {
-  background-color: #e9eaee;
 }
 .action:hover,
 .repoRow:hover,
@@ -127,20 +104,6 @@ body {
 .row {
   height: 39px;
   gap: 12px;
-}
-.selected {
-  background-color: #f0f1fc;
-}
-.date {
-  font-size: 12px;
-  color: #858690;
-}
-.avatar {
-  border-radius: 9px;
-  background-color: #ebeafc;
-  color: #5652ac;
-  padding: 2px 5px;
-  font-size: 11px;
 }
 .picker {
   width: 76%;
@@ -174,33 +137,9 @@ body {
   height: 30px;
 }
 .notice {
+  font-size: 12px;
   padding: 12px 20px;
   color: #70717d;
-}
-.card {
-  padding: 8px;
-  background-color: #f7f8fb;
-  gap: 5px;
-  border-radius: 6px;
-}
-.editor {
-  gap: 8px;
-}
-.pending {
-  font-size: 11px;
-  color: #a96212;
-}
-.markdown {
-  position: relative;
-  gap: 7px;
-}
-.mdBlock {
-  flex-direction: row;
-  align-items: flex-start;
-}
-.bullet {
-  width: 24px;
-  color: #656875;
 }
 .prose,
 .mdHeading {
@@ -229,18 +168,17 @@ body {
   line-height: 18px;
   color: #404351;
 }
-.codeBox,
 .tableHead {
   background-color: #f6f7f9;
 }
 .codeBox {
-  padding: 10px;
-  border-radius: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background-color: #f4f4f6;
   gap: 6px;
 }
 .quote {
   border-left: 3px solid #dadee5;
-  padding-left: 10px;
 }
 .rule,
 .cell {
@@ -253,9 +191,6 @@ body {
   border-top: 1px solid #e5e7ed;
   padding-top: 10px;
 }
-.nested {
-  padding-left: 20px;
-}
 .phone {
   flex: 1;
   width: 100%;
@@ -264,35 +199,6 @@ body {
   color: #22232a;
   font-family: Geist;
   font-size: 14px;
-}
-.phoneBar {
-  padding: 5px 8px;
-}
-.mobilePicker {
-  padding: 16px;
-  gap: 14px;
-  flex: 1;
-  min-height: 0;
-}
-.phoneSearch {
-  margin: 3px 12px 9px;
-}
-.metadata {
-  min-height: 30px;
-}
-.corner {
-  position: absolute;
-  left: 18px;
-  bottom: 18px;
-}
-.loadingBody {
-  height: 90px;
-  align-items: center;
-  justify-content: center;
-}
-.selectable {
-  position: relative;
-  cursor: text;
 }
 .highlight {
   position: absolute;
@@ -321,42 +227,6 @@ body {
   border: 1px solid #f3bfbb;
   border-radius: 9px;
 }
-.errorText {
-  color: #ac2825;
-  font-size: 13px;
-}
-.welcome {
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-.signIn {
-  width: 100%;
-  max-width: 314px;
-  gap: 12px;
-}
-.wordmark {
-  margin-bottom: 26px;
-  gap: 11px;
-}
-.appMark {
-  background-color: #19191b;
-  border-radius: 9px;
-}
-.brand {
-  font-size: 21px;
-  font-weight: 600;
-}
-.welcomeTitle {
-  font-size: 26px;
-  font-weight: 600;
-}
-.welcomeText {
-  font-size: 14px;
-  line-height: 21px;
-  color: #6b6b73;
-  margin-bottom: 12px;
-}
 .githubLogin {
   justify-content: center;
   height: 44px;
@@ -367,41 +237,11 @@ body {
 .githubLogin:hover {
   background-color: #353539;
 }
-.loginText {
-  font-size: 14px;
-  color: white;
-  font-weight: 600;
-}
-.artPanel {
-  flex: 1;
-  min-width: 0;
-  align-items: center;
-  justify-content: center;
-  background-color: #f3f0ed;
-  margin: 12px;
-  border-radius: 16px;
-  overflow: hidden;
-}
-.codeBox {
-  border-radius: 8px;
-  padding: 10px 12px;
-  background-color: #f4f4f6;
-}
-.deviceCode {
-  font-family: Geist Mono;
-  font-size: 19px;
-  font-weight: 600;
-}
-.setupActions {
-  flex-wrap: wrap;
-}
+
 .priorityBar {
   padding: 0 14px;
   height: 40px;
   border-bottom: 1px solid #eeeff2;
-}
-.priorityTargets {
-  flex-direction: row;
 }
 .target {
   width: 44px;
@@ -421,9 +261,6 @@ body {
 .priorityFlag:hover, .target:hover {
   background-color: #e5e6ed;
 }
-.loginForm {
-  min-height: 122px;
-}
 .accountError {
   position: absolute;
   top: 100%;
@@ -434,22 +271,4 @@ body {
   background-color: #fff2f1;
   padding: 8px;
   border-radius: 7px;
-}
-.mission {
-  max-width: 338px;
-  width: 88%;
-  align-items: center;
-}
-.missionTitle {
-  font-size: 27px;
-  font-weight: 600;
-  color: #241e1b;
-  text-align: center;
-}
-.missionText {
-  text-align: center;
-  margin-top: 12px;
-  color: #68605b;
-  font-size: 14px;
-  line-height: 21px;
 }

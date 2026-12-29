@@ -1,16 +1,15 @@
 import React, { useState } from 'react'
-import { View as V, Text as T, Pressable, ScrollView, ActivityIndicator } from '@bake-native/react'
 import { ios, desktopRequest, copyText } from './mobile'
 import { Icon } from './Icon'
 
 export function Action({ icon, children, on, label, active = false }: { icon?: string; children?: React.ReactNode; on: () => void; label?: string; active?: boolean }) {
   return (
-    <Pressable accessibilityLabel={label || (!children ? icon : undefined)} onPress={on}>
-      <V className={'line action ' + (active ? 'chosen' : '')}>
+    <pressable accessibilityLabel={label || (!children ? icon : undefined)} onPress={on}>
+      <view className={'flex-row items-center gap-2 action ' + (active ? 'bg-chosen' : '')}>
         {icon && <Icon name={icon} />}
-        {children && <T>{children}</T>}
-      </V>
-    </Pressable>
+        {children && <text>{children}</text>}
+      </view>
+    </pressable>
   )
 }
 
@@ -34,22 +33,22 @@ export function Picker({ repos, input, type, open, cancel, account, login }) {
   }
   const matches = repos.filter((r) => r.toLowerCase().includes(input.trim().toLowerCase()))
   return (
-    <V className={ios ? 'mobilePicker' : 'picker'}>
-      <V className="line">
+    <view className={ios ? 'flex-1 min-h-0 gap-3.5 p-4' : 'picker'}>
+      <view className="flex-row items-center gap-2">
         <Icon name="repo" />
-        <T className="grow title">Open repository</T>
+        <text className="flex-1 min-h-0 min-w-0 text-[16px] font-semibold">Open repository</text>
         {cancel && <Action icon="close" on={cancel} />}
-      </V>
-      {!ios && <V className="line setupActions">
+      </view>
+      {!ios && <view className="flex-row items-center gap-2 flex-wrap">
         <Action on={configure}>{setup}</Action>
         <Action on={install}>{skill}</Action>
-      </V>}
-      {skill==='Skill installed' && <T className="muted">Start a new Codex session to use bakery-swarm.</T>}
+      </view>}
+      {skill==='Skill installed' && <text className="text-xs text-muted">Start a new Codex session to use bakery-swarm.</text>}
       {login}
-      <V className="line field">
+      <view className="flex-row items-center gap-2 field">
         <Icon name="search" />
         <input
-          className="input grow"
+          className="input flex-1 min-h-0 min-w-0"
           placeholder={!account.id ? 'Public owner/repo' : 'Search or paste owner/repo'}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && input.includes('/')) open(input.trim())
@@ -62,72 +61,72 @@ export function Picker({ repos, input, type, open, cancel, account, login }) {
             Open
           </Action>
         )}
-      </V>
-      <T className="muted">
+      </view>
+      <text className="text-xs text-muted">
         {account.id
           ? 'GitHub App repositories'
           : ios
             ? 'Public repositories · Recent'
             : 'Enter a public repository to get started'}
-      </T>
-      <ScrollView className="grow">
+      </text>
+      <scroll-view className="flex-1 min-h-0 min-w-0">
         {matches.map((r) => (
-          <Pressable key={r} onPress={() => open(r)}>
-            <V className="line repoRow">
+          <pressable key={r} onPress={() => open(r)}>
+            <view className="flex-row items-center gap-2 repoRow">
               <Icon name="repo" />
-              <T className="muted">{r.split('/')[0]} /</T>
-              <T className="subject">{r.split('/')[1]}</T>
-            </V>
-          </Pressable>
+              <text className="text-xs text-muted">{r.split('/')[0]} /</text>
+              <text className="font-medium">{r.split('/')[1]}</text>
+            </view>
+          </pressable>
         ))}
-      </ScrollView>
+      </scroll-view>
       <Alert message={failure} dismiss={()=>explain('')}/>
-    </V>
+    </view>
   )
 }
 
 export function Sidebar({ repo, pick, group, change, rows, sync }) {
   return (
-    <V className="side">
-      <Pressable onPress={pick}>
-        <V className="line workspace">
+    <view className="side">
+      <pressable onPress={pick}>
+        <view className="flex-row items-center gap-2 pt-1.5 px-2">
           <Icon name="repo" />
-          <T className="grow subject" numberOfLines={1}>
+          <text className="flex-1 min-h-0 min-w-0 font-medium" numberOfLines={1}>
             {repo.split('/')[1] || 'Bakery'}
-          </T>
+          </text>
           <Icon name="down" />
-        </V>
-      </Pressable>
-      <T className="account">{repo.split('/')[0]}</T>
+        </view>
+      </pressable>
+      <text className="text-[#858791] text-xs pl-8">{repo.split('/')[0]}</text>
       {!!repo && (
         <>
-          <T className="caption">Workspace</T>
+          <text className="caption">Workspace</text>
           <Action icon="stack" active={group === 'Queue'} on={() => change('Queue')}>Agent queue</Action>
-          <T className="caption">Issues</T>
+          <text className="caption">Issues</text>
           {['Open', 'Active', 'Closed'].map((g, index) => (
-            <Pressable key={g} onPress={() => change(g)}>
-              <V className={'line action ' + (group === g ? 'chosen' : '')}>
+            <pressable key={g} onPress={() => change(g)}>
+              <view className={'flex-row items-center gap-2 action ' + (group === g ? 'bg-chosen' : '')}>
                 <Icon name={['Todo', 'In Progress', 'Done'][index]} />
-                <T className="grow">{g}</T>
-                {group !== 'Search' && <T className="muted">{rows.filter((r) => r.group === g).length}</T>}
-              </V>
-            </Pressable>
+                <text className="flex-1 min-h-0 min-w-0">{g}</text>
+                {group !== 'Search' && <text className="text-xs text-muted">{rows.filter((r) => r.group === g).length}</text>}
+              </view>
+            </pressable>
           ))}
         </>
       )}
-      <V className="grow" />
-      <V className="line footer">
-        {sync ? <ActivityIndicator size={16} color="#70727d" accessibilityLabel="Syncing" /> : <Icon name="lock" />}
-        <T className="muted">Local drafts</T>
-      </V>
-    </V>
+      <view className="flex-1 min-h-0 min-w-0" />
+      <view className="flex-row items-center gap-2 footer">
+        {sync ? <spinner size={16} color="#70727d" accessibilityLabel="Syncing" /> : <Icon name="lock" />}
+        <text className="text-xs text-muted">Local drafts</text>
+      </view>
+    </view>
   )
 }
 
 export function Alert({message,dismiss}:{message:string;dismiss:()=>void}) {
   if (!message) return null
-  return <V className="line errorToast">
-    <T className="grow errorText">{message}</T>
+  return <view className="flex-row items-center gap-2 errorToast">
+    <text className="flex-1 min-h-0 min-w-0 text-danger text-[13px]">{message}</text>
     <Action icon="close" label="Dismiss error" on={dismiss}/>
-  </V>
+  </view>
 }

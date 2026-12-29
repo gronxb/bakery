@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react'
-import { View as V, Text as T, Pressable } from '@bake-native/react'
 import { auth, openLink, ios, copyText } from './mobile'
 import { Icon } from './Icon'
 import { Action } from './Workspace'
@@ -75,49 +74,49 @@ export function Account({ account, change }: Props) {
     }
   }
   return (
-    <V className={!ios && !account.login && account.configured ? 'editor loginForm' : 'editor'}>
+    <view className={!ios && !account.login && account.configured ? 'gap-2 min-h-[122px]' : 'gap-2'}>
       {account.login ? (
-        <V className="line">
-          <T className="grow">@{account.login}</T>
+        <view className="flex-row items-center gap-2">
+          <text className="flex-1 min-h-0 min-w-0">@{account.login}</text>
           <Action on={() => run('signOut')}>Sign out</Action>
-        </V>
+        </view>
       ) : challenge ? (
         <>
-          <Pressable accessibilityLabel="Copy device code" onPress={() => copyCode()}>
-            <V className="line codeBox">
-              <T className="grow deviceCode">{challenge.code}</T>
+          <pressable accessibilityLabel="Copy device code" onPress={() => copyCode()}>
+            <view className="flex-row items-center gap-1.5 rounded-lg px-3 py-2.5 bg-[#f4f4f6]">
+              <text className="flex-1 min-h-0 min-w-0 font-mono text-[19px] font-semibold">{challenge.code}</text>
               <Icon name={copied ? 'check' : 'copy'} />
-              <T className="muted">{copied ? 'Copied' : 'Copy'}</T>
-            </V>
-          </Pressable>
-          <T className="muted">Enter this code on GitHub, then return to Bakery.</T>
-          <V className="line">
+              <text className="text-xs text-muted">{copied ? 'Copied' : 'Copy'}</text>
+            </view>
+          </pressable>
+          <text className="text-xs text-muted">Enter this code on GitHub, then return to Bakery.</text>
+          <view className="flex-row items-center gap-2">
             <Action icon="github" active on={() => copyCode(true)}>
               Copy code &amp; open GitHub
             </Action>
             <Action on={() => run('cancel')}>Cancel</Action>
-          </V>
+          </view>
         </>
       ) : !ios && account.configured ? (
-        <Pressable accessibilityLabel="Sign in with GitHub" onPress={() => run('start')}>
-          <V className="line githubLogin">
+        <pressable accessibilityLabel="Sign in with GitHub" onPress={() => run('start')}>
+          <view className="flex-row items-center gap-2 githubLogin">
             <Icon name="github" tone="#ffffff" />
-            <T className="loginText">{busy ? 'Connecting…' : 'Sign in with GitHub'}</T>
-          </V>
-        </Pressable>
+            <text className="text-sm text-white font-semibold">{busy ? 'Connecting…' : 'Sign in with GitHub'}</text>
+          </view>
+        </pressable>
       ) : account.configured ? (
         <Action icon="github" active on={() => run('start')}>
           {busy ? 'Connecting…' : 'Sign in with GitHub'}
         </Action>
       ) : (
-        <T className="muted">Public access · Configure a GitHub App to sign in.</T>
+        <text className="text-xs text-muted">Public access · Configure a GitHub App to sign in.</text>
       )}
       {!!error && (
-        <V className="accountError">
-          <T className="grow errorText">{error}</T>
+        <view className="accountError">
+          <text className="flex-1 min-h-0 min-w-0 text-danger text-[13px]">{error}</text>
           <Action icon="close" label="Dismiss error" on={() => report('')} />
-        </V>
+        </view>
       )}
-    </V>
+    </view>
   )
 }

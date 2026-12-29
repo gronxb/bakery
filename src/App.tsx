@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback, memo } from 'react'
-import { View as V, Text as T, Pressable, ScrollView, SafeAreaView, useWindowDimensions, ActivityIndicator } from '@bake-native/react'
+import { SafeAreaView, useWindowDimensions } from '@bake-native/react'
 import type { Ticket } from './issues.ts'
 import { Icon } from './Icon'
-import { Action as Button, Picker, Sidebar, Alert } from './Workspace'
+import { Action, Picker, Sidebar, Alert } from './Workspace'
 import { Queue } from './Queue'
 import { Editor } from './Editor'
 import { Markdown } from './Markdown'
@@ -14,54 +14,54 @@ import './styles.css'
 
 const Row = memo(function Row({ item, select, selected, compact }: {item: Ticket; select: (item: Ticket) => void; selected?: boolean; compact: boolean}) {
   return (
-    <Pressable onPress={() => select(item)}>
-      <V className={'line row ' + (selected ? 'selected' : '')}>
-        {!compact && (item.priority ? <T className="muted">{item.priority}</T> : <Icon name="bars" />)}
-        <T className="id">#{item.number}</T>
+    <pressable onPress={() => select(item)}>
+      <view className={'flex-row items-center row ' + (selected ? 'bg-selected' : '')}>
+        {!compact && (item.priority ? <text className="text-xs text-muted">{item.priority}</text> : <Icon name="bars" />)}
+        <text className="w-[52px] font-mono text-xs text-muted">#{item.number}</text>
         <Icon name={item.stage} />
         {item.parent && <Icon name="child" />}
-        <T className="grow subject" numberOfLines={1}>
+        <text className="flex-1 min-h-0 min-w-0 font-medium" numberOfLines={1}>
           {item.title}
-        </T>
-        {!!item.sync && <T className="pending">{item.sync}</T>}
+        </text>
+        {!!item.sync && <text className="text-[11px] text-pending">{item.sync}</text>}
         {!!item.children && (
-          <V className="line">
+          <view className="flex-row items-center gap-2">
             <Icon name="child" />
-            <T className="muted">{item.children}</T>
-          </V>
+            <text className="text-xs text-muted">{item.children}</text>
+          </view>
         )}
         {!compact && (
           <>
-            <T className="date">{item.revision.slice(0, 10)}</T>
+            <text className="text-xs text-[#858690]">{item.revision.slice(0, 10)}</text>
             {item.owners.length ? (
-              <T className="avatar">{item.owners[0][0].toUpperCase()}</T>
+              <text className="rounded-[9px] bg-[#ebeafc] text-[#5652ac] px-[5px] py-0.5 text-[11px]">{item.owners[0][0].toUpperCase()}</text>
             ) : (
               <Icon name="person" />
             )}
           </>
         )}
-      </V>
-    </Pressable>
+      </view>
+    </pressable>
   )
 })
 function Detail({ item, select, close, save, error }) {
   const b = item.branch
   const {width} = useWindowDimensions()
   return (
-    <ScrollView className={ios || width < 1020 ? 'grow' : 'detail'}>
-      <V className="panel">
-        <V className="line">
+    <scroll-view className={ios || width < 1020 ? 'flex-1 min-h-0 min-w-0' : 'detail'}>
+      <view className="p-3.5 gap-2.5">
+        <view className="flex-row items-center gap-2">
           {!!item.stage && <Icon name={item.stage} />}
-          <T className="grow">
+          <text className="flex-1 min-h-0 min-w-0">
             {item.workflow && item.workflow !== 'unplanned' ? item.workflow : item.stage || item.repo} · #{item.number}{item.assign ? " · " + item.assign : ""}
-          </T>
-          {!!item.url && <Button icon="github" label="Open issue on GitHub" on={() => openLink(item.url)} />}
-          <Button icon="close" on={close} />
-        </V>
+          </text>
+          {!!item.url && <Action icon="github" label="Open issue on GitHub" on={() => openLink(item.url)} />}
+          <Action icon="close" on={close} />
+        </view>
         {!!item.title && <Editor item={item} save={save} />}
-        {!!item.labels?.length && <T>{item.labels.join('  ')}</T>}
+        {!!item.labels?.length && <text>{item.labels.join('  ')}</text>}
         {item.parent && (
-          <Button
+          <Action
             on={() =>
               select({
                 repo: item.parent.repository.nameWithOwner,
@@ -71,48 +71,48 @@ function Detail({ item, select, close, save, error }) {
             }
           >
             ↑ Parent #{item.parent.number}
-          </Button>
+          </Action>
         )}
-        {!!item.children && <T className="heading">Sub-issues · {item.children}</T>}
+        {!!item.children && <text className="mt-2.5 font-semibold text-heading">Sub-issues · {item.children}</text>}
         {item.items?.map((i) => (
           <Row compact key={i.url} item={i} select={select} />
         ))}
         {!!item.pulls && (
           <>
-            <T className="heading">Delivery · {item.pullCount} linked PRs</T>
-            <T>
+            <text className="mt-2.5 font-semibold text-heading">Delivery · {item.pullCount} linked PRs</text>
+            <text>
               {b?.name} {b?.target.oid.slice(0, 8)}　CI {b?.target.statusCheckRollup?.state || 'unknown'}
-            </T>
+            </text>
             {item.pulls.map((p) => (
-              <Pressable key={p.url} onPress={() => openLink(p.url)}>
-                <V className="card">
-                  <T>
+              <pressable key={p.url} onPress={() => openLink(p.url)}>
+                <view className="gap-[5px] rounded-md bg-card p-2">
+                  <text>
                     #{p.number} ↗　{p.state} → {p.base}　{p.review || 'No decision'}
-                  </T>
-                  <T className="muted">
+                  </text>
+                  <text className="text-xs text-muted">
                     CI {p.ci || 'unknown'} · Queue {p.queue ?? '—'} · In {b?.name}{' '}
                     {p.included == null ? 'unknown' : p.included ? 'yes' : 'no'}
-                  </T>
-                </V>
-              </Pressable>
+                  </text>
+                </view>
+              </pressable>
             ))}
           </>
         )}
         {!item.items && !error && (
-          <V className="loadingBody">
-            <ActivityIndicator size={20} color="#777985" accessibilityLabel="Loading issue" />
-          </V>
+          <view className="h-[90px] items-center justify-center">
+            <spinner size={20} color="#777985" accessibilityLabel="Loading issue" />
+          </view>
         )}
-        {!!item.body && <T className="heading">Description</T>}
+        {!!item.body && <text className="mt-2.5 font-semibold text-heading">Description</text>}
         {!!item.body && <Markdown blocks={item.body} />}
-        {!!item.comments?.length && <T className="heading">Recent comments</T>}
+        {!!item.comments?.length && <text className="mt-2.5 font-semibold text-heading">Recent comments</text>}
         {item.comments?.map((c) => (
-          <V className="comment" key={c.url}>
+          <view className="comment" key={c.url}>
             <Markdown blocks={c.body} />
-          </V>
+          </view>
         ))}
-      </V>
-    </ScrollView>
+      </view>
+    </scroll-view>
   )
 }
 export default function App() {
@@ -126,7 +126,7 @@ export default function App() {
   if (!account)
     return (
       <SafeAreaView className="phone">
-        <T className="notice">{failed ? 'Unlock your device and reopen Bakery.' : 'Opening Bakery…'}</T>
+        <text className="notice">{failed ? 'Unlock your device and reopen Bakery.' : 'Opening Bakery…'}</text>
       </SafeAreaView>
     )
   if (!ios && !account.id && account.configured) return <Welcome account={account} change={change} />
@@ -280,11 +280,10 @@ function Board({ account, change }) {
   const visible = group === 'Search' ? rows : rows.filter((i) => i.group === group)
   const {width} = useWindowDimensions()
   const compact = ios || width < 760
-  const Root = ios ? SafeAreaView : V
   const indicator = pending > 0 && (ios || !repo) && (
-    <V className="corner">
-      <ActivityIndicator size={16} color="#70727d" accessibilityLabel="Syncing" />
-    </V>
+    <view className="absolute left-[18px] bottom-[18px]">
+      <spinner size={16} color="#70727d" accessibilityLabel="Syncing" />
+    </view>
   )
   if ((ios || width < 1020) && item && !picking)
     return (
@@ -305,8 +304,8 @@ function Board({ account, change }) {
         {indicator}
       </SafeAreaView>
     )
-  return (
-    <Root className={ios ? 'phone' : 'app'}>
+  const workspace = (
+    <>
       {!compact && !!repo && (
         <Sidebar
           repo={repo}
@@ -322,11 +321,11 @@ function Board({ account, change }) {
           change={changeGroup}
         />
       )}
-      <V className="grow">
+      <view className="flex-1 min-h-0 min-w-0">
         {compact && !picking && (
           <>
-            <V className="line phoneBar">
-              <Button
+            <view className="flex-row items-center gap-2 px-2 py-[5px]">
+              <Action
                 icon="repo"
                 on={() => {
                   sequence.current++
@@ -336,40 +335,40 @@ function Board({ account, change }) {
                 }}
               >
                 {repo}
-              </Button>
-              <V className="grow" />
-              {!ios && <Button icon="stack" active={group==='Queue'} on={()=>changeGroup('Queue')}>Queue</Button>}
-              {group !== 'Queue' && <Button icon="sync" on={() => refreshNow.current?.()} />}
-            </V>
-            <V className="line phoneBar">
+              </Action>
+              <view className="flex-1 min-h-0 min-w-0" />
+              {!ios && <Action icon="stack" active={group==='Queue'} on={()=>changeGroup('Queue')}>Queue</Action>}
+              {group !== 'Queue' && <Action icon="sync" on={() => refreshNow.current?.()} />}
+            </view>
+            <view className="flex-row items-center gap-2 px-2 py-[5px]">
               {['Open', 'Active', 'Closed'].map((g) => (
-                <Button key={g} active={group === g} on={() => changeGroup(g)}>
+                <Action key={g} active={group === g} on={() => changeGroup(g)}>
                   {g}
-                </Button>
+                </Action>
               ))}
-               {group!=='Queue' && <T className="muted">{visible.length}</T>}
-            </V>
-            {group !== 'Queue' && <V className="line field phoneSearch">
+               {group!=='Queue' && <text className="text-xs text-muted">{visible.length}</text>}
+            </view>
+            {group !== 'Queue' && <view className="flex-row items-center gap-2 field mt-[3px] mx-3 mb-[9px]">
               <input
-                className="input grow"
+                className="input flex-1 min-h-0 min-w-0"
                 placeholder="Search issues"
                 value={term}
                 onChange={(e) => edit(e.target.value)}
               />
-              <Button icon="search" on={() => list(repo, term.trim() ? 'Search' : 'Open', term.trim())} />
-            </V>}
+              <Action icon="search" on={() => list(repo, term.trim() ? 'Search' : 'Open', term.trim())} />
+            </view>}
           </>
         )}
         {!compact && !picking && group !== 'Queue' && (
-          <V className="line bar">
+          <view className="flex-row items-center gap-2 bar">
             <Icon name="stack" />
-            <T className="subject">Issues</T>
-            <T className="muted"> / </T>
-            <T className="grow">{group}</T>
+            <text className="font-medium">Issues</text>
+            <text className="text-xs text-muted"> / </text>
+            <text className="flex-1 min-h-0 min-w-0">{group}</text>
 
-            <V className="line field search">
+            <view className="flex-row items-center gap-2 field search">
               <input
-                className="input grow"
+                className="input flex-1 min-h-0 min-w-0"
                 placeholder="Search all issues"
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') list(repo, term.trim() ? 'Search' : 'Open', term.trim())
@@ -377,10 +376,10 @@ function Board({ account, change }) {
                 value={term}
                 onChange={(e) => edit(e.target.value)}
               />
-              <Button icon="search" on={() => list(repo, term.trim() ? 'Search' : 'Open', term.trim())} />
-            </V>
-            <Button icon="sync" on={() => refreshNow.current?.()} />
-          </V>
+              <Action icon="search" on={() => list(repo, term.trim() ? 'Search' : 'Open', term.trim())} />
+            </view>
+            <Action icon="sync" on={() => refreshNow.current?.()} />
+          </view>
         )}
         {picking ? (
           <Picker
@@ -393,20 +392,20 @@ function Board({ account, change }) {
             cancel={repo ? () => pick(false) : null}
           />
         ) : (
-          <V className="content">
+          <view className="flex-1 min-h-0 min-w-0 flex-row">
             {group === 'Queue' ? <Queue key={repo} repo={repo} account={account} select={select}/> :
-            <ScrollView key={group + repo} className="grow">
+            <scroll-view key={group + repo} className="flex-1 min-h-0 min-w-0">
               {['In Progress', 'Review', 'Blocked', 'Todo', 'Backlog', 'Done'].map((stage) => {
                 const items = visible.filter((i) => i.stage === stage)
                 if (!items.length) return null
                 return (
-                  <V key={stage}>
-                    <V className="line section">
+                  <view key={stage}>
+                    <view className="flex-row items-center gap-2 section">
                       <Icon name="down" />
                       <Icon name={stage} />
-                      <T className="subject">{stage}</T>
-                      <T className="muted">{items.length}</T>
-                    </V>
+                      <text className="font-medium">{stage}</text>
+                      <text className="text-xs text-muted">{items.length}</text>
+                    </view>
                     {items.slice(0, limit).map((i) => (
                       <Row
                         key={i.url}
@@ -416,12 +415,12 @@ function Board({ account, change }) {
                         selected={item?.url === i.url}
                       />
                     ))}
-                    {items.length > limit && <Button on={() => more(limit + 50)}>Show more</Button>}
-                  </V>
+                    {items.length > limit && <Action on={() => more(limit + 50)}>Show more</Action>}
+                  </view>
                 )
               })}
-              {!pending && !message && !visible.length && <T className="notice">No matching issues</T>}
-            </ScrollView>}
+              {!pending && !message && !visible.length && <text className="notice">No matching issues</text>}
+            </scroll-view>}
             {item && (
               <Detail
                 error={message}
@@ -436,11 +435,12 @@ function Board({ account, change }) {
                 }}
               />
             )}
-          </V>
+          </view>
         )}
-      </V>
+      </view>
       <Alert message={message} dismiss={()=>status('')} />
       {indicator}
-    </Root>
+    </>
   )
+  return ios ? <SafeAreaView className="phone">{workspace}</SafeAreaView> : <view className="app">{workspace}</view>
 }
