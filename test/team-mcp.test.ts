@@ -242,3 +242,38 @@ test('a lead can wait directly on a cycle and wakes only for meaningful roster c
   await worker('register', { role: 'implement', capabilities: ['android', 'apple'] })
   assert.equal((await lead('team')).cursor, changed.cursor)
 })
+
+test('the lead can safely scale concurrent self-acceptance up and down across processes', async (t) => {
+  const { home, connect } = workspace(t, 'org/repo')
+  writeFileSync(join(home, 'parallel'), '')
+  const lead = await connect('lead', 'verify', ['main'])
+  const workers = await Promise.all(
+    Array.from({ length: 4 }, (_, i) => connect('builder-' + i, 'implement')),
+  )
+  const first = await lead('orchestrate', { maxActive: 2, limit: 4 })
+  assert.equal(first.capacity.total, 2)
+  const wave = await Promise.all(workers.map(async (call) => {
+    const requestId = randomUUID()
+    return { call, requestId, job: await call('accept', { requestId }) }
+  }))
+  const busy = wave.filter((r) => r.job.next === 'implement')
+  const idle = wave.filter((r) => r.job.next === 'wait')
+  assert.equal(busy.length, 2)
+  assert.equal(idle.length, 2)
+  const [a, b] = busy
+  assert.equal((await a.call('accept', { requestId: a.requestId })).claim.fence, a.job.claim.fence)
+  const full = await lead('swarm', { limit: 10 })
+  assert.equal(full.capacity.available, 0)
+  assert.equal(full.next, 'monitor_workers')
+  assert.equal((await lead('orchestrate', { maxActive: 1 })).progress.active, 2)
+  await a.call('recover', { kind: 'issue', requestId: a.requestId, stopped: true })
+  const accept = () => idle[0].call('accept', { requestId: randomUUID() })
+  assert.equal((await accept()).next, 'wait')
+  const { cursor, maxActive } = await lead('team')
+  assert.equal(maxActive, 1)
+  assert.equal((await lead('orchestrate', { maxActive: 3 })).next, 'claim_scoped_work')
+  assert.equal((await b.call('wait', { cursor, seconds: 1 })).changed, true)
+  assert.equal((await accept()).next, 'implement')
+  await lead('orchestrate', { maxActive: null })
+  assert.equal((await lead('team')).maxActive, null)
+})

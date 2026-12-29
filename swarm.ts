@@ -64,6 +64,7 @@ export function frame(board: Dashboard, limit: number) {
       checks: main.problems,
       done: 'Identify the blocking check, owner and next action. No reruns.',
     })
+  limit = Math.min(limit, board.team?.maxActive ?? limit)
   const available = Math.max(0, limit - board.progress.active)
   if (!board.truncated)
     for (const p of pulls) {

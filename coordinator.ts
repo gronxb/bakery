@@ -1,6 +1,6 @@
 import { advance, boundRead, completeDelivery } from './lifecycle.ts'
 import { verificationSlices } from './triage.ts'
-import { team, type Member } from './team.ts'
+import { capacityFull, team, type Member } from './team.ts'
 import { issueTrack } from './triage.ts'
 import { bakeNative } from './bakeNative.ts'
 import { planTrains } from './train.ts'
@@ -38,6 +38,7 @@ type Args = {
   account?: string
   capability?: string
   number?: number
+  maxActive?: number | null
   limit?: number
   owner?: string
   scope?: Ticket['scope']
@@ -139,7 +140,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
   }
   let local: ReturnType<typeof coordinator> = null
   // Never select work from a local draft or a stale search result.
-  async function loadBoard(): Promise<Dashboard> {
+  async function loadBoard(maxActive?: number | null): Promise<Dashboard> {
     const store = database(id)
     const key = repo + '/coordination'
     const started = Date.now()
@@ -181,6 +182,8 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
       }
     }
     if ((await auth('status')).id !== id) throw Error('Account changed')
+    if (local && !snapshot.delivery.truncated && maxActive !== undefined)
+      team(db, repo).setCapacity(maxActive)
     const previous = store.cached(key)?.data.approvals
     const board = dashboard(
       repo,
@@ -349,7 +352,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
       if (worker.role !== 'verify' || !worker.capabilities.includes('main'))
         throw Error('Register an independent lead with main verification capability.')
       let cursor = members.cursor()
-      let board = await loadBoard()
+      let board = await loadBoard(args.maxActive)
       if (board.stale === true || board.truncated || !board.team) throw Error('Refresh the live coordinator.')
       const deliveries: { issue: number; result?: unknown; blocked?: string }[] = []
       if (repo === bakeNative && board.main.state === 'passed' && board.team.awaitingMain.length) {
@@ -386,6 +389,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
         ...frame(board, args.limit ?? 6),
         cursor,
         deliveries,
+        maxActive: board.team.maxActive,
         workers: board.team.roster,
         mergeWriter: 'external',
       }
@@ -446,6 +450,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
           })
           return { next: 'implement', issue, claim, base: board.main.sha }
         } catch (error) {
+          if (error.message === capacityFull) return { next: 'wait', reason: capacityFull }
           if (current || !local.list().some((c) => c.number === issue.number && c.owner !== agent))
             throw error
         }
@@ -460,8 +465,13 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     )
       throw Error('Refresh the coordinator and PR evidence.')
     if (action === 'take') {
-      const check = members.take(agent, args.requestId, snapshot.pulls)
-      return check ? { next: 'verify', readOnly: true, check } : { next: 'wait' }
+      try {
+        const check = members.take(agent, args.requestId, snapshot.pulls)
+        return check ? { next: 'verify', readOnly: true, check } : { next: 'wait' }
+      } catch (error) {
+        if (error.message === capacityFull) return { next: 'wait', reason: capacityFull }
+        throw error
+      }
     }
     if (!args.stopped) throw Error('Confirm the worker stopped.')
     const pull = snapshot.pulls.find((p) => p.number === (args.pull ?? args.number))
@@ -704,12 +714,13 @@ export function dashboard(
                     : pulls.length
                       ? 'reconcile_pulls'
                       : 'triage'
+  const full = roster?.maxActive != null && progress.active >= roster.maxActive
   return {
     progress,
     approvals,
     repo,
     authority,
-    next,
+    next: full && (next === 'claim_scoped_work' || next === 'inspect_pull_gates') ? 'monitor_workers' : next,
     stale: false as const,
     synced: Date.now(),
     canApprove: false,

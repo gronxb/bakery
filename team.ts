@@ -6,6 +6,8 @@ import { reservations, type Claim, type TaskIdentity } from './queue.ts'
 import { inspections } from './inspection.ts'
 import type { PullSummary } from './delivery.ts'
 
+export const capacityFull = 'Coordinator capacity reached. Wait for a free slot.'
+
 export type Member = { agent: string; role: 'implement' | 'verify'; capabilities: string[] }
 type Work = { number: number; head: string; base: string }
 type Check = Work & {
@@ -27,9 +29,30 @@ export function team(db: DatabaseSync, repo: string) {
     CREATE TABLE IF NOT EXISTS landings(repo TEXT, issue INTEGER, number INTEGER, head TEXT, sha TEXT, PRIMARY KEY(repo,issue));
     CREATE TABLE IF NOT EXISTS reports(repo TEXT, fence TEXT, payload TEXT, PRIMARY KEY(repo,fence));
     CREATE TABLE IF NOT EXISTS slices(repo TEXT, request TEXT, payload TEXT, PRIMARY KEY(repo,request));`)
+  db.exec('CREATE TABLE IF NOT EXISTS capacity(repo TEXT PRIMARY KEY, slots INTEGER CHECK(slots BETWEEN 1 AND 64))')
+  // Check at insertion under the writer lock, including claims from other MCP processes.
+  for (const table of ['reservations', 'inspections', 'slices']) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS limit_${table} BEFORE INSERT ON ${table}
+      WHEN (SELECT slots FROM capacity WHERE repo=NEW.repo) IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, '${capacityFull}') WHERE
+          (SELECT count(*) FROM reservations WHERE repo=NEW.repo AND released=0) +
+          (SELECT count(*) FROM inspections WHERE repo=NEW.repo AND json_extract(payload,'$.outcome')='active') +
+          (SELECT count(*) FROM slices WHERE repo=NEW.repo AND json_extract(payload,'$.outcome')='active')
+          >= (SELECT slots FROM capacity WHERE repo=NEW.repo);
+      END`)
+  }
+  function maxActive() {
+    const slots = db.prepare('SELECT slots FROM capacity WHERE repo=?').get(repo)?.slots
+    return slots == null ? null : Number(slots)
+  }
+  function setCapacity(slots: number | null) {
+    db.prepare(`INSERT INTO capacity VALUES(?,?) ON CONFLICT(repo) DO UPDATE SET slots=excluded.slots
+      WHERE capacity.slots IS NOT excluded.slots`).run(repo, slots)
+  }
   // Publish a wake-up in the same transaction as a reservation or handoff.
   db.exec('CREATE TABLE IF NOT EXISTS queue_changes(repo TEXT PRIMARY KEY, revision INTEGER NOT NULL)')
-  for (const table of ['reservations', 'inspections', 'reports', 'slices', 'landings', 'agents']) {
+  for (const table of ['reservations', 'inspections', 'reports', 'slices', 'landings', 'agents', 'capacity']) {
     for (const event of ['INSERT', 'UPDATE']) {
       if (table === 'agents' && event === 'UPDATE') continue // Last-seen heartbeats.
       db.exec(`CREATE TRIGGER IF NOT EXISTS notify_${table}_${event} AFTER ${event} ON ${table}
@@ -309,6 +332,7 @@ export function team(db: DatabaseSync, repo: string) {
       return [{ ...report, base: p.base, missing, next }]
     })
     return {
+      maxActive: maxActive(),
       roster,
       work,
       awaitingMain,
@@ -341,6 +365,7 @@ export function team(db: DatabaseSync, repo: string) {
   }
   return {
     cursor,
+    setCapacity,
     wait,
     register: (m: Member) => atomic(() => register(m)),
     member,

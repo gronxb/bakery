@@ -131,6 +131,9 @@ tool(
   'Run one coordinator cycle as an independent main verifier. Reconcile eligible BakeNative landings, publish verified labels, close proven child issues and refill proposals. Never starts workers or merges.',
   {
     repo,
+    maxActive: z.number().int().min(1).max(64).nullable().optional().describe(
+      'Set the persistent shared reservation cap only with operator approval. Omit to preserve it, null to remove it. Existing jobs continue.',
+    ),
     limit: z.number().int().min(1).max(64).optional(),
   },
   true,
