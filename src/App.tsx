@@ -1,0 +1,429 @@
+import React, { useState, useEffect, useRef } from 'react'
+import { View as V, Text as T, Pressable, ScrollView, SafeAreaView } from '@bake-native/react'
+import { Icon } from './Icon'
+import { Action as Button, Picker, Sidebar } from './Workspace'
+import { Editor } from './Editor'
+import { Markdown } from './Markdown'
+import { AppState } from '@bake-native/core'
+import { Account } from './Account'
+import { ios, auth, mobileRequest, openLink, desktopRequest } from './mobile'
+import './styles.css'
+
+function Row({ item, select, selected, compact }) {
+  return (
+    <Pressable onPress={() => select(item)}>
+      <V className={'line row ' + (selected ? 'selected' : '')}>
+        {!compact && (item.priority ? <T className="muted">{item.priority}</T> : <Icon name="bars" />)}
+        <T className="id">#{item.number}</T>
+        <Icon name={item.stage} />
+        {item.parent && <Icon name="child" />}
+        <T className="grow subject" numberOfLines={1}>
+          {item.title}
+        </T>
+        {!!item.sync && <T className="pending">{item.sync}</T>}
+        {!!item.children && (
+          <V className="line">
+            <Icon name="child" />
+            <T className="muted">{item.children}</T>
+          </V>
+        )}
+        {!compact && (
+          <>
+            <T className="date">{item.revision.slice(0, 10)}</T>
+            {item.owners.length ? (
+              <T className="avatar">{item.owners[0][0].toUpperCase()}</T>
+            ) : (
+              <Icon name="person" />
+            )}
+          </>
+        )}
+      </V>
+    </Pressable>
+  )
+}
+function Detail({ item, select, close, save }) {
+  const b = item.branch
+  return (
+    <ScrollView className={ios ? 'grow' : 'detail'}>
+      <V className="panel">
+        <V className="line">
+          <Icon name={item.stage} />
+          <T className="grow">
+            {item.stage} · #{item.number}
+          </T>
+          <Button on={() => openLink(item.url)}>GitHub ↗</Button>
+          <Button icon="close" on={close} />
+        </V>
+        <Editor item={item} save={save} />
+        {!!item.labels.length && <T>{item.labels.join('  ')}</T>}
+        {item.parent && (
+          <Button
+            on={() => select({ repo: item.parent.repository.nameWithOwner, number: item.parent.number })}
+          >
+            ↑ Parent #{item.parent.number}
+          </Button>
+        )}
+        {!!item.children && <T className="heading">Sub-issues · {item.children}</T>}
+        {item.items.map((i) => (
+          <Row compact key={i.url} item={i} select={select} />
+        ))}
+        {!!item.pulls && (
+          <>
+            <T className="heading">Delivery · {item.pullCount} linked PRs</T>
+            <T>
+              {b?.name} {b?.target.oid.slice(0, 8)}　CI {b?.target.statusCheckRollup?.state || 'unknown'}
+            </T>
+            {item.pulls.map((p) => (
+              <Pressable key={p.url} onPress={() => openLink(p.url)}>
+                <V className="card">
+                  <T>
+                    #{p.number} ↗　{p.state} → {p.base}　{p.review || 'No decision'}
+                  </T>
+                  <T className="muted">
+                    CI {p.ci || 'unknown'} · Queue {p.queue ?? '—'} · In {b?.name}{' '}
+                    {p.included == null ? 'unknown' : p.included ? 'yes' : 'no'}
+                  </T>
+                </V>
+              </Pressable>
+            ))}
+          </>
+        )}
+        <T className="heading">Description</T>
+        <Markdown blocks={item.body} />
+        {!!item.comments.length && <T className="heading">Recent comments</T>}
+        {item.comments.map((c) => (
+          <V className="comment" key={c.url}>
+            <Markdown blocks={c.body} />
+          </V>
+        ))}
+      </V>
+    </ScrollView>
+  )
+}
+export default function App() {
+  const [account, change] = useState(null)
+  const [failed, fail] = useState(false)
+  useEffect(() => {
+    auth('status')
+      .then(change)
+      .catch(() => fail(true))
+  }, [])
+  if (!account)
+    return (
+      <SafeAreaView className="phone">
+        <T className="notice">{failed ? 'Unlock your device and reopen Bakery.' : 'Opening Bakery…'}</T>
+      </SafeAreaView>
+    )
+  return <Board key={account.id || 'guest'} account={account} change={change} />
+}
+function Board({ account, change }) {
+  const request = (path, body) => {
+    if (ios) return mobileRequest(path, body, account.id)
+    const id = account.id || 'public'
+    return body
+      ? desktopRequest(path, { ...body, account: id })
+      : desktopRequest(path + (path.includes('?') ? '&' : '?') + 'account=' + id)
+  }
+  const [picking, pick] = useState(true)
+  const [repos, setRepos] = useState([])
+  const [repo, setRepo] = useState('')
+  const [input, type] = useState('')
+  const [group, filter] = useState('Open')
+  const [term, edit] = useState('')
+  const [submitted, submit] = useState('')
+  const [rows, setRows] = useState([])
+  const [item, show] = useState(null)
+  const [limit, more] = useState(50)
+  const [message, status] = useState('')
+  const sequence = useRef(0)
+  const [sync, setSync] = useState('')
+  async function load(path, done, force = false) {
+    const id = ++sequence.current
+    status('')
+    const url = path + (path.includes('?') ? '&' : '?') + 'mode='
+    let cached
+    try {
+      cached = await request(url + 'cache')
+      if (id !== sequence.current) return
+      if (cached) done(cached.data, cached.initial)
+      if (id !== sequence.current) return
+      if (cached && !force && Date.now() - cached.synced < 60000) {
+        setSync('Local')
+        return
+      }
+      setSync('Syncing…')
+      if (!cached) status('Syncing…')
+      const next = await request(url + 'refresh')
+      if (id !== sequence.current) return
+      status('')
+      setSync('Synced')
+      done(next.data, next.initial)
+    } catch (e) {
+      if (id !== sequence.current) return
+      setSync('Sync failed')
+      status(
+        cached
+          ? 'Showing saved data · ' +
+              new Date(cached.synced).toISOString().slice(0, 16) +
+              ' UTC · ' +
+              e.message
+          : e.message,
+      )
+    }
+  }
+  function list(next, tab, q = '', force = false) {
+    submit(q)
+    pick(!next)
+    setRepo(next)
+    filter(tab)
+    show(null)
+    more(50)
+    setRows([])
+    if (!next)
+      return load('repos', (data, initial) => {
+        setRepos(data)
+        if (initial) list(initial, 'Open')
+      })
+    load(
+      'search?repo=' + encodeURIComponent(next) + (q ? '&query=' + encodeURIComponent(q) : ''),
+      (data) => {
+        setRows(data)
+        if (ios && !account.id) setRepos((old) => [next, ...old.filter((r) => r !== next)])
+      },
+      force,
+    )
+  }
+  useEffect(() => {
+    list('', 'Open')
+  }, [])
+  useEffect(() => {
+    if (!repo || picking) return
+    let running = false,
+      closed = false
+    async function refresh() {
+      if (running || closed || AppState.currentState === 'background') return
+      const id = sequence.current
+      running = true
+      try {
+        const result = await request(
+          'search?mode=refresh&repo=' + encodeURIComponent(repo) + '&query=' + encodeURIComponent(submitted),
+        )
+        if (closed || id !== sequence.current) return
+        setRows(result.data)
+        setSync('Synced')
+        if (item) {
+          const detail = await request(
+            'get?mode=refresh&repo=' + encodeURIComponent(item.repo) + '&number=' + item.number,
+          )
+          if (!closed && id === sequence.current) show(detail.data)
+        }
+      } catch {
+        if (!closed && id === sequence.current) setSync('Sync failed')
+      } finally {
+        running = false
+      }
+    }
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') refresh()
+    })
+    const timer = setInterval(refresh, 300000)
+    return () => {
+      closed = true
+      subscription.remove()
+      clearInterval(timer)
+    }
+  }, [repo, picking, submitted, item?.url])
+  function select(i) {
+    load('get?repo=' + encodeURIComponent(i.repo) + '&number=' + i.number, show)
+  }
+  async function save(i, patch) {
+    const id = ++sequence.current
+    try {
+      const { data } = await request(patch ? 'update' : 'discard', {
+        repo: i.repo,
+        number: i.number,
+        version: i.version || i.revision,
+        patch,
+      })
+      if (id !== sequence.current) return
+      show(data)
+      status('')
+      setSync('Local')
+      const cached = await request(
+        'search?mode=cache&repo=' + encodeURIComponent(repo) + '&query=' + encodeURIComponent(submitted),
+      )
+      if (id === sequence.current && cached) setRows(cached.data)
+    } catch (e) {
+      if (id === sequence.current) status(e.message)
+    }
+  }
+  const visible = group === 'Search' ? rows : rows.filter((i) => i.group === group)
+  const Root = ios ? SafeAreaView : V
+  if (ios && item && !picking)
+    return (
+      <SafeAreaView className="phone">
+        {!!message && <T className="notice">{message}</T>}
+        <Detail
+          save={save}
+          key={item.url}
+          item={item}
+          select={select}
+          close={() => {
+            sequence.current++
+            show(null)
+            status('')
+          }}
+        />
+      </SafeAreaView>
+    )
+  return (
+    <Root className={ios ? 'phone' : 'app'}>
+      {!ios && !!repo && (
+        <Sidebar
+          repo={repo}
+          pick={() => {
+            sequence.current++
+            type('')
+            pick(true)
+            if (account.id) load('repos', setRepos, true)
+          }}
+          group={group}
+          rows={rows}
+          sync={sync}
+          change={(g) => {
+            edit('')
+            if (group !== 'Search' && !message) {
+              sequence.current++
+              pick(false)
+              show(null)
+              filter(g)
+              more(50)
+            } else list(repo, g)
+          }}
+        />
+      )}
+      <V className="grow">
+        {ios && !picking && (
+          <>
+            <V className="line phoneBar">
+              <Button
+                icon="repo"
+                on={() => {
+                  sequence.current++
+                  type('')
+                  pick(true)
+                  if (account.id) load('repos', setRepos, true)
+                }}
+              >
+                {repo}
+              </Button>
+              <V className="grow" />
+              <Button icon="sync" on={() => list(repo, group, submitted, true)} />
+            </V>
+            <V className="line phoneBar">
+              {['Open', 'Active', 'Closed'].map((g) => (
+                <Button
+                  key={g}
+                  active={group === g}
+                  on={() => {
+                    edit('')
+                    list(repo, g)
+                  }}
+                >
+                  {g}
+                </Button>
+              ))}
+              <T className="muted">{visible.length}</T>
+            </V>
+            <V className="line field phoneSearch">
+              <input
+                className="input grow"
+                placeholder="Search issues"
+                value={term}
+                onChange={(e) => edit(e.target.value)}
+              />
+              <Button icon="search" on={() => list(repo, term.trim() ? 'Search' : 'Open', term.trim())} />
+            </V>
+          </>
+        )}
+        {!ios && !picking && (
+          <V className="line bar">
+            <Icon name="stack" />
+            <T className="subject">Issues</T>
+            <T className="muted"> / </T>
+            <T className="grow">{group}</T>
+
+            <V className="line field search">
+              <input
+                className="input grow"
+                placeholder="Search all issues"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') list(repo, term.trim() ? 'Search' : 'Open', term.trim())
+                }}
+                value={term}
+                onChange={(e) => edit(e.target.value)}
+              />
+              <Button icon="search" on={() => list(repo, term.trim() ? 'Search' : 'Open', term.trim())} />
+            </V>
+            <Button icon="sync" on={() => list(repo, group, submitted, true)} />
+          </V>
+        )}
+        {!!message && <T className="notice">{message}</T>}
+        {picking ? (
+          <Picker
+            account={account}
+            login={<Account account={account} change={change} />}
+            input={input}
+            type={type}
+            repos={repos}
+            open={(r) => list(r, 'Open')}
+            cancel={repo ? () => pick(false) : null}
+          />
+        ) : (
+          <V className="content">
+            <ScrollView key={group + repo} className="grow">
+              {['In Progress', 'Review', 'Blocked', 'Todo', 'Backlog', 'Done'].map((stage) => {
+                const items = visible.filter((i) => i.stage === stage)
+                if (!items.length) return null
+                return (
+                  <V key={stage}>
+                    <V className="line section">
+                      <Icon name="down" />
+                      <Icon name={stage} />
+                      <T className="subject">{stage}</T>
+                      <T className="muted">{items.length}</T>
+                    </V>
+                    {items.slice(0, limit).map((i) => (
+                      <Row
+                        key={i.url}
+                        item={i}
+                        select={select}
+                        compact={ios || !!item}
+                        selected={item?.url === i.url}
+                      />
+                    ))}
+                    {items.length > limit && <Button on={() => more(limit + 50)}>Show more</Button>}
+                  </V>
+                )
+              })}
+              {!message && !visible.length && <T className="notice">No matching issues</T>}
+            </ScrollView>
+            {item && (
+              <Detail
+                key={item.url}
+                item={item}
+                save={save}
+                select={select}
+                close={() => {
+                  sequence.current++
+                  show(null)
+                  status('')
+                }}
+              />
+            )}
+          </V>
+        )}
+      </V>
+    </Root>
+  )
+}

@@ -1,0 +1,105 @@
+import { api } from './auth.mjs'
+import { publicIssues } from './src/mobileData.mjs'
+export async function publicGet(path) {
+  const res = await fetch('https://api.github.com/' + path, {
+    headers: { 'User-Agent': 'Bakery' },
+    signal: AbortSignal.timeout(30000),
+  })
+  if (!res.ok) throw Error('GitHub ' + res.status + ' · Check public access or rate limits')
+  return res.json()
+}
+
+export function repository(repo, account) {
+  if (!/^[\w-]+\/[\w.-]+$/.test(repo) || /\/\.{1,2}$/.test(repo)) throw Error('Expected owner/repo')
+  const [owner, name] = repo.split('/')
+  return async (fields, cursor) => {
+    const query =
+      'query Bakery {repository(owner:' +
+      JSON.stringify(owner) +
+      ',name:' +
+      JSON.stringify(name) +
+      '){' +
+      fields.replace('$cursor', JSON.stringify(cursor)) +
+      '}}'
+    const data = await api(account, 'graphql', query)
+    if (!data.data?.repository || data.errors) throw Error('Incomplete repository data')
+    return data.data.repository
+  }
+}
+
+export function issueNumber(n) {
+  if (!Number.isSafeInteger(n) || n < 1) throw Error('Expected issue number')
+  return n
+}
+
+const summary = `id number title url state updatedAt repository{nameWithOwner}
+  parent{number url repository{nameWithOwner}} subIssues{totalCount}
+  labels(first:100){nodes{name}} assignees(first:10){nodes{login}}`
+export async function issues(repo, account) {
+  if (!account) return publicIssues(repo, publicGet)
+  const query = repository(repo, account)
+  const rows = []
+  let cursor, count
+  do {
+    const page = (
+      await query(
+        `issues(first:100,states:[OPEN,CLOSED]${cursor ? ',after:$cursor' : ''}){
+      totalCount pageInfo{hasNextPage endCursor} nodes{${summary}}}`,
+        cursor,
+      )
+    ).issues
+    count ??= page.totalCount
+    rows.push(...page.nodes)
+    cursor = page.pageInfo.hasNextPage && page.pageInfo.endCursor
+  } while (cursor)
+  if (rows.length !== count || new Set(rows.map((r) => r.id)).size !== count)
+    throw Error('Issues changed during sync. Refresh.')
+  return rows
+}
+
+export async function detail(repo, number, account) {
+  const data = await repository(
+    repo,
+    account,
+  )(`
+    defaultBranchRef{name target{...on Commit{oid statusCheckRollup{state}}}}
+    issue(number:${issueNumber(number)}){
+      ${summary} body comments(last:5){nodes{body url}}
+      children:subIssues(first:100){nodes{${summary}}}
+      closedByPullRequestsReferences(first:20,includeClosedPrs:true){
+        totalCount nodes{number url state isDraft reviewDecision mergeQueueEntry{position}
+          baseRefName repository{nameWithOwner} mergeCommit{oid}
+          commits(last:1){nodes{commit{statusCheckRollup{state}}}}}
+      }
+    }`)
+  const i = data.issue
+  if (!i) throw Error('Issue not found')
+  const branch = data.defaultBranchRef
+  const pulls = await Promise.all(
+    i.closedByPullRequestsReferences.nodes.map(async (p) => {
+      let included = null
+      if (branch && p.mergeCommit && p.repository.nameWithOwner === i.repository.nameWithOwner) {
+        try {
+          const comparison = await api(
+            account,
+            `repos/${i.repository.nameWithOwner}/compare/${p.mergeCommit.oid}...${branch.target.oid}?per_page=1`,
+          )
+          included = ['ahead', 'identical'].includes(comparison.status)
+        } catch {
+          /* Inaccessible history stays unknown. */
+        }
+      }
+      return {
+        number: p.number,
+        url: p.url,
+        state: p.isDraft ? 'DRAFT' : p.state,
+        base: p.baseRefName,
+        review: p.reviewDecision,
+        queue: p.mergeQueueEntry?.position,
+        included,
+        ci: p.commits.nodes[0]?.commit.statusCheckRollup?.state,
+      }
+    }),
+  )
+  return { issue: i, pulls, branch }
+}

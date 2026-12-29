@@ -1,0 +1,57 @@
+import { forViewer } from './markdown.mjs'
+import { createServer } from 'node:http'
+import { spawn } from 'node:child_process'
+import { auth, closeAuth } from './auth.mjs'
+import { execute } from './engine.mjs'
+
+const host = '127.0.0.1:4387'
+const server = createServer(async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('Content-Type', 'application/json')
+  if (req.headers.host !== host || req.headers.origin || req.headers['x-bakery'] !== 'preview') {
+    return res.writeHead(403).end('{}')
+  }
+  try {
+    const url = new URL(req.url, 'http://' + host)
+    const action = url.pathname.slice(1)
+    if (
+      req.method === 'POST' &&
+      ['update', 'discard', 'auth'].includes(action) &&
+      req.headers['content-type'] === 'application/json'
+    ) {
+      let body = ''
+      req.setEncoding('utf8')
+      for await (const chunk of req) {
+        body += chunk
+        if (body.length > 4096) throw Error('Request too large')
+      }
+      if (action === 'auth') {
+        const { method } = JSON.parse(body)
+        if (method === 'open') {
+          spawn('/usr/bin/open', ['https://github.com/login/device'], { stdio: 'ignore' })
+          return res.end('{}')
+        }
+        if (!['status', 'start', 'poll', 'cancel', 'signOut'].includes(method)) throw Error('Invalid action')
+        return res.end(JSON.stringify(await auth(method)))
+      }
+      return res.end(JSON.stringify(forViewer(await execute(action, JSON.parse(body)))))
+    }
+    if (req.method !== 'GET' || !['repos', 'search', 'get'].includes(action))
+      throw Error('Unsupported operation')
+    const args = Object.fromEntries(url.searchParams)
+    args.number = Number(args.number)
+    const result = forViewer(await execute(action, args, args.mode))
+    res.end(JSON.stringify(result && action === 'repos' ? { ...result, initial: process.argv[2] } : result))
+  } catch (e) {
+    res.writeHead(400).end(JSON.stringify({ error: e.message }))
+  }
+})
+server.listen(4387, '127.0.0.1', () => {
+  console.log('Bakery Preview listening on ' + host)
+  const app = spawn('dist/standalone/Bakery.app/Contents/MacOS/Bakery', [], { stdio: 'inherit' })
+  app.on('exit', (code) => {
+    closeAuth()
+    server.close()
+    process.exitCode = code
+  })
+})

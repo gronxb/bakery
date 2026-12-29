@@ -1,0 +1,28 @@
+{
+  "name": "bakery",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "build": "npm run build:auth && bake package desktop --target mac --viewport 1280x800 --no-sign --no-notarize",
+    "start": "node server.mjs",
+    "mcp": "node mcp.mjs",
+    "dry-run": "node migration/plan.mjs",
+    "build:ios": "bake package ios --standalone --simulator --viewport 393x852",
+    "build:auth": "mkdir -p dist && swiftc shared/GitHubSession.swift macos/Auth.swift -o dist/BakeryAuth"
+  },
+  "dependencies": {
+    "@bake-native/core": "0.13.0",
+    "@bake-native/react": "0.13.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "bake-native": "0.13.0",
+    "marked": "18.4.5",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "4.6.7"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}
