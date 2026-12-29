@@ -91,10 +91,18 @@ export async function confirmEmpty(query: ReturnType<typeof repository>, sha: st
     throw Error('Repository changed. Refresh before declaring completion.')
 }
 
+export function implementationStep(readOnly: boolean) {
+  return readOnly
+    ? { next: 'reserved', canStart: false, instruction: 'Hold for an authorized start or release after confirming stop.' }
+    : { next: 'implement' }
+}
+
 export async function coordinate(action: string, args: Args): Promise<unknown> {
   const repo = args.repo.toLowerCase()
   repository(repo)
-  const { id } = await auth('status')
+  const { id, readOnly } = await auth('status', repo)
+  if (readOnly && (args.apply || ['start', 'submit', 'verify_main'].includes(action)))
+    throw Error('Read-only installation. Use reservations and planning only.')
   if (args.account && args.account !== (id || 'public')) throw Error('Account changed. Reopen Bakery.')
   const get = (path: string) => (id ? api(id, path) : publicGet(path))
   const root = 'repos/' + repo
@@ -201,7 +209,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
   }
   if (action === 'next' || action === 'swarm') {
     const board = await loadBoard()
-    return action === 'next' ? board : frame(board, args.limit ?? 6)
+    return action === 'next' ? board : frame(board, args.limit ?? 6, readOnly)
   }
   const stopping = action === 'recover' || (action === 'report_check' && args.verdict === 'released')
   const releasingPull = action === 'finish_pull' && args.outcome === 'released'
@@ -386,7 +394,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
           throw Error('Refresh after reconciliation.')
       }
       return {
-        ...frame(board, args.limit ?? 6),
+        ...frame(board, args.limit ?? 6, readOnly),
         cursor,
         deliveries,
         maxActive: board.team.maxActive,
@@ -395,6 +403,8 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
       }
     }
     if (action === 'accept') {
+      if (readOnly && worker.role === 'implement')
+        throw Error('Read-only installation. Use bakery_take to reserve without starting.')
       const existing = local.request(agent, args.requestId)
       const job = existing
         ? { next: 'implement', claim: existing }
@@ -452,7 +462,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
             owner: agent,
             requestId: args.requestId,
           })
-          return { next: 'implement', issue, claim, base: board.main.sha }
+          return { ...implementationStep(readOnly), issue, claim, base: board.main.sha }
         } catch (error) {
           if (error.message === capacityFull) return { next: 'wait', reason: capacityFull }
           if (current || !local.list().some((c) => c.number === issue.number && c.owner !== agent))
@@ -568,6 +578,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
   if (action !== 'claim') throw Error('Unknown operation')
   return {
     authority,
+    ...(readOnly ? implementationStep(true) : {}),
     ...local.claim(rows, args.number, args.owner, args.requestId, args.revision, args.scope, linked),
   }
 }

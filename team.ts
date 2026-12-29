@@ -20,7 +20,7 @@ type Check = Work & {
   evidence?: string
 }
 type Report = Work & { task?: TaskIdentity; agent: string; issue: number; evidence: string; at: number }
-type LivePull = Pick<PullSummary, 'number' | 'head' | 'base' | 'profile' | 'issues' | 'labels'>
+type LivePull = Pick<PullSummary, 'number' | 'head' | 'base' | 'profile' | 'issues' | 'labels'> & { blocker?: boolean }
 
 export function team(db: DatabaseSync, repo: string) {
   const jobs = reservations(db, repo)
@@ -217,24 +217,13 @@ export function team(db: DatabaseSync, repo: string) {
         jobs.list().some((j) => j.owner === agent)
       )
         throw Error('Finish the current assignment first.')
-      const reserved = reviews.list()
-      for (const p of pulls) {
-        if (
-          !p.head ||
-          !p.base ||
-          !linked(p, agent, submitted) ||
-          reserved.some((r) => r.number === p.number && r.outcome === 'active')
-        )
-          continue
-        const prior = list.filter((c) => c.number === p.number && c.outcome !== 'released')
-        if (
-          prior.some(
-            (c) => (c.outcome === 'active' && !same(c, p)) || (c.outcome === 'blocked' && same(c, p)),
-          )
-        )
-          continue
-        for (const check of p.profile?.slices ?? []) {
-          if (!worker.capabilities.includes(check) || prior.some((c) => same(c, p) && c.check === check))
+      for (const handoff of handoffs(pulls, submitted, list)) {
+        if (handoff.next !== 'Verify changes') continue
+        const p = pulls.find((p) => p.number === handoff.number)
+        if (!p?.head || !p.base || !linked(p, agent, submitted)) continue
+        for (const check of handoff.missing ?? []) {
+          if (!worker.capabilities.includes(check) ||
+              list.some((c) => same(c, p) && c.check === check && c.outcome === 'active'))
             continue
           const job: Check = {
             number: p.number,
@@ -287,21 +276,8 @@ export function team(db: DatabaseSync, repo: string) {
   function completed(issue: number, number: number, head: string, main: string) {
     db.prepare('INSERT OR REPLACE INTO landings VALUES(?,?,?,?,?)').run(repo, issue, number, head, main)
   }
-  function summary(pulls: LivePull[]) {
-    const all = checks()
-    const roster = db
-      .prepare('SELECT payload,seen FROM agents WHERE repo=?')
-      .all(repo)
-      .map((r) => ({ ...(JSON.parse(String(r.payload)) as Member), seen: Number(r.seen) }))
-    const submissions = latest()
-    const landed = db.prepare('SELECT * FROM landings WHERE repo=?').all(repo)
-    const awaitingMain = submissions
-      .filter(
-        (r) =>
-          !pulls.some((p) => p.number === r.number) &&
-          !landed.some((l) => l.issue === r.issue && l.number === r.number && l.head === r.head),
-      )
-      .map((r) => ({ ...r, next: 'Check closure and main evidence' }))
+  function handoffs(pulls: LivePull[], submissions: Report[], all: Check[]) {
+    const blockers = new Set(pulls.filter((p) => p.blocker).map((p) => p.number))
     const reserved = reviews.list()
     const work = pulls.flatMap((p) => {
       const report = submissions.find((r) => r.number === p.number)
@@ -331,6 +307,28 @@ export function team(db: DatabaseSync, repo: string) {
                     : 'Check independent approval'
       return [{ ...report, base: p.base, missing, next }]
     })
+    return work.sort((a, b) =>
+      Number(blockers.has(b.number)) - Number(blockers.has(a.number)) ||
+      Number(b.missing?.length === 1) - Number(a.missing?.length === 1) ||
+      a.at - b.at || a.number - b.number,
+    )
+  }
+  function summary(pulls: LivePull[]) {
+    const all = checks()
+    const roster = db
+      .prepare('SELECT payload,seen FROM agents WHERE repo=?')
+      .all(repo)
+      .map((r) => ({ ...(JSON.parse(String(r.payload)) as Member), seen: Number(r.seen) }))
+    const submissions = latest()
+    const landed = db.prepare('SELECT * FROM landings WHERE repo=?').all(repo)
+    const awaitingMain = submissions
+      .filter(
+        (r) =>
+          !pulls.some((p) => p.number === r.number) &&
+          !landed.some((l) => l.issue === r.issue && l.number === r.number && l.head === r.head),
+      )
+      .map((r) => ({ ...r, next: 'Check closure and main evidence' }))
+    const work = handoffs(pulls, submissions, all)
     return {
       maxActive: maxActive(),
       roster,

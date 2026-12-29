@@ -1,3 +1,4 @@
+import { frame } from '../swarm.ts'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
@@ -238,4 +239,41 @@ test('expired inspections, verification and issues share one slot until a confir
   assert.throws(start, /capacity reached/)
   pool.finish('tester', verification.fence, 'pass', 'tested', pull)
   assert.equal(start().number, 2)
+})
+
+test('verification briefs and claims prioritize blockers, then the last missing check on the current base', (t) => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const pool = team(db, repo)
+  const jobs = reservations(db, repo)
+  const pulls = [1, 2].map((n) => {
+    const row = issue(n)
+    const p = { ...pull, number: n + 10, issues: [n], profile: profile(['src/a.ts'], 5), blocker: false }
+    const claim = jobs.claim([row], n, 'owner', 'job' + n, 'r1', row.scope)
+    pool.submit('owner', n, claim.fence, p, 'built')
+    return p
+  })
+  pool.register({ agent: 'reviewer', role: 'verify', capabilities: pulls[0].profile.slices })
+  const first = pool.take('reviewer', 'first', [pulls[1]])
+  pool.finish('reviewer', first.fence, 'pass', 'reproduced', pulls[1])
+  function recommended() {
+    const delivery = {
+      branch: 'main', main: { sha: 'main', state: 'passed', problems: [], count: 1 }, truncated: false,
+      pulls: pulls.map(p => ({ ...p, target: 'main', ci: 'SUCCESS', nextAction: 'Inspect checks' })),
+    }
+    const board = dashboard(repo, 'local-coordinator-only', delivery as any, [], [], 2, [], pool.summary(pulls))
+    const brief = frame(board, 2).briefs[0]
+    assert.equal(brief.kind, 'verify_pull')
+    return brief.number
+  }
+  assert.equal(recommended(), 12)
+  pulls[0].blocker = true
+  assert.equal(recommended(), 11)
+  const urgent = pool.take('reviewer', 'urgent', pulls)
+  assert.equal(urgent.number, 11)
+  pool.finish('reviewer', urgent.fence, 'released', 'stopped')
+  pulls[0].blocker = false
+  assert.equal(pool.take('reviewer', 'last', pulls).number, 12)
+  pulls[1].base = 'new-main'
+  assert.equal(recommended(), 11)
 })

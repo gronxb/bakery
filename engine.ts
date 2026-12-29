@@ -30,11 +30,12 @@ export type RequestArgs = {
   patch?: { title?: string; priority?: string | null }
 }
 export async function execute(action: string, args: RequestArgs = {}, mode = 'auto') {
-  const { id: account } = await auth('status')
+  const { id: account } = await auth('status', args.repo)
   if (args.account !== undefined && args.account !== (account || 'public'))
     throw Error('Account changed. Reopen Bakery.')
   const store = database(account)
-  const { repo, number, query, group, revision, version, patch } = args
+  const { number, query, group, revision, version, patch } = args
+  const repo = args.repo?.toLowerCase()
   if (action !== 'repos') repository(repo)
   const list = action === 'search'
   const detail = !list && action !== 'repos'

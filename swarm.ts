@@ -44,9 +44,10 @@ type Brief = { base: string; done: string } & (
     })
 )
 
-export function frame(board: Dashboard, limit: number) {
+export function frame(board: Dashboard, limit: number, reservationOnly = false) {
   const common = {
     repo: board.repo,
+    reservationOnly,
     next: board.next,
     authority: board.authority,
     dispatched: false,
@@ -67,9 +68,11 @@ export function frame(board: Dashboard, limit: number) {
   limit = Math.min(limit, board.team?.maxActive ?? limit)
   const available = Math.max(0, limit - board.progress.active)
   if (!board.truncated)
-    for (const p of pulls) {
-      if (!('handoff' in p) || p.handoff?.next !== 'Verify changes') continue
-      for (const check of p.handoff.missing ?? []) {
+    for (const handoff of board.team?.work ?? []) {
+      if (handoff.next !== 'Verify changes') continue
+      const p = pulls.find((p) => p.number === handoff.number)
+      if (!p?.head || !p.base) continue
+      for (const check of handoff.missing ?? []) {
         if (
           board.team.checks.some((c) => c.number === p.number && c.outcome === 'active' && c.check === check)
         )
@@ -132,7 +135,7 @@ export function frame(board: Dashboard, limit: number) {
         base: main.sha,
         branch,
         claimRequired: true,
-        done: 'Claim before any work. Verify the issue acceptance criteria and report evidence for the exact commit.',
+        done: reservationOnly ? 'Reserve only. Do not start implementation.' : 'Claim before any work. Verify the issue acceptance criteria and report evidence for the exact commit.',
       })
   }
   if (board.authority !== 'local-coordinator-only' || !ready.length) {

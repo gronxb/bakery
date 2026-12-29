@@ -6,6 +6,7 @@ The lead owns the objective. Keep one accountable worker on each implementation.
 
 - [Linear delegation](https://linear.app/docs/assigning-issues) separates responsibility from delegated execution. Bakery keeps GitHub assignees distinct from worker reservations.
 - [pstack autopilot](https://github.com/cursor/plugins/blob/main/pstack/skills/poteto-mode/playbooks/autopilot-full.md) and [swarm](https://github.com/cursor/plugins/blob/main/pstack/skills/swarm/SKILL.md) inform the one-owner rule and separate, revision-specific verification slices.
+- [Ready PRs](https://github.com/okwasniewski/skills/blob/15eb7be9c60a955424d3ab7642eecc2e9bf88d3f/skills/ready-prs/SKILL.md) motivates prioritizing work one check from completion. Bakery ranks handed-off PRs that unblock others first, then those with one missing check, then older handoffs. Both the plan and the actual reservation use this order.
 - [Symphony](https://github.com/openai/symphony/blob/main/SPEC.md) describes reconciling tracker state with running work. Bakery rereads GitHub before granting work and keeps an expired reservation blocked until the previous worker stops.
 - [Scaling agent systems](https://arxiv.org/abs/2512.08296) and [multi-agent failure modes](https://arxiv.org/abs/2503.13657) motivate selective parallelism and explicit handoffs. Neither study measures this repository.
 - [Uber SubmitQueue](https://www.uber.com/jp/en/blog/bypassing-large-diffs-in-submitqueue/) and [Mergify batches](https://docs.mergify.com/merge-queue/batches/) motivate testing likely combinations early. A speculative result covers only that combination.
@@ -30,7 +31,7 @@ Compare equivalent work over two seven-day periods. Count unique issues with ver
 
 ## Coordinating several machines
 
-A worker identity belongs to a named slot on one device. Run `bakery agent NAME --via HOST` on a trusted peer to generate its SSH stdio configuration. Use the local form without `--via` on the designated host. The host needs a signed-in desktop companion, exactly one matching repository marker and the account/repository binding or explicit coordinator environment setting. Registering a slot creates no compute job. The roster shows recorded identities, including idle and disconnected workers.
+A worker identity belongs to a named slot on one device. Run `bakery agent NAME --via HOST` on a trusted peer to generate its SSH stdio configuration. Use the local form without `--via` on the designated host. The host needs a signed-in desktop companion or installation authentication, exactly one matching repository marker and the account/repository binding or explicit coordinator environment setting. Registering a slot creates no compute job. The roster shows recorded identities, including idle and disconnected workers.
 
 Keep one lead thread. On each handoff, review `bakery_team` and the current `bakery_swarm` snapshot. Refresh the oldest overlapping PRs first. Age is measured from the last commit, not from approval. Start independent verification as soon as an author hands off. Preserve one integration writer. Never wait to fill a train. Track the exact tested target and head. Reject stale evidence when either changes. A stopped worker can recover a lost fence by its original take request ID. Expiry alone never proves a worker stopped.
 
@@ -60,3 +61,15 @@ Keep the cursor from `bakery_orchestrate` or `bakery_team` and use `bakery_wait`
 ## Independent approval
 
 On BakeNative, look at `approvals` in the team, swarm or next snapshot. These are requests for an independent review. A candidate needs a complete snapshot, healthy main and an actionable gate. Sensitive changes requiring an impact check stay separate. Bakery keeps the first local observation of each eligible PR, head and target in the account cache. The minutes are elapsed time since that observation, not a GitHub approval timestamp. Unobserved changes between reads are possible. A changed head, target or observed hold resets the clock. Stack blockers retain priority, then older requests go first. Only the repository's authorized reviewer can approve.
+
+## Installation authentication on a dedicated coordinator
+
+For unattended planning on macOS, configure only the coordinator's MCP process. Set `BAKERY_COORDINATOR` to the repository slug and `BAKERY_INSTALLATION_FILE` to the absolute path of a local JSON file. Use a dedicated directory outside the checkout with mode 0700. Keep the JSON and the GitHub App private key named `app.pem` together with mode 0600. Only the coordinator account should have access. The key can authorize other installations of the app, so never distribute it to workers or include it in an MCP config.
+
+```json
+{"appId":1,"installationId":2,"repositoryId":3,"repo":"owner/repo"}
+```
+
+Replace the example IDs with the numeric GitHub IDs. Restart the MCP process after key rotation. The coordinator requests read access to issues, pull requests, checks, commit statuses, contents and metadata for one repository. It renews through Octokit and retries a rejected token once on HTTP 401. It never falls back to personal credentials. The desktop login remains separate.
+
+Confirm `bakery_swarm` returns a fresh board with local coordinator authority. Use `bakery_take` for a reservation and `bakery_report_check` for independent verification. Implementation starts, GitHub stage changes and landing publication require a separately authorized writer. Keep a single merge writer. If GitHub is unreachable, reconcile current reservations and refresh before starting new work.

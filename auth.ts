@@ -4,8 +4,10 @@ import { fileURLToPath } from 'node:url'
 
 const local = (path) => fileURLToPath(new URL(path, import.meta.url))
 const config = process.env.BAKERY_CLIENT_ID_FILE || local('./ios/App/GitHubClientID.txt')
+const file = process.env.BAKERY_INSTALLATION_FILE
+const machine = file === undefined ? null : (await import('./installation.ts')).installation(file)
 let windows
-if (process.platform === 'win32') {
+if (!machine && process.platform === 'win32') {
   const { dataDir } = await import('./paths.ts')
   const { join } = await import('node:path')
   const { readFileSync, existsSync, mkdirSync } = await import('node:fs')
@@ -39,6 +41,7 @@ function start() {
   })
 }
 function send(request) {
+  if (machine) return machine(request)
   if (windows) return windows(request)
   if (!helper) start()
   return new Promise((resolve, reject) => {
@@ -46,7 +49,7 @@ function send(request) {
     helper.stdin.write(JSON.stringify(request) + '\n')
   })
 }
-export const auth = (action) => send({ action })
+export const auth = (action, repo?: string) => send(repo ? { action, repo } : { action })
 export const api = (account: string, path: string, query?: string) => send({ account, path, query })
 export function createLabel(account: string, path: string, label: object) {
   if (!/^repos\/[\w-]+\/[\w.-]+(?:\/issues\/[1-9][0-9]*)?\/labels$/.test(path)) throw Error('Invalid label path')

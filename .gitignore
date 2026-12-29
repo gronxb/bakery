@@ -16,3 +16,4 @@ ios/App/Info.plist
 ios/App/BakeNativeBrand.xcassets/
 ios/build/
 ios/App/GitHubClientID.txt
+*.pem

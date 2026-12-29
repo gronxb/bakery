@@ -51,6 +51,7 @@ execFileSync(
 const deps = [
   '@modelcontextprotocol/sdk',
   '@napi-rs/keyring',
+  '@octokit/auth-app',
   '@optique/core',
   '@optique/run',
   'marked',
