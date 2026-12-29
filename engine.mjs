@@ -1,6 +1,6 @@
 import { auth } from './auth.mjs'
 import { mkdirSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { dataDir } from './paths.mjs'
 import { join } from 'node:path'
 import { Store, issueKey } from './sync.mjs'
 import { read, search, checkRevision } from './domain.mjs'
@@ -10,13 +10,7 @@ process.umask(0o077)
 const stores = new Map()
 function database(account) {
   if (!stores.has(account)) {
-    const dir = join(
-      homedir(),
-      'Library',
-      'Application Support',
-      'Bakery Preview',
-      account ? 'github-' + account : 'public',
-    )
+    const dir = join(dataDir, account ? 'github-' + account : 'public')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     stores.set(account, new Store(join(dir, 'issues.sqlite')))
   }

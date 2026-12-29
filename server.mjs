@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { auth, closeAuth } from './auth.mjs'
 import { execute } from './engine.mjs'
 
+const windows = process.platform === 'win32'
 const host = '127.0.0.1:4387'
 const server = createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
@@ -28,7 +29,9 @@ const server = createServer(async (req, res) => {
       if (action === 'auth') {
         const { method } = JSON.parse(body)
         if (method === 'open') {
-          spawn('/usr/bin/open', ['https://github.com/login/device'], { stdio: 'ignore' })
+          const url = 'https://github.com/login/device'
+          if (windows) spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { stdio: 'ignore' })
+          else spawn('/usr/bin/open', [url], { stdio: 'ignore' })
           return res.end('{}')
         }
         if (!['status', 'start', 'poll', 'cancel', 'signOut'].includes(method)) throw Error('Invalid action')
@@ -48,7 +51,8 @@ const server = createServer(async (req, res) => {
 })
 server.listen(4387, '127.0.0.1', () => {
   console.log('Bakery Preview listening on ' + host)
-  const app = spawn('dist/standalone/Bakery.app/Contents/MacOS/Bakery', [], { stdio: 'inherit' })
+  const executable = windows ? 'windows/Bakery.exe' : 'Bakery.app/Contents/MacOS/Bakery'
+  const app = spawn('dist/standalone/' + executable, [], { stdio: 'inherit' })
   app.on('exit', (code) => {
     closeAuth()
     server.close()

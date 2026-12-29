@@ -11,12 +11,14 @@
     "mcp": "node mcp.mjs",
     "dry-run": "node migration/plan.mjs",
     "build:ios": "bake package ios --standalone --simulator --viewport 393x852",
-    "build:auth": "mkdir -p dist && swiftc shared/GitHubSession.swift macos/Auth.swift -o dist/BakeryAuth"
+    "build:auth": "mkdir -p dist && swiftc shared/GitHubSession.swift macos/Auth.swift -o dist/BakeryAuth",
+    "build:windows": "bake package desktop --target windows --viewport 1280x800 --no-sign"
   },
   "dependencies": {
     "@bake-native/core": "0.13.0",
     "@bake-native/react": "0.13.0",
     "@modelcontextprotocol/sdk": "1.32.3",
+    "@napi-rs/keyring": "2.1.3",
     "bake-native": "0.13.0",
     "marked": "18.4.5",
     "react": "19.3.1",

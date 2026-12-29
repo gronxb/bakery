@@ -8,7 +8,7 @@ include:
     relativePaths: false
 settings:
   base:
-    BAKENATIVE_DISPLAY_NAME: "Bakery"
+    BAKENATIVE_DISPLAY_NAME: "Bakery App"
 options:
   bundleIdPrefix: dev.bakery.preview
   deploymentTarget:

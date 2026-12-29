@@ -3,6 +3,15 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
 const local = (path) => fileURLToPath(new URL(path, import.meta.url))
+let windows
+if (process.platform === 'win32') {
+  const { readFileSync, existsSync } = await import('node:fs')
+  const { windowsSession } = await import('./windows/auth.mjs')
+  const { AsyncEntry } = await import('@napi-rs/keyring')
+  const config = local('./ios/App/GitHubClientID.txt')
+  const id = existsSync(config) ? readFileSync(config, 'utf8').trim() : ''
+  windows = windowsSession(id, id && new AsyncEntry('dev.bakery.preview', id))
+}
 let helper
 const queue = []
 function start() {
@@ -27,6 +36,7 @@ function start() {
   })
 }
 function send(request) {
+  if (windows) return windows(request)
   if (!helper) start()
   return new Promise((resolve, reject) => {
     queue.push({ resolve, reject })
