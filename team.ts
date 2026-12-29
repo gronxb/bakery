@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises'
+import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { reservations, type Claim, type TaskIdentity } from './queue.ts'
@@ -28,8 +29,9 @@ export function team(db: DatabaseSync, repo: string) {
     CREATE TABLE IF NOT EXISTS slices(repo TEXT, request TEXT, payload TEXT, PRIMARY KEY(repo,request));`)
   // Publish a wake-up in the same transaction as a reservation or handoff.
   db.exec('CREATE TABLE IF NOT EXISTS queue_changes(repo TEXT PRIMARY KEY, revision INTEGER NOT NULL)')
-  for (const table of ['reservations', 'inspections', 'reports', 'slices', 'landings']) {
+  for (const table of ['reservations', 'inspections', 'reports', 'slices', 'landings', 'agents']) {
     for (const event of ['INSERT', 'UPDATE']) {
+      if (table === 'agents' && event === 'UPDATE') continue // Last-seen heartbeats.
       db.exec(`CREATE TRIGGER IF NOT EXISTS notify_${table}_${event} AFTER ${event} ON ${table}
         BEGIN
           INSERT INTO queue_changes VALUES(NEW.repo,1)
@@ -62,23 +64,21 @@ export function team(db: DatabaseSync, repo: string) {
       throw e
     }
   }
-  function register(member: Member) {
-    if (
-      jobs.list().some((j) => j.owner === member.agent) ||
-      checks().some((c) => c.agent === member.agent && c.outcome === 'active')
-    ) {
-      const existing = db
-        .prepare('SELECT payload FROM agents WHERE repo=? AND agent=?')
-        .get(repo, member.agent)
-      if (existing?.payload !== JSON.stringify(member)) throw Error('Stop active work before changing roles.')
+  function register(entry: Member) {
+    const { agent } = entry
+    const existing = db.prepare('SELECT payload FROM agents WHERE repo=? AND agent=?').get(repo, agent)
+    if (existing) {
+      const prior: Member = JSON.parse(String(existing.payload))
+      if (prior.role === entry.role && isDeepStrictEqual(new Set(prior.capabilities), new Set(entry.capabilities)))
+        return member(agent)
     }
-    db.prepare('INSERT OR REPLACE INTO agents VALUES(?,?,?,?)').run(
-      repo,
-      member.agent,
-      JSON.stringify(member),
-      Date.now(),
+    if (
+      jobs.list().some((j) => j.owner === agent) ||
+      checks().some((c) => c.agent === agent && c.outcome === 'active')
     )
-    return member
+      throw Error('Stop active work before changing roles.')
+    db.prepare('INSERT OR REPLACE INTO agents VALUES(?,?,?,?)').run(repo, agent, JSON.stringify(entry), Date.now())
+    return entry
   }
   function member(agent: string) {
     const row = db.prepare('SELECT payload FROM agents WHERE repo=? AND agent=?').get(repo, agent)

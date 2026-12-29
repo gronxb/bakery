@@ -193,3 +193,52 @@ test('a root issue keeps its native status and a last-moment reassignment preven
   )
   assert.equal((await writer('team')).reservations.length, 1)
 })
+
+test('eight writers race for four independent issues and refill one freed slot exactly once', async (t) => {
+  const { home, connect } = workspace(t, 'org/repo')
+  writeFileSync(join(home, 'parallel'), '')
+  const lead = await connect('lead', 'verify', ['main'])
+  const workers = await Promise.all(
+    Array.from({ length: 8 }, (_, i) => connect('worker-' + i, 'implement')),
+  )
+  const wave = (clients: typeof workers) =>
+    Promise.all(
+      clients.map(async (call) => {
+        const requestId = randomUUID()
+        return { call, requestId, job: await call('accept', { requestId }) }
+      }),
+    )
+  const first = await wave(workers)
+  const running = first.filter((r) => r.job.next === 'implement')
+  const waiting = first.filter((r) => r.job.next === 'wait')
+  assert.deepEqual(running.map((r) => r.job.issue.number).sort(), [1, 2, 3, 4])
+  assert.equal(waiting.length, 4)
+  const { cursor, progress } = await lead('team')
+  assert.equal(progress.active, 4)
+  const stopped = running[0]
+  await stopped.call('recover', { kind: 'issue', requestId: stopped.requestId, stopped: true })
+  assert.equal((await lead('wait', { cursor, seconds: 1 })).changed, true)
+  const next = await wave(waiting.map((r) => r.call))
+  const replacement = next.filter((r) => r.job.next === 'implement')
+  assert.equal(replacement.length, 1)
+  assert.equal(replacement[0].job.issue.number, stopped.job.issue.number)
+  assert.notEqual(replacement[0].job.claim.fence, stopped.job.claim.fence)
+  assert.equal((await lead('orchestrate', { limit: 4 })).progress.active, 4)
+})
+
+test('a lead can wait directly on a cycle and wakes only for meaningful roster changes', async (t) => {
+  const { connect } = workspace(t, 'org/repo')
+  const lead = await connect('lead', 'verify', ['main'])
+  const first = await lead('orchestrate')
+  assert.equal(typeof first.cursor, 'number')
+  const worker = await connect('newcomer', 'implement', ['apple'])
+  assert.equal((await lead('wait', { cursor: first.cursor, seconds: 1 })).changed, true)
+  const second = await lead('orchestrate')
+  await worker('register', { role: 'implement', capabilities: ['apple'] })
+  assert.equal((await lead('team')).cursor, second.cursor)
+  await worker('register', { role: 'implement', capabilities: ['apple', 'android'] })
+  const changed = await lead('wait', { cursor: second.cursor, seconds: 1 })
+  assert.equal(changed.changed, true)
+  await worker('register', { role: 'implement', capabilities: ['android', 'apple'] })
+  assert.equal((await lead('team')).cursor, changed.cursor)
+})

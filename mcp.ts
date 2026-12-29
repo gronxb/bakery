@@ -117,7 +117,7 @@ tool(
 )
 tool(
   'wait',
-  'Wait for local assignment changes after the bakery_team cursor. No GitHub polling or dispatch. Refresh live evidence before acting.',
+  'Wait for local roster or assignment changes after a bakery_orchestrate or bakery_team cursor. No GitHub polling or dispatch. Refresh live evidence before acting.',
   {
     repo,
     cursor: z.number().int().nonnegative(),

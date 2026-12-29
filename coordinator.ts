@@ -348,6 +348,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     if (action === 'orchestrate') {
       if (worker.role !== 'verify' || !worker.capabilities.includes('main'))
         throw Error('Register an independent lead with main verification capability.')
+      let cursor = members.cursor()
       let board = await loadBoard()
       if (board.stale === true || board.truncated || !board.team) throw Error('Refresh the live coordinator.')
       const deliveries: { issue: number; result?: unknown; blocked?: string }[] = []
@@ -376,12 +377,14 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
             deliveries.push({ issue: landing.issue, blocked: error.message })
           }
         }
+        cursor = members.cursor()
         board = await loadBoard()
         if (board.stale === true || board.truncated || !board.team)
           throw Error('Refresh after reconciliation.')
       }
       return {
         ...frame(board, args.limit ?? 6),
+        cursor,
         deliveries,
         workers: board.team.roster,
         mergeWriter: 'external',

@@ -150,6 +150,16 @@ export async function api(_, path: string, query = '') {
     return { data: { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes } } } }
   }
   if (path.includes('/labels?')) return [{ name: 'bakery:coordinator:' + 'a'.repeat(24) }]
+  if (existsSync(join(process.env.HOME, 'parallel'))) {
+    const issues = [1, 2, 3, 4].map((number) => ({
+      ...issue,
+      number,
+      body: issue.body.replace('docs', 'docs/' + number),
+    }))
+    if (path.includes('/issues?')) return issues
+    const item = issues.find((item) => path.endsWith('/issues/' + item.number))
+    if (item) return item
+  }
   if (path.includes('/issues?')) return [issue]
   if (path.endsWith('/issues/1')) return issue
   if (path.includes('/timeline?') || path.includes('/blocked_by?')) return []
