@@ -277,3 +277,26 @@ test('the lead can safely scale concurrent self-acceptance up and down across pr
   await lead('orchestrate', { maxActive: null })
   assert.equal((await lead('team')).maxActive, null)
 })
+
+test('a relay retry after reconnect preserves one reservation and a stopped request cannot start again', async (t) => {
+  const { connect } = workspace(t, 'org/repo')
+  const lead = await connect('lead', 'verify', ['main'])
+  // The same named worker recovers its persisted identity on a new stdio connection.
+  const first = await connect('builder', 'implement')
+  const retry = await connect('builder', 'implement')
+  const other = await connect('other', 'implement')
+  const requestId = randomUUID()
+  const [job, replay] = await Promise.all([
+    first('accept', { requestId }),
+    retry('accept', { requestId }),
+  ])
+  assert.equal(job.next, 'implement')
+  assert.equal(job.claim.fence, replay.claim.fence)
+  assert.equal((await other('accept', { requestId: randomUUID() })).next, 'wait')
+  assert.equal((await lead('team')).progress.active, 1)
+  await retry('recover', { kind: 'issue', stopped: true, requestId })
+  assert.equal((await lead('team')).progress.active, 0)
+  await assert.rejects(first('accept', { requestId }), /Spent or mismatched request/)
+  const replacement = await other('accept', { requestId: randomUUID() })
+  assert.notEqual(replacement.claim.fence, job.claim.fence)
+})

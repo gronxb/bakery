@@ -402,17 +402,21 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
             next: string
             claim?: import('./queue.ts').Claim
           })
-      if (job.next !== 'implement') return job
+      // A second connection can finish the same reservation while take is reading GitHub.
+      const reserved = job.next === 'wait' && worker.role === 'implement'
+        ? local.request(agent, args.requestId)
+        : job.claim
+      if (!reserved) return job
       const claim = (await coordinate('start', {
         repo,
         account: id,
-        number: job.claim.number,
-        fence: job.claim.fence,
+        number: reserved.number,
+        fence: reserved.fence,
       })) as Claim
       const branch = (await get(root)).default_branch
       const base = (await get(root + '/branches/' + encodeURIComponent(branch))).commit.sha
       if (!(await designated(repo, get, coordinatorLabel()))) throw Error('Coordinator changed before execution.')
-      const issue = row(await get(root + '/issues/' + job.claim.number))
+      const issue = row(await get(root + '/issues/' + reserved.number))
       if (
         issue.repo.toLowerCase() !== repo ||
         !matchesTask(issue, claim) ||
