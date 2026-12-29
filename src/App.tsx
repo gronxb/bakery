@@ -3,7 +3,7 @@ import { View as V, Text as T, Pressable, ScrollView, SafeAreaView, ActivityIndi
 import { Icon } from './Icon'
 import { Action as Button, Picker, Sidebar } from './Workspace'
 import { Editor } from './Editor'
-import { Markdown, Copy } from './Markdown'
+import { Markdown } from './Markdown'
 import { AppState } from '@bake-native/core'
 import { Account } from './Account'
 import { ios, auth, mobileRequest, openLink, desktopRequest } from './mobile'
@@ -41,7 +41,7 @@ const Row = memo(function Row({ item, select, selected, compact }) {
     </Pressable>
   )
 })
-function Detail({ item, select, close, save }) {
+function Detail({ item, select, close, save, error }) {
   const b = item.branch
   return (
     <ScrollView className={ios ? 'grow' : 'detail'}>
@@ -51,8 +51,7 @@ function Detail({ item, select, close, save }) {
           <T className="grow">
             {item.stage || item.repo} · #{item.number}
           </T>
-          <Copy source={item.source} />
-          {!!item.url && <Button on={() => openLink(item.url)}>GitHub ↗</Button>}
+          {!!item.url && <Button icon="github" label="Open issue on GitHub" on={() => openLink(item.url)} />}
           <Button icon="close" on={close} />
         </V>
         {!!item.title && <Editor item={item} save={save} />}
@@ -95,15 +94,16 @@ function Detail({ item, select, close, save }) {
             ))}
           </>
         )}
+        {!item.items && !error && (
+          <V className="loadingBody">
+            <ActivityIndicator size={20} color="#777985" accessibilityLabel="Loading issue" />
+          </V>
+        )}
         {!!item.body && <T className="heading">Description</T>}
         {!!item.body && <Markdown blocks={item.body} />}
         {!!item.comments?.length && <T className="heading">Recent comments</T>}
         {item.comments?.map((c) => (
           <V className="comment" key={c.url}>
-            <V className="line">
-              <V className="grow" />
-              <Copy source={c.source} />
-            </V>
             <Markdown blocks={c.body} />
           </V>
         ))}
@@ -291,6 +291,7 @@ function Board({ account, change }) {
       <SafeAreaView className="phone">
         {!!message && <T className="notice">{message}</T>}
         <Detail
+          error={message}
           save={save}
           key={item.url}
           item={item}
@@ -422,6 +423,7 @@ function Board({ account, change }) {
             </ScrollView>
             {item && (
               <Detail
+                error={message}
                 key={item.url}
                 item={item}
                 save={save}

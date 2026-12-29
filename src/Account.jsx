@@ -63,14 +63,14 @@ export function Account({ account, change }) {
           <T className="title">{challenge.code}</T>
           <T className="muted">Enter this code on GitHub, then return to Bakery.</T>
           <V className="line">
-            <Action active on={() => (ios ? openLink('https://github.com/login/device') : auth('open'))}>
+            <Action icon="github" active on={() => (ios ? openLink('https://github.com/login/device') : auth('open'))}>
               Open GitHub
             </Action>
             <Action on={() => run('cancel')}>Cancel</Action>
           </V>
         </>
       ) : account.configured ? (
-        <Action active on={() => run('start')}>
+        <Action icon="github" active on={() => run('start')}>
           {busy ? 'Connecting…' : 'Sign in with GitHub'}
         </Action>
       ) : (

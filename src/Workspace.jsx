@@ -5,7 +5,7 @@ import { Icon } from './Icon'
 
 export function Action({ icon, children, on, label, active = false }) {
   return (
-    <Pressable accessibilityLabel={label || icon} onPress={on}>
+    <Pressable accessibilityLabel={label} onPress={on}>
       <V className={'line action ' + (active ? 'chosen' : '')}>
         {icon && <Icon name={icon} />}
         {children && <T>{children}</T>}

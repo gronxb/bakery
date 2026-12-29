@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { markdown, forViewer } from '../markdown.mjs'
+import { markdown } from '../markdown.mjs'
 
 test('GitHub tasks stay on their content line and preserve nested checks, code, and table cells', () => {
   const blocks = markdown(
@@ -29,13 +29,4 @@ test('raw HTML is inert and only explicit web links reach the native opener', ()
       .map((r) => r.href),
     ['https://example.org/page'],
   )
-})
-
-test('copy includes original Markdown beyond the visible page and keeps comment sources separate', () => {
-  const body = '# Title\n\n' + 'A **bold** paragraph.\n\n'.repeat(70) + '- [x] last task\n'
-  const comment = '~~~js\nconst sample = 1\n~~~\n'
-  const { data } = forViewer({ data: { body, comments: [{ body: comment }] } })
-  assert.ok(data.body.length > 60)
-  assert.equal(data.source, body)
-  assert.equal(data.comments[0].source, comment)
 })

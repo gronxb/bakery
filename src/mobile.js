@@ -4,8 +4,7 @@ import { readMobile } from './mobileData.mjs'
 
 export const ios = Platform.OS === 'ios'
 const storage = () => NativeModuleRegistry.get('BakeryStore')
-export const copyText = (text) =>
-  ios ? storage().copyText(text) : NativeModuleRegistry.get('Clipboard').writeText(text)
+export const copyText = (text) => NativeModuleRegistry.get('Clipboard').writeText(text)
 export const openLink = (url) => (ios ? storage().open(url) : Linking.openURL(url))
 
 async function get(path) {
