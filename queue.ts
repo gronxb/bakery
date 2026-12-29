@@ -4,14 +4,31 @@ import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from 'node:crypto'
 
-export type Claim = {
+export type TaskIdentity = {
+  number: number
+  scope: Scope
+  parentUrl: string | null
+  assignment: string | null
+}
+export function matchesTask(ticket: Ticket, expected: TaskIdentity) {
+  return (
+    !!expected &&
+    ticket.number === expected.number &&
+    !ticket.children &&
+    !ticket.owners.length &&
+    (ticket.parent?.url ?? null) === expected.parentUrl &&
+    ticket.assign === expected.assignment &&
+    ticket.labels.filter((l) => l.toLowerCase().startsWith('bakery:assign:')).length <= 1 &&
+    isDeepStrictEqual(ticket.scope, expected.scope)
+  )
+}
+export type Claim = TaskIdentity & {
+  starting?: boolean
   started?: boolean
   generation: number
-  number: number
   owner: string
   fence: string
   expires: number
-  scope: Scope
   revision: string
 }
 const normalize = (s: string) => s.normalize().toLowerCase()
@@ -100,10 +117,15 @@ export function plan(rows: Ticket[], claims: Claim[], limit: number, linked: Lin
 
 export function validClaim(rows: Ticket[], own: Claim, claims: Claim[], linked: Links) {
   const other = claims.filter((c) => c.fence !== own.fence)
-  const candidates = own.started ? rows.map(r=>r.number===own.number && r.stage==='In Progress' && r.workflow==='ready'
-    ? {...r,stage:'Todo',group:'Open'} : r) : rows
+  const candidates = own.started
+    ? rows.map((r) =>
+        r.number === own.number && r.stage === 'In Progress' && ['ready', 'running'].includes(r.workflow)
+          ? { ...r, stage: 'Todo', group: 'Open', workflow: 'ready' as const }
+          : r,
+      )
+    : rows
   const row = plan(candidates, other, rows.length, linked).ready.find((r) => r.number === own.number)
-  return !!row && row.revision === own.revision && isDeepStrictEqual(row.scope, own.scope)
+  return !!row && row.revision === own.revision && matchesTask(row, own)
 }
 
 // One coordinator database. Expiration requires reconciliation, never silent reassignment.
@@ -148,7 +170,8 @@ export function reservations(db: DatabaseSync, repository: string) {
           throw Error('Spent or mismatched request. Reconcile the previous worker.')
         validate(rows, value, linked)
       } else {
-        if (owner.includes('@') && list().some(c=>c.owner===owner)) throw Error('Finish the current assignment first.')
+        if (owner.includes('@') && list().some((c) => c.owner === owner))
+          throw Error('Finish the current assignment first.')
         const row = plan(rows, list(), rows.length, linked).ready.find((r) => r.number === number)
         if (!row || row.revision !== revision || !isDeepStrictEqual(row.scope, scope))
           throw Error('Work is stale or unavailable. Run bakery_next again.')
@@ -158,6 +181,8 @@ export function reservations(db: DatabaseSync, repository: string) {
           owner,
           revision,
           scope: row.scope,
+          parentUrl: row.parent?.url ?? null,
+          assignment: row.assign,
           fence: randomUUID(),
           expires: Date.now() + 900000,
         }
@@ -202,12 +227,22 @@ export function reservations(db: DatabaseSync, repository: string) {
     if (!changed.changes) throw Error('Reservation changed')
     return stopped ? { released: true } : next
   }
-  function started(own:Claim,revision:string) {
-    const next={...own,started:true,revision}
-    const result=db.prepare('UPDATE reservations SET payload=? WHERE repo=? AND number=? AND payload=? AND released=0')
-      .run(JSON.stringify(next),repo,own.number,JSON.stringify(own))
-    if(!result.changes || own.expires<=Date.now())throw Error('Worker changed. Reconcile before starting.')
+  function request(owner: string, requestId: string): Claim | undefined {
+    const item = db
+      .prepare('SELECT payload FROM reservations WHERE repo=? AND request=? AND released=0')
+      .get(repo, requestId)
+    const claim = item && (JSON.parse(String(item.payload)) as Claim)
+    if (claim && claim.owner === owner && claim.generation === 1 && claim.expires > Date.now()) return claim
+  }
+  function started(own: Claim, revision?: string) {
+    if (own.expires <= Date.now()) throw Error('Worker expired.')
+    const next = { ...own, starting: !revision, started: !!revision, revision: revision ?? own.revision }
+    const result = db
+      .prepare('UPDATE reservations SET payload=? WHERE repo=? AND number=? AND payload=? AND released=0')
+      .run(JSON.stringify(next), repo, own.number, JSON.stringify(own))
+    if (!result.changes || own.expires <= Date.now())
+      throw Error('Worker changed. Reconcile before starting.')
     return next
   }
-  return { list, claim, finish, started }
+  return { list, claim, finish, started, request }
 }

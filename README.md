@@ -216,7 +216,7 @@ Planning is available everywhere. Reservations live in SQLite on one designated 
 
 ### Run a team from one thread
 
-The lead tracks `bakery_swarm` and `bakery_team`. Refill a slot when a worker finishes. Resolve failed checks and outstanding deliveries before opening more work. Each worker needs its own persistent identity. Generate a client configuration on the worker machine, then use the printed JSON in that worker's MCP client.
+The lead registers once with `bakery_register` using a unique name, role `verify` and capability `main`. Call `bakery_orchestrate` to reconcile deliveries and prepare the next wave. Use `bakery_swarm` for a non-writing preview. Inspect `bakery_team` for active work. Refill a slot when a worker finishes. Resolve failed checks and outstanding deliveries before opening more work. Each worker needs its own persistent identity. Generate a client configuration on the worker machine, then use the printed JSON in that worker's MCP client.
 
 ```sh
 bakery agent builder
@@ -225,15 +225,19 @@ bakery agent reviewer --via my-coordinator
 
 The first example runs on the coordinator. The second uses a preconfigured SSH alias on another trusted computer. SSH must already work non-interactively and find `bakery` and Node on the coordinator. All clients use the same coordinator database and signed-in GitHub account. Agent IDs identify assignments. SSH and host access control who can act. Keep credentials and the coordinator database on the host.
 
-Register each worker with `bakery_register`. Give implementers the capabilities and device names their tasks require. Verifiers can advertise `acceptance`, `regression`, `apple`, `android` or `cross-platform`. A request to take work reserves one matching assignment for 15 minutes. The host orchestrator supplies execution, budget and permissions. Adding workers only helps while independent work remains.
+Existing desktop MCP clients can pass a unique `name` to `bakery_register` without generating a separate configuration. Keep one identity per connection. Register each worker with `bakery_register`. Give implementers the capabilities and device names their tasks require. Verifiers can advertise `acceptance`, `regression`, `apple`, `android` or `cross-platform`. A request to take work reserves one matching assignment for 15 minutes. The host orchestrator supplies execution, budget and permissions. Adding workers only helps while independent work remains.
 
 A live coordinator returns `next: complete` when GitHub has zero open issues (including children) and PRs, the default branch passes, and no reservations or outstanding handoffs remain. An empty list of candidates can still mean blocked work. Inspect the [operations guide](docs/operations.md) before deploying a team.
+
+On the BakeNative coordinator, `bakery_accept` reserves one task and starts it. Workers accept their own assignments. Bakery publishes `bakery:ready` → `bakery:running` → `bakery:review` → `bakery:verified` on eligible issues. Only native children can also move through In progress, In review and Done. A verified top-level issue still requires GitHub closure. The lead calls `bakery_orchestrate` again after handoffs and merge events. Each call runs one bounded cycle. It never spawns processes to implement tasks or grants integration rights.
 
 ## MCP
 
 | Tool | Use |
 | --- | --- |
 | `bakery_swarm` · `bakery_next` | Get a bounded set of briefs or inspect candidates, owners and waits. |
+| `bakery_orchestrate` | Reconcile exact deliveries on the designated coordinator and return next steps. Can publish GitHub changes. |
+| `bakery_accept` | Reserve and start one assignment as the connected worker. Retry using the original request ID. |
 | `bakery_team` · `bakery_register` · `bakery_take` | Inspect the roster, register a worker, or reserve one matching assignment. |
 | `bakery_start` · `bakery_submit` · `bakery_refresh_handoff` | Start an issue, hand off an explicitly linked PR, or refresh a changed head as the original owner. |
 | `bakery_report_check` · `bakery_verify_main` | Report one independent check or reconcile verified delivery. On eligible BakeNative sub-issues these lifecycle calls can update GitHub status through completion. |

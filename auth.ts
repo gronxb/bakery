@@ -61,3 +61,9 @@ export function removePriority(account:string,path:string,name:string) {
 export function patchStatus(account: string, path: string, issueStatus: string) {
   return send({ account, path, issueStatus })
 }
+
+export function removeStage(account:string,path:string,name:string) {
+  if(!/^repos\/gronxb\/bake-native\/issues\/[1-9][0-9]*\/labels$/.test(path) ||
+    !/^bakery:(ready|running|review|blocked|verify|train)$/.test(name)) throw Error('Invalid Bakery stage')
+  return send({account,path,removeStage:name})
+}

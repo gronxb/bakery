@@ -1,4 +1,4 @@
-import { advance, completeDelivery } from './lifecycle.ts'
+import { advance, boundRead, completeDelivery } from './lifecycle.ts'
 import { verificationSlices } from './triage.ts'
 import { team, type Member } from './team.ts'
 import { issueTrack } from './triage.ts'
@@ -7,7 +7,8 @@ import { planTrains } from './train.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { auth, api, createLabel, patchStatus } from './auth.ts'
+import { moveStage, type StageIO } from './stage.ts'
+import { auth, api, createLabel, patchStatus, removeStage } from './auth.ts'
 import { repository, publicGet } from './github.ts'
 import type { Ticket } from './src/issues.ts'
 import { row } from './src/mobileData.ts'
@@ -15,7 +16,7 @@ import { inspections, type Inspection } from './inspection.ts'
 import { frame } from './swarm.ts'
 import { database } from './engine.ts'
 import { dataDir } from './paths.ts'
-import { plan, reservations, pullLinks, validClaim } from './queue.ts'
+import { plan, reservations, pullLinks, validClaim, matchesTask, type Claim } from './queue.ts'
 import { overview, gate, openPulls } from './delivery.ts'
 import { coordinatorLabel, configuredFor } from './setup.ts'
 import { ensureLabels, designated } from './labels.ts'
@@ -209,6 +210,8 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
   if (!local) throw Error('Use the designated BAKERY_COORDINATOR for this repository.')
   if (
     [
+      'orchestrate',
+      'accept',
       'recover',
       'refresh_handoff',
       'register',
@@ -253,24 +256,39 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
           (c) =>
             c.owner === agent && c.number === args.number && c.fence === args.fence && c.expires > Date.now(),
         )
+    const io: StageIO = {
+      get,
+      guard: async () => {
+        if (repo !== bakeNative || !(await designated(repo, get, coordinatorLabel())) || !owned())
+          throw Error('Worker changed.')
+      },
+      add: (path, name) => createLabel(id, path, { labels: [name] }),
+      remove: (path, name) => removeStage(id, path, name),
+    }
     const patch = async (path, status) => {
       if (repo !== bakeNative || !(await designated(repo, get, coordinatorLabel())) || !owned())
         throw Error('Worker changed.')
       return patchStatus(id, path, status)
     }
     if (action === 'start') {
-      const claim = owned()
+      let claim = owned()
       if (!claim || worker.role !== 'implement') throw Error('Active worker reservation required.')
-      await coordinate('validate_start', {
-        repo,
-        account: id,
-        number: claim.number,
-        revision: claim.revision,
-        fence: claim.fence,
-      })
-      if (repo !== bakeNative) return claim
-      const updated = await advance(claim, 'In progress', get, patch)
-      return updated ? local.started(claim, updated.updated_at) : claim
+      const validate = () =>
+        coordinate('validate_start', {
+          repo,
+          account: id,
+          number: claim.number,
+          revision: claim.revision,
+          fence: claim.fence,
+        })
+      if (!claim.starting) await validate()
+      if (repo !== bakeNative || claim.started) return claim
+      if (!claim.starting) claim = local.started(claim)
+      await advance(claim, 'In progress', get, patch)
+      const updated = await moveStage(claim.number, 'ready', 'running', io, claim)
+      claim = local.started(claim, updated.updated_at)
+      await validate()
+      return claim
     }
     if (action === 'verify_main') {
       if (repo !== bakeNative || worker.role !== 'verify')
@@ -300,18 +318,19 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
         )
       )
         throw Error('Check all closing links and independent verification results.')
-      const updated = await completeDelivery(
-        { issue, number, head, base, main, revision },
-        get,
-        async (path, value) => {
-          if (
-            !(await designated(repo, get, coordinatorLabel())) ||
-            (await get(root + '/branches/main')).commit.sha !== main
-          )
-            throw Error('Coordinator or main changed.')
-          return patchStatus(id, path, value)
-        },
-      )
+      const guard = async () => {
+        if (
+          !(await designated(repo, get, coordinatorLabel())) ||
+          (await get(root + '/branches/main')).commit.sha !== main
+        )
+          throw Error('Coordinator or main changed.')
+      }
+      const read = boundRead(get, members.task(issue))
+      await completeDelivery({ issue, number, head, base, main, revision }, read, async (path, value) => {
+        await guard()
+        return patchStatus(id, path, value)
+      })
+      const updated = await moveStage(issue, 'review', 'verified', { ...io, guard, get: read })
       members.completed(issue, number, head, main)
       return {
         issue,
@@ -320,11 +339,85 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
         head,
         state: updated.state,
         reason: updated.state_reason,
-        next: 'Have a maintainer replace bakery:ready with bakery:verified before dependents can start.',
+        workflow: 'verified',
+        next: updated.state === 'closed' ? 'refresh_dependents' : 'await_issue_closure',
       }
     }
     if (action === 'report_check' && args.verdict === 'released')
       return members.finish(agent, args.fence, 'released', args.evidence)
+    if (action === 'orchestrate') {
+      if (worker.role !== 'verify' || !worker.capabilities.includes('main'))
+        throw Error('Register an independent lead with main verification capability.')
+      let board = await loadBoard()
+      if (board.stale === true || board.truncated || !board.team) throw Error('Refresh the live coordinator.')
+      const deliveries: { issue: number; result?: unknown; blocked?: string }[] = []
+      if (repo === bakeNative && board.main.state === 'passed' && board.team.awaitingMain.length) {
+        const main = board.main.sha
+        const base = (await get(root + '/commits/' + main)).parents[0]?.sha
+        for (const landing of board.team.awaitingMain) {
+          if (landing.agent === agent) {
+            deliveries.push({ issue: landing.issue, blocked: 'Independent verifier required.' })
+            continue
+          }
+          try {
+            const issue = await get(root + '/issues/' + landing.issue)
+            const result = await coordinate('verify_main', {
+              repo,
+              account: id,
+              number: landing.issue,
+              pull: landing.number,
+              head: landing.head,
+              base,
+              main,
+              revision: issue.updated_at,
+            })
+            deliveries.push({ issue: landing.issue, result })
+          } catch (error) {
+            deliveries.push({ issue: landing.issue, blocked: error.message })
+          }
+        }
+        board = await loadBoard()
+        if (board.stale === true || board.truncated || !board.team)
+          throw Error('Refresh after reconciliation.')
+      }
+      return {
+        ...frame(board, args.limit ?? 6),
+        deliveries,
+        workers: board.team.roster,
+        mergeWriter: 'external',
+      }
+    }
+    if (action === 'accept') {
+      const existing = local.request(agent, args.requestId)
+      const job = existing
+        ? { next: 'implement', claim: existing }
+        : ((await coordinate('take', { repo, account: id, requestId: args.requestId })) as {
+            next: string
+            claim?: import('./queue.ts').Claim
+          })
+      if (job.next !== 'implement') return job
+      const claim = (await coordinate('start', {
+        repo,
+        account: id,
+        number: job.claim.number,
+        fence: job.claim.fence,
+      })) as Claim
+      const branch = (await get(root)).default_branch
+      const base = (await get(root + '/branches/' + encodeURIComponent(branch))).commit.sha
+      if (!(await designated(repo, get, coordinatorLabel()))) throw Error('Coordinator changed before execution.')
+      const issue = row(await get(root + '/issues/' + job.claim.number))
+      if (
+        issue.repo.toLowerCase() !== repo ||
+        !matchesTask(issue, claim) ||
+        issue.revision !== claim.revision ||
+        issue.group === 'Closed' ||
+        issue.stage === 'Blocked' ||
+        issue.workflow !== (repo === bakeNative ? 'running' : 'ready') ||
+        !local.list().some((c) => c.owner === agent && c.fence === claim.fence && c.expires > Date.now())
+      )
+        throw Error('Assignment changed before execution.')
+      return { next: 'implement', issue, claim, branch, base }
+    }
     if (action === 'take' && worker.role === 'implement') {
       const board = await loadBoard()
       if (board.stale === true || board.truncated || !board.team) throw Error('Refresh before taking work.')
@@ -376,8 +469,12 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     if (action === 'refresh_handoff')
       return members.refresh(agent, args.number, args.previousHead, pull, args.evidence)
     const claim = owned()
-    if (claim && repo === bakeNative && claim.started && pull.issues.includes(args.number))
+    if (claim && repo === bakeNative) {
+      if (!claim.started || !pull.issues.includes(args.number))
+        throw Error('Start work and link the PR before handoff.')
       await advance(claim, 'In review', get, patch)
+      await moveStage(claim.number, 'running', 'review', io, claim)
+    }
     return members.submit(agent, args.number, args.fence, pull, args.evidence)
   }
   if (action === 'claim_pull' || action === 'finish_pull') {
@@ -418,7 +515,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     live.repo.toLowerCase() !== repo ||
     live.revision !== args.revision ||
     (continuing ? live.stage !== 'In Progress' : live.group !== 'Open' || live.stage !== 'Todo') ||
-    live.workflow !== 'ready' ||
+    live.workflow !== (continuing && repo === bakeNative ? 'running' : 'ready') ||
     live.children ||
     live.owners.length ||
     !live.scope ||

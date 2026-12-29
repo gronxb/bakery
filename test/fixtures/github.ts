@@ -1,5 +1,5 @@
 import { registerHooks } from 'node:module'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 registerHooks({
@@ -11,10 +11,38 @@ registerHooks({
 
 export const auth = async () => ({ id: 'fixture' })
 export function closeAuth() {}
-export function createLabel() {
-  throw Error('Unexpected mutation')
+const repo = process.env.BAKERY_COORDINATOR
+const native = repo === 'gronxb/bake-native'
+const file = join(process.env.HOME, 'issue')
+const base = 'a'.repeat(40),
+  head = 'b'.repeat(40),
+  main = 'c'.repeat(40)
+function read() {
+  return JSON.parse(readFileSync(file, 'utf8'))
 }
-export const patchStatus = createLabel
+function mutate(path: string, change: (item: any) => void) {
+  if (!native || !['repos/' + repo + '/issues/1', 'repos/' + repo + '/issues/1/labels'].includes(path))
+    throw Error('Unexpected mutation')
+  const item = read()
+  change(item)
+  item.updated_at = String(Number(item.updated_at) + 1)
+  writeFileSync(file, JSON.stringify(item))
+}
+export function createLabel(_, path, data) {
+  mutate(path, (item) => item.labels.push({ name: data.labels[0] }))
+}
+export function removeStage(_, path, name) {
+  if (existsSync(join(process.env.HOME, 'interrupt'))) throw Error('Interrupted label transition')
+  mutate(path, (item) => (item.labels = item.labels.filter((l) => l.name !== name)))
+}
+export function patchStatus(_, path, status) {
+  mutate(path, (item) => {
+    if (status === 'Done') {
+      item.state = 'closed'
+      item.state_reason = 'completed'
+    } else item.status = { name: status }
+  })
+}
 const issue = {
   number: 1,
   title: 'Add docs',
@@ -26,9 +54,22 @@ const issue = {
   sub_issues_summary: { total: 0 },
   body: '```bakery\n{"paths":["docs"]}\n```',
 }
+if (native && !existsSync(file))
+  writeFileSync(
+    file,
+    JSON.stringify({
+      ...issue,
+      updated_at: '1',
+      status: { name: 'Todo' },
+      parent_issue_url: 'https://api.github.com/repos/' + repo + '/issues/9',
+      repository_url: 'https://api.github.com/repos/' + repo,
+      labels: [{ name: 'bakery:ready' }, { name: 'area:docs' }],
+    }),
+  )
 const pull = {
   number: 2,
-  headRefOid: 'head',
+  headRefOid: native ? head : 'head',
+  baseRef: { target: { oid: base } },
   baseRefOid: 'base',
   headRefName: 'docs',
   baseRefName: 'main',
@@ -40,13 +81,72 @@ const pull = {
   files: { nodes: [{ path: 'docs/a.md' }] },
   closingIssuesReferences: {
     pageInfo: { hasNextPage: false },
-    nodes: [{ number: 1, repository: { nameWithOwner: 'org/repo' } }],
+    nodes: [{ number: 1, repository: { nameWithOwner: repo } }],
   },
 }
-export async function api(_, path: string) {
+export async function api(_, path: string, query = '') {
+  const merged = existsSync(join(process.env.HOME, 'merged'))
+  if (native) {
+    if (path.includes('/issues?')) return read().state === 'open' ? [read()] : []
+    if (path.endsWith('/issues/1')) return read()
+    if (path === 'repos/' + repo) {
+      if (
+        existsSync(join(process.env.HOME, 'change-before-return')) &&
+        read().labels.some((l) => l.name === 'bakery:running')
+      )
+        mutate('repos/' + repo + '/issues/1', (item) => (item.assignees = [{ login: 'other' }]))
+      return { default_branch: 'main' }
+    }
+    if (path.endsWith('/branches/main')) return { commit: { sha: merged ? main : base } }
+    if (path.endsWith('/commits/' + main)) return { sha: main, parents: [{ sha: base }] }
+    if (path.endsWith('/pulls/2'))
+      return {
+        state: 'closed',
+        head: { sha: head },
+        base: { ref: 'main' },
+        merged: true,
+        merge_commit_sha: main,
+      }
+    if (path.includes('/check-runs?'))
+      return {
+        total_count: 3,
+        check_runs: [
+          'CI gate',
+          'Apple Host & iOS Simulator (macOS)',
+          'Signal Engine, Hermes Conformance & Rust Workspace (macOS)',
+        ].map((name) => ({ name, conclusion: 'success' })),
+      }
+    if (query.includes('closedByPullRequestsReferences'))
+      return {
+        data: {
+          repository: {
+            issue: {
+              closedByPullRequestsReferences: {
+                totalCount: 1,
+                nodes: [{ number: 2, headRefOid: head, repository: { nameWithOwner: repo } }],
+              },
+            },
+            pullRequest: {
+              headRefOid: head,
+              files: { nodes: pull.files.nodes, pageInfo: { hasNextPage: false } },
+            },
+          },
+        },
+      }
+    if (query.includes('defaultBranchRef'))
+      return {
+        data: {
+          repository: {
+            issues: { totalCount: 0 },
+            pullRequests: { totalCount: 0 },
+            defaultBranchRef: { target: { oid: main } },
+          },
+        },
+      }
+  }
   if (existsSync(join(process.env.HOME, 'offline'))) throw Error('Offline')
   if (path === 'graphql') {
-    const nodes = existsSync(join(process.env.HOME, 'linked')) ? [pull] : []
+    const nodes = !merged && existsSync(join(process.env.HOME, 'linked')) ? [pull] : []
     return { data: { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes } } } }
   }
   if (path.includes('/labels?')) return [{ name: 'bakery:coordinator:' + 'a'.repeat(24) }]

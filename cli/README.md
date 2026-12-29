@@ -2,7 +2,7 @@
 
 Plan work from a terminal or serve Bakery over MCP. Requires Node.js 24 or newer. This preview targets Apple silicon on macOS 14+ and Windows x64. The Windows runtime is experimental.
 
-Install the release archive with `pnpm add -g ./gronxb-bakery-0.1.1.tgz`, then run `bakery --help`. If you use Bakery App, prefer **Settings → Skills, MCP & CLI → Install CLI**. Use one installation method per machine.
+Install the release archive with `pnpm add -g ./gronxb-bakery-0.1.2.tgz`, then run `bakery --help`. If you use Bakery App, prefer **Settings → Skills, MCP & CLI → Install CLI**. Use one installation method per machine.
 
 ```sh
 bakery next owner/repo

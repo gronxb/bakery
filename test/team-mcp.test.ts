@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 
-test('three isolated MCP clients hand off one issue, split checks and stop safely offline', async (t) => {
+function workspace(t: test.TestContext, repo: string) {
   const home = mkdtempSync(join(tmpdir(), 'bakery-stdio-'))
   const data = join(
     home,
@@ -17,13 +17,12 @@ test('three isolated MCP clients hand off one issue, split checks and stop safel
   )
   mkdirSync(data, { recursive: true })
   writeFileSync(join(data, 'coordinator-id'), 'a'.repeat(24))
-  const repo = 'org/repo'
   const clients: Client[] = []
   t.after(async () => {
     await Promise.all(clients.map((client) => client.close()))
     rmSync(home, { recursive: true, force: true })
   })
-  async function connect(name: string, role: string) {
+  async function connect(name: string, role: string, capabilities = ['acceptance', 'regression']) {
     const client = new Client({ name, version: '1' })
     clients.push(client)
     await client.connect(
@@ -34,8 +33,7 @@ test('three isolated MCP clients hand off one issue, split checks and stop safel
           new URL('./fixtures/github.ts', import.meta.url).href,
           fileURLToPath(new URL('../cli/main.ts', import.meta.url)),
           'mcp',
-          '--agent',
-          name + '@' + randomUUID(),
+          ...(name === 'builder' ? [] : ['--agent', name + '@' + randomUUID()]),
         ],
         env: { HOME: home, LOCALAPPDATA: home, BAKERY_COORDINATOR: repo },
       }),
@@ -46,11 +44,16 @@ test('three isolated MCP clients hand off one issue, split checks and stop safel
       if (result.isError) throw Error(text)
       return JSON.parse(text)
     }
-    await call('register', { role, capabilities: ['acceptance', 'regression'] })
+    await call('register', { name, role, capabilities })
     return call
   }
+  return { home, connect }
+}
+test('three isolated MCP clients hand off one issue, split checks and stop safely offline', async (t) => {
+  const { home, connect } = workspace(t, 'org/repo')
   const writer = await connect('builder', 'implement')
   const readers = await Promise.all(['one', 'two'].map((name) => connect(name, 'verify')))
+  await assert.rejects(writer('register', { name: 'other', role: 'implement', capabilities: [] }), /identity/)
   const requestId = randomUUID()
   const { claim } = await writer('take', { requestId })
   assert.equal((await writer('take', { requestId })).claim.fence, claim.fence)
@@ -92,4 +95,101 @@ test('three isolated MCP clients hand off one issue, split checks and stop safel
   assert.equal(refill.briefs.length, 1)
   assert.equal(refill.briefs[0].kind, 'verify_pull')
   assert.notEqual(refill.briefs[0].check, check.check.check)
+})
+
+test('a worker accepts, resumes a split label write and hands off through verified main without a merge writer', async (t) => {
+  const { readFileSync } = await import('node:fs')
+  const { home, connect } = workspace(t, 'gronxb/bake-native')
+  const writer = await connect('builder', 'implement')
+  const verifier = await connect('tester', 'verify', ['acceptance', 'regression', 'main'])
+  const get = () => JSON.parse(readFileSync(join(home, 'issue'), 'utf8'))
+  const labels = () => get().labels.map((l) => l.name)
+  const requestId = randomUUID()
+  writeFileSync(join(home, 'interrupt'), '')
+  await assert.rejects(writer('accept', { requestId }), /Interrupted label/)
+  assert.deepEqual(labels(), ['bakery:ready', 'area:docs', 'bakery:running'])
+  rmSync(join(home, 'interrupt'))
+  const original = get()
+  const save = (value: unknown) => writeFileSync(join(home, 'issue'), JSON.stringify(value))
+  save({ ...original, labels: [...original.labels, { name: 'bakery:assign:verification' }] })
+  await assert.rejects(writer('accept', { requestId }), /assignment changed/)
+  save(original)
+  const accepted = await writer('accept', { requestId })
+  assert.equal(accepted.next, 'implement')
+  assert.equal(get().status.name, 'In progress')
+  assert.deepEqual(labels(), ['area:docs', 'bakery:running'])
+  assert.equal((await writer('accept', { requestId })).claim.fence, accepted.claim.fence)
+  const { fence } = await writer('renew', {
+    number: 1,
+    revision: accepted.claim.revision,
+    fence: accepted.claim.fence,
+  })
+  writeFileSync(join(home, 'linked'), '')
+  await writer('submit', {
+    number: 1,
+    pull: 2,
+    head: 'b'.repeat(40),
+    base: 'a'.repeat(40),
+    fence,
+    stopped: true,
+    evidence: 'checks',
+  })
+  assert.equal(get().status.name, 'In review')
+  assert.deepEqual(labels(), ['area:docs', 'bakery:review'])
+  for (const name of ['acceptance', 'regression']) {
+    const { check } = await verifier('accept', { requestId: randomUUID() })
+    assert.equal(check.check, name)
+    await verifier('report_check', {
+      number: 2,
+      fence: check.fence,
+      stopped: true,
+      verdict: 'pass',
+      evidence: 'checked ' + name,
+    })
+  }
+  assert.equal(get().state, 'open')
+  writeFileSync(join(home, 'merged'), '')
+  await assert.rejects(writer('orchestrate'), /independent lead/)
+  const reviewed = get()
+  for (const patch of [
+    { parent_issue_url: reviewed.parent_issue_url + '0' },
+    { body: reviewed.body.replace('docs', 'src') },
+    { assignees: [{ login: 'human' }] },
+  ]) {
+    save({ ...reviewed, ...patch })
+    const refused = await verifier('orchestrate')
+    assert.match(refused.deliveries[0].blocked, /assignment changed/)
+    assert.equal(get().state, 'open')
+    assert.deepEqual(labels(), ['area:docs', 'bakery:review'])
+  }
+  save(reviewed)
+  const result = await verifier('orchestrate')
+  assert.equal(result.deliveries[0].result.workflow, 'verified')
+  assert.equal(result.next, 'complete')
+  assert.deepEqual((await verifier('orchestrate')).deliveries, [])
+  assert.equal(get().state_reason, 'completed')
+  assert.deepEqual(labels(), ['area:docs', 'bakery:verified'])
+  const board = await writer('team')
+  assert.equal(board.next, 'complete')
+  assert.equal(board.canMerge, false)
+})
+
+test('a root issue keeps its native status and a last-moment reassignment prevents dispatch', async (t) => {
+  const { readFileSync } = await import('node:fs')
+  const { home, connect } = workspace(t, 'gronxb/bake-native')
+  const writer = await connect('builder', 'implement')
+  const file = join(home, 'issue')
+  const raw = () => JSON.parse(readFileSync(file, 'utf8'))
+  const root = raw()
+  delete root.parent_issue_url
+  writeFileSync(file, JSON.stringify(root))
+  writeFileSync(join(home, 'change-before-return'), '')
+  const requestId = randomUUID()
+  await assert.rejects(writer('accept', { requestId }), /Assignment changed before execution/)
+  assert.equal(raw().status.name, 'Todo')
+  assert.deepEqual(
+    raw().labels.map((l) => l.name),
+    ['area:docs', 'bakery:running'],
+  )
+  assert.equal((await writer('team')).reservations.length, 1)
 })

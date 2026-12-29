@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { reservations, type Claim } from './queue.ts'
+import { reservations, type Claim, type TaskIdentity } from './queue.ts'
 import { inspections } from './inspection.ts'
 import type { PullSummary } from './delivery.ts'
 
@@ -16,7 +16,7 @@ type Check = Work & {
   outcome: 'active' | 'pass' | 'blocked' | 'released'
   evidence?: string
 }
-type Report = Work & { agent: string; issue: number; evidence: string; at: number }
+type Report = Work & { task?: TaskIdentity; agent: string; issue: number; evidence: string; at: number }
 type LivePull = Pick<PullSummary, 'number' | 'head' | 'base' | 'profile' | 'issues' | 'labels'>
 
 export function team(db: DatabaseSync, repo: string) {
@@ -149,15 +149,16 @@ export function team(db: DatabaseSync, repo: string) {
       const old = db.prepare('SELECT payload FROM reports WHERE repo=? AND fence=?').get(repo, fence)
       const report = { agent, issue, number: pull.number, head: pull.head, base: pull.base, evidence }
       if (old) {
-        const { at, ...saved } = JSON.parse(String(old.payload))
+        const { at, task, ...saved } = JSON.parse(String(old.payload))
         if (JSON.stringify(saved) !== JSON.stringify(report))
           throw Error('Report changed. Reconcile the original submission.')
-        return { ...saved, at } as Report
+        return { ...saved, task, at } as Report
       }
       const claim = jobs.list().find((j) => j.number === issue && j.owner === agent && j.fence === fence)
       if (!claim || claim.expires <= Date.now() || !pull.issues.includes(issue) || !evidence.trim())
         throw Error('An active reservation and an explicitly linked PR are required.')
-      const saved = { ...report, at: Date.now() }
+      const { number, scope, parentUrl, assignment } = claim
+      const saved = { ...report, task: { number, scope, parentUrl, assignment }, at: Date.now() }
       jobs.finish(issue, fence, true)
       db.prepare('INSERT INTO reports VALUES(?,?,?)').run(repo, fence, JSON.stringify(saved))
       return saved
@@ -344,6 +345,7 @@ export function team(db: DatabaseSync, repo: string) {
     register: (m: Member) => atomic(() => register(m)),
     member,
     completed,
+    task: (issue: number) => reports().find((r) => r.issue === issue)?.task,
     recover,
     refresh,
     submit,

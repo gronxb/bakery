@@ -28,6 +28,8 @@ test('actual start and explicit handoff advance an open child while preserving s
   }
   const claim = {
     number: 3,
+    parentUrl: row(current).parent.url,
+    assignment: null,
     scope,
     owner: 'a',
     generation: 1,
@@ -42,6 +44,7 @@ test('actual start and explicit handoff advance an open child while preserving s
     current = { ...current, status: { name: status }, updated_at: 'r' + (writes.length + 1) }
   }
   const updated = await advance(claim, 'In progress', get, patch)
+  current.labels = [{ name: 'bakery:running' }]
   const started = { ...claim, started: true, revision: updated.updated_at }
   assert.ok(validClaim([row(current)], started, [started], new Map()))
   await advance(started, 'In review', get, patch)
@@ -78,7 +81,7 @@ test('closed train members need exact head, verified integration, fresh Mac resu
         state_reason: 'completed',
         updated_at: 'r2',
         repository_url: 'https://api.github.com/repos/' + statusRepo,
-        labels: [{ name: 'bakery:ready' }],
+        labels: [{ name: 'bakery:review' }],
         assignees: [],
         sub_issues_summary: { total: 0 },
         parent_issue_url: 'https://api.github.com/repos/' + statusRepo + '/issues/1',

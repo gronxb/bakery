@@ -19,7 +19,7 @@ export function windowsSession(clientId, vault, request = fetch) {
   const oauth = (path, fields = {}) => github('https://github.com/login/' + path, null,
     new URLSearchParams({ client_id: clientId, ...fields }))
 
-  return async ({ action, account, path, query, label, removePriority, issueStatus }: {issueStatus?: Choice; removePriority?: string; label?: string; action?: string; account?: string; path?: string; query?: string}) => {
+  return async ({ action, account, path, query, label, removePriority, issueStatus, removeStage }: {removeStage?: string; issueStatus?: Choice; removePriority?: string; label?: string; action?: string; account?: string; path?: string; query?: string}) => {
     if (!clientId) {
       if (action === 'status') return { configured: false }
       throw Error('Configure a GitHub App first.')
@@ -57,6 +57,11 @@ export function windowsSession(clientId, vault, request = fetch) {
     const current = await login()
     if (action) return current ? identity(current) : { configured: true }
     if (!current || current.id !== account) throw Error('Account changed. Reopen Bakery.')
+    if (removeStage) {
+      if (query || label || removePriority || issueStatus || !/^repos\/gronxb\/bake-native\/issues\/[1-9][0-9]*\/labels$/.test(path) ||
+          !/^bakery:(ready|running|review|blocked|verify|train)$/.test(removeStage)) throw Error('Invalid Bakery stage')
+      path += '/' + encodeURIComponent(removeStage)
+    }
     if (issueStatus && (query || label || removePriority || !/^repos\/gronxb\/bake-native\/issues\/[1-9][0-9]*$/.test(path))) throw Error('Invalid issue path')
     if (query && (path !== 'graphql' || !query.startsWith('query Bakery {'))) throw Error('Invalid query')
     if (label && (query || !/^repos\/[\w-]+\/[\w.-]+(?:\/issues\/[1-9][0-9]*)?\/labels$/.test(path) || /\/\.{1,2}\//.test(path))) throw Error('Invalid label path')
@@ -65,7 +70,7 @@ export function windowsSession(clientId, vault, request = fetch) {
       path += '/' + encodeURIComponent(removePriority)
     }
     const result = await github('https://api.github.com/' + path, current.token,
-      issueStatus ? JSON.stringify(payload(issueStatus)) : query ? JSON.stringify({ query }) : label, !!removePriority, !!issueStatus)
+      issueStatus ? JSON.stringify(payload(issueStatus)) : query ? JSON.stringify({ query }) : label, !!removePriority || !!removeStage, !!issueStatus)
     if ((await login())?.id !== account) throw Error('Account changed. Reopen Bakery.')
     return result
   }

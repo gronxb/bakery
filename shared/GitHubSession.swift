@@ -149,10 +149,18 @@ actor GitHubSession {
     return try json(["configured": !clientID.isEmpty])
   }
 
-  func get(_ path: String, account: String, query: String? = nil, label: String? = nil, removePriority: String? = nil, issueStatus: String? = nil) async throws -> String {
+  func get(_ path: String, account: String, query: String? = nil, label: String? = nil, removePriority: String? = nil, issueStatus: String? = nil, removeStage: String? = nil) async throws -> String {
     guard let current = try login(), String(current.id) == account,
           var url = URL(string: "https://api.github.com/" + path), url.host == "api.github.com" else {
       throw URLError(.userAuthenticationRequired)
+    }
+    if let name = removeStage {
+      guard query == nil, label == nil, removePriority == nil, issueStatus == nil,
+            path.range(of: #"^repos/gronxb/bake-native/issues/[1-9][0-9]*/labels$"#, options: .regularExpression) != nil,
+            ["bakery:ready", "bakery:running", "bakery:review", "bakery:blocked", "bakery:verify", "bakery:train"].contains(name) else {
+        throw URLError(.badURL)
+      }
+      url.appendPathComponent(name)
     }
     if let status = issueStatus {
       guard query == nil, label == nil, removePriority == nil,
@@ -180,7 +188,7 @@ actor GitHubSession {
             !path.contains("/../"), !path.contains("/./") else { throw URLError(.badURL) }
     }
     let body = try label.map { Data($0.utf8) } ?? query.map { try JSONEncoder().encode(["query": $0]) }
-    let data = try await send(url, token: current.token, body: body, remove: removePriority != nil)
+    let data = try await send(url, token: current.token, body: body, remove: removePriority != nil || removeStage != nil)
     guard try login()?.id == current.id else { throw URLError(.cancelled) }
     return String(decoding: data, as: UTF8.self)
   }

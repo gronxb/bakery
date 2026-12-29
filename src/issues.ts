@@ -52,6 +52,8 @@ export function ticket(i: GitIssue) {
       ? closed
       : tags.includes('blocked')
         ? 'Blocked'
+        : !i.parent && state==='running' ? 'In Progress'
+        : !i.parent && state==='review' ? 'Review'
         : (native ??
           ['Review', 'In Progress', 'Todo'].find((s) => tags.includes(s.toLowerCase())) ??
           'Backlog')
