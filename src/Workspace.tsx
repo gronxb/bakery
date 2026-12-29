@@ -1,6 +1,6 @@
-import React from 'react'
+import React, { useState } from 'react'
 import { View as V, Text as T, Pressable, ScrollView, ActivityIndicator } from '@bake-native/react'
-import { ios } from './mobile'
+import { ios, desktopRequest, copyText } from './mobile'
 import { Icon } from './Icon'
 
 export function Action({ icon, children, on, label, active = false }: { icon?: string; children?: React.ReactNode; on: () => void; label?: string; active?: boolean }) {
@@ -15,12 +15,22 @@ export function Action({ icon, children, on, label, active = false }: { icon?: s
 }
 
 export function Picker({ repos, input, type, open, cancel, account, login }) {
+  const [setup, setSetup] = useState('Copy MCP config')
+  async function configure() {
+    try {
+      await copyText(JSON.stringify(await desktopRequest('mcp-config'), null, 2))
+      setSetup('MCP config copied')
+    } catch {
+      setSetup('Retry MCP config')
+    }
+  }
   const matches = repos.filter((r) => r.toLowerCase().includes(input.trim().toLowerCase()))
   return (
     <V className={ios ? 'mobilePicker' : 'picker'}>
       <V className="line">
         <Icon name="repo" />
         <T className="grow title">Open repository</T>
+        {!ios && <Action on={configure}>{setup}</Action>}
         {cancel && <Action icon="close" on={cancel} />}
       </V>
       {login}
@@ -78,6 +88,8 @@ export function Sidebar({ repo, pick, group, change, rows, sync }) {
       <T className="account">{repo.split('/')[0]}</T>
       {!!repo && (
         <>
+          <T className="caption">Workspace</T>
+          <Action icon="stack" active={group === 'Queue'} on={() => change('Queue')}>Agent queue</Action>
           <T className="caption">Issues</T>
           {['Open', 'Active', 'Closed'].map((g, index) => (
             <Pressable key={g} onPress={() => change(g)}>

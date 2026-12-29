@@ -1,0 +1,160 @@
+import type { Ticket } from './src/issues.ts'
+import type { Scope } from './src/workflow.ts'
+import type { DatabaseSync } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
+import { randomUUID } from 'node:crypto'
+
+export type Claim = {
+  generation: number
+  number: number
+  owner: string
+  fence: string
+  expires: number
+  scope: Scope
+  revision: string
+}
+const normalize = (s: string) => s.normalize().toLowerCase()
+function overlaps(a: Scope, b: Scope) {
+  if (!a || !b) return true
+  const paths = b.paths.map(normalize)
+  const devices = b.devices.map(normalize)
+  return (
+    a.devices.some((d) => devices.includes(normalize(d))) ||
+    a.paths
+      .map(normalize)
+      .some((x) => paths.some((y) => x === y || x.startsWith(y + '/') || y.startsWith(x + '/')))
+  )
+}
+
+export function plan(rows: Ticket[], claims: Claim[], limit: number) {
+  const issues = new Map(rows.map((row) => [row.number, row]))
+  if (issues.size !== rows.length) throw Error('Duplicate issues. Refresh the snapshot.')
+  const busy = rows.filter(
+    (r) =>
+      r.group !== 'Closed' &&
+      ((r.group === 'Active' && r.stage !== 'Blocked') || r.workflow === 'conflict' || r.owners.length > 0),
+  )
+  const locks = [...busy, ...claims]
+  const ready: Ticket[] = []
+  const held: { number: number; reason: string; owner?: string }[] = []
+  const open = rows.filter((r) => r.group !== 'Closed')
+  open.sort((a, b) => (a.priority || 'Z').localeCompare(b.priority || 'Z') || a.number - b.number)
+  for (const row of open) {
+    const { number, scope, workflow } = row
+    const claim = claims.find((c) => c.number === number)
+    const wait = (reason: string) =>
+      held.push({ number, reason, owner: claim?.owner || row.owners.join(',') || undefined })
+    if (claim) wait(claim.expires <= Date.now() ? 'confirm_worker_stopped' : 'claimed')
+    else if (row.children) wait('split_into_children')
+    else if (workflow !== 'ready') wait(workflow === 'unplanned' ? 'triage' : workflow)
+    else if (row.stage !== 'Todo' || row.owners.length) wait('check_status_or_owner')
+    else if (!scope) wait('declare_scope')
+    else {
+      const dep = scope.dependsOn.find(
+        (n) => issues.get(n)?.workflow !== 'verified' || issues.get(n)?.group !== 'Closed',
+      )
+      const conflict = locks.find((lock) => overlaps(scope, lock.scope))
+      if (dep) wait('dependency #' + dep)
+      else if (conflict) wait('scope #' + conflict.number)
+      else if (ready.length >= limit) wait('capacity')
+      else {
+        ready.push(row)
+        locks.push(row)
+      }
+    }
+  }
+  return { ready, held }
+}
+
+// One coordinator database. Expiration requires reconciliation, never silent reassignment.
+export function reservations(db: DatabaseSync, repository: string) {
+  const repo = repository.toLowerCase()
+  db.exec(`CREATE TABLE IF NOT EXISTS reservations (
+    repo TEXT, request TEXT, number INTEGER, payload TEXT, released INTEGER DEFAULT 0,
+    PRIMARY KEY(repo,request))`)
+  const list = (): Claim[] =>
+    db
+      .prepare('SELECT payload FROM reservations WHERE repo=? AND released=0')
+      .all(repo)
+      .map((r) => JSON.parse(String(r.payload)))
+  function validate(rows: Ticket[], own: Claim) {
+    const other = list().filter((c) => c.fence !== own.fence)
+    const row = plan(rows, other, rows.length).ready.find((r) => r.number === own.number)
+    if (!row || row.revision !== own.revision || !isDeepStrictEqual(row.scope, own.scope))
+      throw Error('Reservation conflicted. Stop the worker and reconcile.')
+  }
+  function claim(
+    rows: Ticket[],
+    number: number,
+    owner: string,
+    request: string,
+    revision: string,
+    scope: Scope,
+  ) {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const old = db.prepare('SELECT * FROM reservations WHERE repo=? AND request=?').get(repo, request)
+      let value: Claim
+      if (old) {
+        value = JSON.parse(String(old.payload))
+        if (
+          old.released ||
+          value.generation !== 1 ||
+          value.owner !== owner ||
+          value.number !== number ||
+          value.revision !== revision ||
+          !isDeepStrictEqual(value.scope, scope) ||
+          value.expires <= Date.now()
+        )
+          throw Error('Spent or mismatched request. Reconcile the previous worker.')
+        validate(rows, value)
+      } else {
+        const row = plan(rows, list(), rows.length).ready.find((r) => r.number === number)
+        if (!row || row.revision !== revision || !isDeepStrictEqual(row.scope, scope))
+          throw Error('Work is stale or unavailable. Run bakery_next again.')
+        value = {
+          generation: 1,
+          number,
+          owner,
+          revision,
+          scope: row.scope,
+          fence: randomUUID(),
+          expires: Date.now() + 900000,
+        }
+        db.prepare('INSERT INTO reservations(repo,request,number,payload) VALUES(?,?,?,?)').run(
+          repo,
+          request,
+          number,
+          JSON.stringify(value),
+        )
+      }
+      db.exec('COMMIT')
+      return value
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  }
+  function finish(number: number, fence: string, stopped: boolean, rows?: Ticket[]) {
+    const current = list().find((c) => c.number === number && c.fence === fence)
+    if (!current || (!stopped && current.expires <= Date.now())) throw Error('Stale reservation')
+    if (!stopped) {
+      if (!rows) throw Error('Refresh required')
+      validate(rows, current)
+    }
+    const next = {
+      ...current,
+      generation: current.generation + 1,
+      expires: Date.now() + 900000,
+      fence: randomUUID(),
+    }
+    const changed = db
+      .prepare(
+        'UPDATE reservations SET released=?,payload=? WHERE repo=? AND number=? AND payload=? AND released=0',
+      )
+      .run(Number(stopped), JSON.stringify(next), repo, number, JSON.stringify(current))
+    if (!changed.changes) throw Error('Reservation changed')
+    return stopped ? { released: true } : next
+  }
+  return { list, claim, finish }
+}

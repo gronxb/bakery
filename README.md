@@ -4,11 +4,11 @@
 
 # Bakery App
 
-**A native workspace for GitHub Issues on macOS, Windows and iOS.**
+**Agent-first project management for GitHub.**
 
-Browse a repository, follow sub-issues, and keep working offline.
+Run independent work in parallel. Land changes in order.
 
-[Get started](#get-started) · [GitHub sign-in](#github-sign-in) · [Sync](#what-syncs) · [MCP](#mcp)
+[Get started](#get-started) · [Run a swarm](#run-a-swarm) · [Agent queue](#agent-queue) · [MCP](#mcp) · [Sync](#what-syncs)
 
 <p>
   <img src="docs/images/mac.png" width="73%" alt="Bakery on Mac showing the open issues in bake-native">
@@ -17,9 +17,11 @@ Browse a repository, follow sub-issues, and keep working offline.
 
 </div>
 
-Bakery opens directly on a GitHub repository. It uses the issues, labels and parent relationships already there. You can try it with a public repository before setting up an account.
+Bakery helps a team of agents decide **what can start, what must wait, and what has actually landed**. Open any repository on macOS, Windows or iOS. GitHub Issues and native sub-issues are the source of truth. The desktop agent queue and the stdio MCP server use the same TypeScript planner.
 
-> **Preview** — GitHub access is read-only. Edits to titles and priorities stay on the device where you made them. Reconnecting never publishes a draft.
+Imagine three issues touching `src/editor`, `src/editor/menu.ts` and `docs`. The editor and docs can run together. The menu waits for the editor. A green PR still needs review, integration and verification on the default branch.
+
+> **Preview** · Browsing and planning work with read-only GitHub access. Title and priority edits stay on the device. Bakery never starts paid workers, approves PRs or merges changes.
 
 ## The workspace
 
@@ -109,20 +111,76 @@ Bakery reads SQLite first. Opening a view refreshes snapshots older than one min
 
 Signed-in caches are partitioned by GitHub account ID. Signing out leaves the local cache and drafts on disk. The database has no application-level encryption. Keep devices protected, especially when working with private repositories.
 
+## Run a swarm
+
+After [installation](#get-started), run the following from the checkout. On macOS, run `pnpm run build:auth` first if you skipped the desktop build. Use a current Node.js 24 release with native TypeScript support.
+
+```sh
+pnpm mcp:setup
+```
+
+Add the printed entry to your client's stdio MCP configuration or use **Copy MCP config** in the desktop picker. Restart the client and check for `bakery_swarm`. Sign in on desktop for private repositories.
+
+Install [bakery-swarm](skills/bakery-swarm/SKILL.md) alongside [pstack swarm](https://github.com/cursor/plugins/blob/main/pstack/skills/swarm/SKILL.md). For Codex on macOS, link the skill once from the checkout.
+
+```sh
+mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
+ln -s "$PWD/skills/bakery-swarm" "${CODEX_HOME:-$HOME/.codex}/skills/bakery-swarm"
+```
+
+Other clients can copy the entire skill directory into their skills folder. Start a fresh session in the target project and try this prompt.
+
+> swarm — inspect this repository with Bakery. Use up to four read-only workers. Report the first blocker on main, independent issues and the next PR to review.
+
+1. **Frame.** Fetch live issues, default-branch checks and PRs. Stale data produces no briefs.
+2. **Fan out.** The orchestrator selects workers. Observer machines get read-only briefs. A writer needs a successful claim on the coordinator.
+3. **Aggregate.** Compare evidence against the exact PR head and base. Recheck changed commits. Keep one integration writer and pause integration on unhealthy main.
+4. **Report.** Show the owner, verdict, tested commits and next action for each item.
+
+## Agent queue
+
+Any repository works without configuration. To propose work, add `bakery:ready` to an unassigned leaf issue and include one scope block in its body.
+
+````markdown
+```bakery
+{"paths":["src/Editor.tsx"],"devices":[],"dependsOn":[42]}
+```
+````
+
+Use literal repository-relative files or directories. Shared paths and named devices serialize work. Issue #42 must be closed and marked `bakery:verified`. Use an empty array for no dependencies. Before a claim, Bakery checks live scope, ownership, native blockers and linked PR history again.
+
+| GitHub label | Meaning |
+| --- | --- |
+| `bakery:ready` | Eligible for planning after scope and dependency checks |
+| `bakery:running` · `bakery:blocked` | In progress or waiting for a decision |
+| `bakery:review` · `bakery:train` | Awaiting review or integration |
+| `bakery:verify` · `bakery:verified` | Awaiting or finished verification on the default branch |
+| `bakery:assign:verification` | Request a capability. The orchestrator chooses the worker. |
+
+Keep one workflow stage per issue. Conflicting stages, missing scopes and unresolved dependencies appear under **Needs attention**. Publishing a label never launches a worker.
+
+### One coordinator per repository
+
+Planning is available everywhere. Reservations live in SQLite on one designated machine. Route all writers through that machine. Other devices see published GitHub state and cannot see its local reservations.
+
+1. On that machine, run `pnpm mcp:setup --coordinator`. Keep its local identity file on that machine.
+2. Have a repository administrator create exactly one repository label with the printed `bakery:coordinator:<id>` name. Leave the label unattached.
+3. Set `BAKERY_COORDINATOR=owner/repo` in that MCP server's environment and restart it. Confirm `bakery_next` reports `local-coordinator-only`. Missing, mismatched or multiple markers disable new claims.
+4. Before changing coordinators, stop workers and reconcile outstanding claims. Never clone a coordinator database or identity to run a second writer.
+
 ## MCP
 
-Build and sign in on the desktop first. Point any stdio MCP client at the checkout using an absolute script path.
+| Tool | Use |
+| --- | --- |
+| `bakery_swarm` · `bakery_next` | Get a bounded set of briefs or inspect candidates, owners and waits. |
+| `bakery_gate` | Inspect reviews, checks and delivery evidence for a PR. No merge authority. |
+| `bakery_claim` | Send the issue number, repository, exact scope and revision from the brief, an owner and a new UUID requestId. Retry a lost initial response with the same inputs. |
+| `bakery_renew` · `bakery_release` | Renew before 15 minutes and keep the new fence. Release only after confirming the worker stopped. Expiry alone never frees a scope. |
+| `bakery_labels` · `bakery_assign` | Preview missing workflow labels or a capability request. |
 
-```json
-{
-  "mcpServers": {
-    "bakery": {
-      "command": "node",
-      "args": ["/absolute/path/to/bakery/mcp.ts"]
-    }
-  }
-}
-```
+Label creation and assignment each require explicit `apply: true`, sign-in, GitHub App Issues write access and the matching server variable (`BAKERY_LABEL_REPO` or `BAKERY_ASSIGN_REPO`) set to the exact repository. Leave both unset for read-only operation.
+
+### Issues and local drafts
 
 | Tool | Use |
 | --- | --- |
@@ -138,4 +196,4 @@ Reads accept `refresh: true` to wait for GitHub. For edits, first call `bakery_g
 
 The macOS preview is ad hoc signed. Both desktop builds need the local companion launched by `pnpm start`. Its loopback API on port 4387 rejects browser origins but trusts local processes with the app header. Run it on a trusted single-user computer. The iOS build targets a simulator.
 
-The host uses [BakeNative](https://github.com/gronxb/bake-native). The iOS starter is adapted from create-bake-app 0.13.0 under [Apache-2.0](licenses/BakeNative-Apache-2.0.txt). Preserve generated third-party notices when redistributing builds, including Geist, Geist Mono, Hermes, React and marked. The Node companion uses the official MCP SDK, Zod and @napi-rs/keyring (MIT) on Windows. Lightning CSS is a build dependency.
+The interface uses TSX and the GitHub mark from [Simple Icons](https://simpleicons.org/?q=github). The host uses [BakeNative](https://github.com/gronxb/bake-native). The iOS starter is adapted from create-bake-app 0.13.0 under [Apache-2.0](licenses/BakeNative-Apache-2.0.txt). Preserve generated third-party notices when redistributing builds, including Geist, Geist Mono, Hermes, React and marked. The Node companion uses the official MCP SDK, Zod and @napi-rs/keyring (MIT) on Windows. Lightning CSS is a build dependency.

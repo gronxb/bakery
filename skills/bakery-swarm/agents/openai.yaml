@@ -1,0 +1,12 @@
+interface:
+  display_name: "Bakery Swarm"
+  short_description: "Plan parallel issue work and verify PR evidence"
+  default_prompt: "Use $bakery-swarm to plan the next safe wave for this repository."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "bakery"
+      description: "Live GitHub work, coordination and PR evidence"
+      transport: "stdio"
+policy:
+  allow_implicit_invocation: true

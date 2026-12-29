@@ -45,6 +45,10 @@ function send(request) {
 }
 export const auth = (action) => send({ action })
 export const api = (account: string, path: string, query?: string) => send({ account, path, query })
+export function createLabel(account: string, path: string, label: object) {
+  if (!/^repos\/[\w-]+\/[\w.-]+(?:\/issues\/[1-9][0-9]*)?\/labels$/.test(path)) throw Error('Invalid label path')
+  return send({account, path, label: JSON.stringify(label)})
+}
 export function closeAuth() {
   helper?.stdin.end()
 }

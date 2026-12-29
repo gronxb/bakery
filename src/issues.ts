@@ -1,3 +1,4 @@
+import { workflow, scope } from './workflow.ts'
 export interface GitIssue {
   number: number
   title: string
@@ -20,6 +21,12 @@ export function ticket(i: GitIssue) {
       .replace(/^status\s*:\s*/, '')
       .replace(/[-_]/g, ' '),
   )
+  const assignments = labels.map(l=>l.toLowerCase()).filter(l=>l.startsWith('bakery:assign:'))
+  const state = assignments.length > 1 ? 'conflict' : workflow(labels)
+  if (state === 'running') tags.push('in progress')
+  if (state === 'ready') tags.push('todo')
+  if (['blocked', 'conflict'].includes(state)) tags.push('blocked')
+  if (['review', 'train', 'verify', 'verified'].includes(state)) tags.push('review')
   const stage =
     i.state === 'CLOSED'
       ? 'Done'
@@ -34,6 +41,9 @@ export function ticket(i: GitIssue) {
     title: i.title,
     revision: i.updatedAt,
     stage,
+    workflow: state,
+    assign: assignments.length === 1 ? assignments[0].slice('bakery:assign:'.length) : null,
+    scope: scope(i.body),
     group,
     labels,
     priority: priorities.join(' / ') || null,

@@ -17,7 +17,7 @@ export function windowsSession(clientId, vault, request = fetch) {
   const oauth = (path, fields = {}) => github('https://github.com/login/' + path, null,
     new URLSearchParams({ client_id: clientId, ...fields }))
 
-  return async ({ action, account, path, query }: {action?: string; account?: string; path?: string; query?: string}) => {
+  return async ({ action, account, path, query, label }: {label?: string; action?: string; account?: string; path?: string; query?: string}) => {
     if (!clientId) {
       if (action === 'status') return { configured: false }
       throw Error('Configure a GitHub App first.')
@@ -56,8 +56,9 @@ export function windowsSession(clientId, vault, request = fetch) {
     if (action) return current ? identity(current) : { configured: true }
     if (!current || current.id !== account) throw Error('Account changed. Reopen Bakery.')
     if (query && (path !== 'graphql' || !query.startsWith('query Bakery {'))) throw Error('Invalid query')
+    if (label && (query || !/^repos\/[\w-]+\/[\w.-]+(?:\/issues\/[1-9][0-9]*)?\/labels$/.test(path) || /\/\.{1,2}\//.test(path))) throw Error('Invalid label path')
     const result = await github('https://api.github.com/' + path, current.token,
-      query ? JSON.stringify({ query }) : undefined)
+      query ? JSON.stringify({ query }) : label)
     if ((await login())?.id !== account) throw Error('Account changed. Reopen Bakery.')
     return result
   }

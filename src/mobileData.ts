@@ -20,7 +20,7 @@ export async function installedRepos(get) {
   return [...names].sort()
 }
 
-function row(i) {
+export function row(i) {
   return ticket(graphRow(i))
 }
 function graphRow(i) {

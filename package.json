@@ -13,7 +13,8 @@
     "build:ios": "bake package ios --standalone --simulator --viewport 393x852",
     "build:auth": "mkdir -p dist && swiftc shared/GitHubSession.swift macos/Auth.swift -o dist/BakeryAuth",
     "build:windows": "bake package desktop --target windows --viewport 1280x800 --no-sign",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "mcp:setup": "node setup.ts"
   },
   "dependencies": {
     "@bake-native/core": "0.13.0",

@@ -67,7 +67,7 @@ export async function detail(repo, number, account) {
       ${summary} body comments(last:5){nodes{body url}}
       children:subIssues(first:100){nodes{${summary}}}
       closedByPullRequestsReferences(first:20,includeClosedPrs:true){
-        totalCount nodes{number url state isDraft reviewDecision mergeQueueEntry{position}
+        totalCount nodes{number url state isDraft headRefOid baseRefOid mergeStateStatus reviewDecision mergeQueueEntry{position}
           baseRefName repository{nameWithOwner} mergeCommit{oid}
           commits(last:1){nodes{commit{statusCheckRollup{state}}}}}
       }
@@ -93,6 +93,9 @@ export async function detail(repo, number, account) {
         number: p.number,
         url: p.url,
         state: p.isDraft ? 'DRAFT' : p.state,
+        headSha: p.headRefOid,
+        baseSha: p.baseRefOid,
+        mergeState: p.mergeStateStatus,
         base: p.baseRefName,
         review: p.reviewDecision,
         queue: p.mergeQueueEntry?.position,

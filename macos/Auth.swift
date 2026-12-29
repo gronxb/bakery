@@ -7,6 +7,7 @@ struct Auth {
     let path: String?
     let account: String?
     let query: String?
+    let label: String?
   }
 
   static func main() async {
@@ -18,7 +19,7 @@ struct Auth {
         if let action = request.action {
           result = try await session.auth(action)
         } else if let path = request.path, let account = request.account {
-          result = try await session.get(path, account: account, query: request.query)
+          result = try await session.get(path, account: account, query: request.query, label: request.label)
         } else {
           throw URLError(.badURL)
         }

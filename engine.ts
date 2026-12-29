@@ -8,7 +8,7 @@ import { repository, issueNumber } from './github.ts'
 
 process.umask(0o077)
 const stores = new Map()
-function database(account) {
+export function database(account: string): Store {
   if (!stores.has(account)) {
     const dir = join(dataDir, account ? 'github-' + account : 'public')
     mkdirSync(dir, { recursive: true, mode: 0o700 })

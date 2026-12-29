@@ -143,7 +143,7 @@ actor GitHubSession {
     return try json(["configured": !clientID.isEmpty])
   }
 
-  func get(_ path: String, account: String, query: String? = nil) async throws -> String {
+  func get(_ path: String, account: String, query: String? = nil, label: String? = nil) async throws -> String {
     guard let current = try login(), String(current.id) == account,
           let url = URL(string: "https://api.github.com/" + path), url.host == "api.github.com" else {
       throw URLError(.userAuthenticationRequired)
@@ -151,7 +151,11 @@ actor GitHubSession {
     if let query {
       guard path == "graphql", query.hasPrefix("query Bakery {") else { throw URLError(.badURL) }
     }
-    let body = try query.map { try JSONEncoder().encode(["query": $0]) }
+    if label != nil {
+      guard query == nil, path.range(of: #"^repos/[\w-]+/[\w.-]+(?:/issues/[1-9][0-9]*)?/labels$"#, options: .regularExpression) != nil,
+            !path.contains("/../"), !path.contains("/./") else { throw URLError(.badURL) }
+    }
+    let body = try label.map { Data($0.utf8) } ?? query.map { try JSONEncoder().encode(["query": $0]) }
     let data = try await send(url, token: current.token, body: body)
     guard try login()?.id == current.id else { throw URLError(.cancelled) }
     return String(decoding: data, as: UTF8.self)

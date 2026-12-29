@@ -3,6 +3,7 @@ import { View as V, Text as T, Pressable, ScrollView, SafeAreaView, ActivityIndi
 import type { Ticket } from './issues.ts'
 import { Icon } from './Icon'
 import { Action as Button, Picker, Sidebar } from './Workspace'
+import { Queue } from './Queue'
 import { Editor } from './Editor'
 import { Markdown } from './Markdown'
 import { AppState } from '@bake-native/core'
@@ -50,7 +51,7 @@ function Detail({ item, select, close, save, error }) {
         <V className="line">
           {!!item.stage && <Icon name={item.stage} />}
           <T className="grow">
-            {item.stage || item.repo} · #{item.number}
+            {item.workflow && item.workflow !== 'unplanned' ? item.workflow : item.stage || item.repo} · #{item.number}{item.assign ? " · " + item.assign : ""}
           </T>
           {!!item.url && <Button icon="github" label="Open issue on GitHub" on={() => openLink(item.url)} />}
           <Button icon="close" on={close} />
@@ -210,7 +211,7 @@ function Board({ account, change }) {
     list('', 'Open')
   }, [])
   useEffect(() => {
-    if (!repo || picking) return
+    if (!repo || picking || group === 'Queue') return
     let running = false,
       closed = false
     async function refresh() {
@@ -247,7 +248,7 @@ function Board({ account, change }) {
       subscription.remove()
       clearInterval(timer)
     }
-  }, [repo, picking, submitted, item?.url])
+  }, [repo, picking, submitted, item?.url, group])
   const select = useCallback((i) => {
     show((current) => i.url && current?.url === i.url ? current : i)
     load('get?repo=' + encodeURIComponent(i.repo) + '&number=' + i.number, show)
@@ -360,7 +361,7 @@ function Board({ account, change }) {
             </V>
           </>
         )}
-        {!ios && !picking && (
+        {!ios && !picking && group !== 'Queue' && (
           <V className="line bar">
             <Icon name="stack" />
             <T className="subject">Issues</T>
@@ -395,6 +396,7 @@ function Board({ account, change }) {
           />
         ) : (
           <V className="content">
+            {group === 'Queue' ? <Queue key={repo} repo={repo} account={account} select={select}/> :
             <ScrollView key={group + repo} className="grow">
               {['In Progress', 'Review', 'Blocked', 'Todo', 'Backlog', 'Done'].map((stage) => {
                 const items = visible.filter((i) => i.stage === stage)
@@ -421,7 +423,7 @@ function Board({ account, change }) {
                 )
               })}
               {!pending && !message && !visible.length && <T className="notice">No matching issues</T>}
-            </ScrollView>
+            </ScrollView>}
             {item && (
               <Detail
                 error={message}

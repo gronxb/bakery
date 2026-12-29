@@ -2,6 +2,8 @@ import { forViewer } from './markdown.ts'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 import { auth, closeAuth } from './auth.ts'
+import { coordinate } from './coordinator.ts'
+import { config } from './setup.ts'
 import { execute } from './engine.ts'
 
 const windows = process.platform === 'win32'
@@ -15,6 +17,7 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://' + host)
     const action = url.pathname.slice(1)
+    if (req.method === 'GET' && action === 'mcp-config') return res.end(JSON.stringify(config))
     if (
       req.method === 'POST' &&
       ['update', 'discard', 'auth'].includes(action) &&
@@ -38,6 +41,12 @@ const server = createServer(async (req, res) => {
         return res.end(JSON.stringify(await auth(method)))
       }
       return res.end(JSON.stringify(forViewer(await execute(action, JSON.parse(body)))))
+    }
+    if (req.method === 'GET' && action === 'next') {
+      const repo = url.searchParams.get('repo')
+      const account = url.searchParams.get('account')
+      if (!repo || !account) throw Error('Missing repository or account')
+      return res.end(JSON.stringify(await coordinate('next',{repo,account})))
     }
     if (req.method !== 'GET' || !['repos', 'search', 'get'].includes(action))
       throw Error('Unsupported operation')
