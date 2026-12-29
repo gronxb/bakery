@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { installSkill } from '../skill.ts'
+import { installSkill, skillInstalled } from '../skill.ts'
 import { updatePriority } from '../priority.ts'
 
 const repo = 'org/project'
@@ -56,11 +56,14 @@ test('skill setup is repeatable and cannot overwrite another installation', (t) 
   const home = mkdtempSync(join(tmpdir(), 'bakery-skill-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const target = join(home, 'skills', 'bakery-swarm')
+  assert.equal(skillInstalled(home), false)
   installSkill(home)
+  assert.equal(skillInstalled(home), true)
   installSkill(home)
   assert.equal(realpathSync(target), realpathSync('skills/bakery-swarm'))
   rmSync(target)
   symlinkSync(home, target, 'junction')
+  assert.equal(skillInstalled(home), false)
   assert.throws(() => installSkill(home), /Nothing was replaced/)
   assert.equal(realpathSync(target), realpathSync(home))
 })

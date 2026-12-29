@@ -8,7 +8,7 @@ import { Editor } from './Editor'
 import { Markdown } from './Markdown'
 import { AppState } from '@bake-native/core'
 import { Welcome } from './Welcome'
-import { Account } from './Account'
+import { Settings } from './Settings'
 import { ios, auth, mobileRequest, openLink, desktopRequest } from './mobile'
 import './styles.css'
 
@@ -140,6 +140,7 @@ function Board({ account, change }) {
       ? desktopRequest(path, { ...body, account: id })
       : desktopRequest(path + (path.includes('?') ? '&' : '?') + 'account=' + id)
   }, [account.id])
+  const [settings, showSettings] = useState(false)
   const [picking, pick] = useState(true)
   const [repos, setRepos] = useState([])
   const [repo, setRepo] = useState('')
@@ -270,6 +271,7 @@ function Board({ account, change }) {
     }
   }
   function changeGroup(g) {
+    showSettings(false)
     edit('')
     if (group === 'Search' || message || picking || group === 'Queue') return list(repo, g)
     sequence.current++
@@ -280,12 +282,12 @@ function Board({ account, change }) {
   const visible = group === 'Search' ? rows : rows.filter((i) => i.group === group)
   const {width} = useWindowDimensions()
   const compact = ios || width < 760
-  const indicator = pending > 0 && (ios || !repo) && (
+  const indicator = pending > 0 && compact && (
     <view className="absolute left-[18px] bottom-[18px]">
       <spinner size={16} color="#70727d" accessibilityLabel="Syncing" />
     </view>
   )
-  if ((ios || width < 1020) && item && !picking)
+  if ((ios || width < 1020) && item && !picking && !settings)
     return (
       <SafeAreaView className="phone">
         <Detail
@@ -306,22 +308,26 @@ function Board({ account, change }) {
     )
   const workspace = (
     <>
-      {!compact && !!repo && (
+      {!compact && (
         <Sidebar
           repo={repo}
+          settings={settings}
+          openSettings={() => showSettings(!settings)}
           pick={() => {
+            showSettings(false)
             sequence.current++
             type('')
             pick(true)
             if (account.id) load('repos', setRepos, true)
           }}
-          group={group}
+          group={settings || picking ? '' : group}
           rows={rows}
           sync={pending > 0}
           change={changeGroup}
         />
       )}
-      <view className="flex-1 min-h-0 min-w-0">
+      {settings && <Settings account={account} change={change} close={() => showSettings(false)}/>}
+      <view className={settings ? 'hidden' : 'flex-1 min-h-0 min-w-0'}>
         {compact && !picking && (
           <>
             <view className="flex-row items-center gap-2 px-2 py-[5px]">
@@ -337,6 +343,7 @@ function Board({ account, change }) {
                 {repo}
               </Action>
               <view className="flex-1 min-h-0 min-w-0" />
+              <Action icon="settings" label="Open settings" on={()=>showSettings(true)}/>
               {!ios && <Action icon="stack" active={group==='Queue'} on={()=>changeGroup('Queue')}>Queue</Action>}
               {group !== 'Queue' && <Action icon="sync" on={() => refreshNow.current?.()} />}
             </view>
@@ -384,7 +391,9 @@ function Board({ account, change }) {
         {picking ? (
           <Picker
             account={account}
-            login={<Account account={account} change={change} />}
+            current={repo}
+            settings={compact ? () => showSettings(true) : null}
+            loading={pending > 0}
             input={input}
             type={type}
             repos={repos}
@@ -438,7 +447,7 @@ function Board({ account, change }) {
           </view>
         )}
       </view>
-      <Alert message={message} dismiss={()=>status('')} />
+      {!settings && <Alert message={message} dismiss={()=>status('')} />}
       {indicator}
     </>
   )

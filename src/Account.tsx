@@ -77,8 +77,8 @@ export function Account({ account, change }: Props) {
     <view className={!ios && !account.login && account.configured ? 'gap-2 min-h-[122px]' : 'gap-2'}>
       {account.login ? (
         <view className="flex-row items-center gap-2">
-          <text className="flex-1 min-h-0 min-w-0">@{account.login}</text>
-          <Action on={() => run('signOut')}>Sign out</Action>
+          <text className="flex-1 min-w-0 font-medium text-sm" numberOfLines={1}>@{account.login}</text>
+          <Action outlined on={() => run('signOut')}>Sign out</Action>
         </view>
       ) : challenge ? (
         <>

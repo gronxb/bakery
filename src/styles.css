@@ -13,8 +13,11 @@
   --text-sm: 14px;
   --radius-md: 6px;
   --radius-lg: 8px;
+  --radius-xl: 12px;
   --radius-2xl: 16px;
   --color-white: #fff;
+  --color-success: #218968;
+  --color-divider: #e7e8ed;
   --color-ink: #19191b;
   --color-paper: #f3f0ed;
   --color-muted: #747582;
@@ -61,8 +64,7 @@ body {
   border-right: 1px solid #e7e8eb;
   gap: 2px;
 }
-.caption,
-.footer {
+.caption {
   font-size: 12px;
   color: #888994;
   padding: 18px 9px 5px;
@@ -89,8 +91,7 @@ body {
 }
 .bar,
 .section,
-.row,
-.repoRow {
+.row {
   border-bottom: 1px solid #eeeff2;
   padding: 0 18px;
 }
@@ -106,18 +107,30 @@ body {
   gap: 12px;
 }
 .picker {
-  width: 76%;
-  max-width: 600px;
+  width: 100%;
+  max-width: 660px;
   align-self: center;
   flex: 1;
   min-height: 0;
-  padding: 48px 0 20px;
+  padding: 32px 20px 20px;
   gap: 16px;
   animation: enter 160ms ease-out both;
 }
-.repoRow {
-  height: 37px;
-  padding: 0 4px;
+.surface {
+  @apply rounded-xl overflow-hidden shrink-0;
+  border: 1px solid;
+  @apply border-divider;
+}
+.sectionDivider {
+  border-top: 1px solid;
+  @apply border-divider;
+}
+.settingIcon {
+  @apply w-8 h-8 rounded-lg items-center justify-center bg-card shrink-0;
+}
+.outlineAction {
+  border: 1px solid;
+  @apply border-divider;
 }
 .field {
   border: 1px solid #dedee6;
@@ -271,4 +284,12 @@ body {
   background-color: #fff2f1;
   padding: 8px;
   border-radius: 7px;
+}
+.queueIssue {
+  @apply px-3.5 gap-2 min-h-[40px];
+  border-bottom: 1px solid;
+  @apply border-divider;
+}
+.queueIssue:hover {
+  background-color: #f5f6f8;
 }

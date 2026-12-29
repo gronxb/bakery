@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { auth, closeAuth } from './auth.ts'
 import { coordinate } from './coordinator.ts'
 import { publishPriority, priorityRepo } from './priority.ts'
-import { installSkill } from './skill.ts'
+import { installSkill, skillInstalled } from './skill.ts'
 import { config } from './setup.ts'
 import { execute } from './engine.ts'
 
@@ -19,6 +19,7 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://' + host)
     const action = url.pathname.slice(1)
+    if (req.method === 'GET' && action === 'skill-status') return res.end(JSON.stringify({installed: skillInstalled()}))
     if (req.method === 'GET' && action === 'mcp-config') return res.end(JSON.stringify(config))
     if (
       req.method === 'POST' &&

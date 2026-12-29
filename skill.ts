@@ -1,10 +1,14 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mkdirSync, realpathSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs'
 
 const source = fileURLToPath(new URL('./skills/bakery-swarm', import.meta.url))
-export function installSkill(home = process.env.CODEX_HOME || join(homedir(), '.codex')) {
+const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')
+export function skillInstalled(home = codexHome) {
+  return existsSync(join(home, 'skills', 'bakery-swarm', 'SKILL.md'))
+}
+export function installSkill(home = codexHome) {
   const skills = join(home, 'skills')
   const target = join(skills, 'bakery-swarm')
   mkdirSync(skills, { recursive: true })

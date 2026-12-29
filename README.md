@@ -98,7 +98,7 @@ On Windows, save the same file as plain UTF-8 text in your editor.
 
 5. Restart the desktop companion or reinstall the iOS build. Choose **Sign in with GitHub** on each device. Enter the displayed code at [github.com/login/device](https://github.com/login/device), approve access and return to Bakery. The picker lists repositories accessible to both the user and the app installation.
 
-Tokens stay in Apple Keychain or Windows Credential Manager. Sign out from the picker to remove the local credential. Sign in again when a session expires. To revoke the app, use [GitHub settings](https://github.com/settings/apps/authorizations).
+Tokens stay in Apple Keychain or Windows Credential Manager. Sign out in **Settings** to remove the local credential. Sign in again when a session expires. To revoke the app, use [GitHub settings](https://github.com/settings/apps/authorizations).
 
 ## What syncs
 
@@ -121,9 +121,9 @@ After [installation](#get-started), run the following from the checkout. On macO
 pnpm mcp:setup
 ```
 
-Add the printed entry to your client's stdio MCP configuration or use **Copy MCP config** in the desktop picker. Restart the client and check for `bakery_swarm`. Sign in on desktop for private repositories.
+Add the printed entry to your client's stdio MCP configuration or use **Copy MCP config** in desktop **Settings → Agent integrations**. Restart the client and check for `bakery_swarm`. Sign in on desktop for private repositories.
 
-In the desktop picker, use **Install Codex skill** next to **Copy MCP config**. This links the bundled skill on this computer without replacing an existing installation. Keep the checkout in place.
+In **Settings → Agent integrations**, use **Install Codex skill** next to **Copy MCP config**. This links the bundled skill on this computer without replacing an existing installation. Keep the checkout in place.
 
 For manual setup, install [bakery-swarm](skills/bakery-swarm/SKILL.md) alongside [pstack swarm](https://github.com/cursor/plugins/blob/main/pstack/skills/swarm/SKILL.md). For Codex on macOS, link the skill once from the checkout.
 

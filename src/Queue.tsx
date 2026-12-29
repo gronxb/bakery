@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react'
-import { useWindowDimensions, type ViewRef } from '@bake-native/react'
+import { type ViewRef } from '@bake-native/react'
 import { desktopRequest, openLink } from './mobile'
 import { Action, Alert } from './Workspace'
 import { Icon } from './Icon'
@@ -10,7 +10,8 @@ import type { Ticket } from './issues.ts'
 type QueueProps = { repo: string; account: { id?: string }; select: (item: Ticket) => void }
 
 export function Queue({ repo, account, select }: QueueProps) {
-  const { width } = useWindowDimensions()
+  const [width, measure] = useState(0)
+  const narrow = width < 570
   const [editable, enable] = useState(false)
   const [selected, choose] = useState<Ticket>()
   const [hover, highlight] = useState(-1)
@@ -25,6 +26,8 @@ export function Queue({ repo, account, select }: QueueProps) {
     let closed = false
     busy(true)
     choose(undefined)
+    drag.current = null
+    highlight(-1)
     desktopRequest('next?repo=' + encodeURIComponent(repo) + '&account=' + (account.id || 'public'))
       .then((result) => {
         if (!closed) {
@@ -36,6 +39,7 @@ export function Queue({ repo, account, select }: QueueProps) {
       .catch((e) => {
         if (!closed) {
           enable(false)
+          set(undefined)
           report(e.message)
         }
       })
@@ -87,6 +91,7 @@ export function Queue({ repo, account, select }: QueueProps) {
   return (
     <view
       className="flex-1 min-h-0 min-w-0"
+      onLayout={(event) => measure(event.nativeEvent.layout.width)}
       onPointerMove={(e) => hit(e, false)}
       onPointerUp={(e) => hit(e, true)}
       onPointerCancel={() => {
@@ -95,14 +100,16 @@ export function Queue({ repo, account, select }: QueueProps) {
         choose(undefined)
       }}
     >
-      <view className="flex-row items-center gap-2 bar">
+      <view className="flex-row items-center gap-2 bar shrink-0">
         <Icon name="stack" />
         <text className="font-medium">Agent queue</text>
         <text className="flex-1 min-h-0 min-w-0 text-xs text-muted" numberOfLines={1}>
           {data && data.stale === false ? data.branch + ' · ' + data.main.sha.slice(0, 8) : repo}
         </text>
         {loading ? (
-          <spinner size={16} />
+          data ? (
+            <spinner size={16} />
+          ) : null
         ) : (
           <Action
             icon="sync"
@@ -114,12 +121,12 @@ export function Queue({ repo, account, select }: QueueProps) {
         )}
       </view>
       {editable && (
-        <view className="flex-row items-center gap-2 priorityBar">
-          {width >= 530 && (
+        <view className="flex-row items-center gap-2 priorityBar shrink-0">
+          {(width >= 485 || (selected && width >= 372)) && (
             <text className="flex-1 min-h-0 min-w-0 text-xs text-muted" numberOfLines={1}>
               {selected
                 ? '#' + selected.number + ' · ' + (selected.priority || 'None')
-                : 'Drag or select a priority flag'}
+                : 'Drag a priority flag here to change it'}
             </text>
           )}
           <view ref={targets} className="flex-row">
@@ -133,90 +140,158 @@ export function Queue({ repo, account, select }: QueueProps) {
           </view>
         </view>
       )}
+      {!data && (
+        <view className="flex-1 items-center justify-center gap-3 p-5">
+          {loading ? (
+            <>
+              <spinner size={24} color="#747582" accessibilityLabel="Loading agent queue" />
+              <text className="text-sm font-medium">Loading agent queue…</text>
+              <text className="text-xs text-muted">Checking issues, pull requests and CI</text>
+            </>
+          ) : (
+            <>
+              <Icon name="Blocked" />
+              <text className="text-sm font-medium">Couldn’t load the queue</text>
+              <Action
+                outlined
+                icon="sync"
+                on={() => {
+                  report('')
+                  refresh((n) => n + 1)
+                }}
+              >
+                Try again
+              </Action>
+            </>
+          )}
+        </view>
+      )}
       {data && (
         <scroll-view className="flex-1 min-h-0 min-w-0">
-          {data.stale === false && (
-            <view className="flex-row items-center row">
-              <Icon
-                name={
-                  data.main.state === 'passed'
-                    ? 'Done'
-                    : data.main.state === 'pending'
-                      ? 'In Progress'
-                      : 'Blocked'
-                }
-              />
-              <text className="font-medium">{data.main.state}</text>
-              <text className="flex-1 min-h-0 min-w-0">{data.next.replaceAll('_', ' ')}</text>
-              {width >= 900 && <text className="text-xs text-muted">{data.authority}</text>}
-            </view>
-          )}
-          {['ready', 'held'].map((key) => {
-            const items = key === 'ready' ? data.ready : data.held
-            return (
-              <view key={key}>
-                <view className="flex-row items-center gap-2 section">
-                  <text className="font-medium">
-                    {key === 'ready' ? 'Parallel candidates' : 'Needs attention'} · {items.length}
-                  </text>
-                </view>
-                {items.map((item) => (
-                  <view
-                    key={item.number}
-                    className={'flex-row items-center row ' + (item.number === selected?.number ? 'bg-selected' : '')}
-                  >
-                    <view
-                      className="priorityFlag"
-                      onPointerDown={() => {
-                        if (!editable || loading) return
-                        drag.current = item
-                        choose(item)
-                      }}
-                    >
-                      <text className={item.priority ? 'font-medium' : 'text-xs text-muted'}>
-                        {item.priority?.includes(' / ')
-                          ? '!'
-                          : item.priority?.slice(-2).toUpperCase() || '···'}
-                      </text>
-                    </view>
-                    <pressable className="flex-1 min-h-0 min-w-0" onPress={() => select(item)}>
-                      <view className="flex-row items-center gap-2">
-                        <text className="w-[52px] font-mono text-xs text-muted">#{item.number}</text>
-                        <text className="flex-1 min-h-0 min-w-0 font-medium" numberOfLines={1}>
-                          {item.title}
-                        </text>
-                        {width > 1060 && (
-                          <text className="text-xs text-muted" numberOfLines={1}>
-                            {item.assign || item.owners.join(', ')}
-                          </text>
-                        )}
-                        {width > 720 && 'reason' in item && typeof item.reason === 'string' && (
-                          <text className="text-xs text-muted">{item.reason.replaceAll('_', ' ')}</text>
-                        )}
-                      </view>
-                    </pressable>
-                  </view>
-                ))}
-              </view>
-            )
-          })}
-          <view className="flex-row items-center gap-2 section">
-            <text className="font-medium">
-              Pull requests · {data.pulls.length}
-              {data.truncated ? '+' : ''}
-            </text>
-          </view>
-          {data.pulls.map((p) => (
-            <pressable key={p.number} onPress={() => openLink(p.url)}>
-              <view className="flex-row items-center row">
-                <text className="w-[52px] font-mono text-xs text-muted">#{p.number}</text>
-                <text className="flex-1 min-h-0 min-w-0 font-medium" numberOfLines={1}>
-                  {p.title}
+          <view className="shrink-0">
+            {data.stale === true ? (
+              <view className="flex-row items-center gap-2 section shrink-0">
+                <Icon name="lock" />
+                <text className="text-xs text-pending" numberOfLines={1}>
+                  Saved snapshot · Refresh before assigning work
                 </text>
-                <text className="text-xs text-muted">{p.draft ? 'Draft' : p.head.slice(0, 8)}</text>
               </view>
-            </pressable>
-          ))}
+            ) : (
+              <view className="flex-row items-center row shrink-0">
+                <Icon
+                  name={
+                    data.main.state === 'passed'
+                      ? 'Done'
+                      : data.main.state === 'pending'
+                        ? 'In Progress'
+                        : 'Blocked'
+                  }
+                />
+                <text className="font-medium">CI · {data.main.state}</text>
+                <text className="flex-1 min-w-0 text-xs text-muted" numberOfLines={1}>
+                  {data.next.replaceAll('_', ' ')}
+                </text>
+                {width >= 650 && (
+                  <text className="text-xs text-muted">
+                    {data.authority === 'local-coordinator-only' ? 'Coordinator' : 'Recommendations only'}
+                  </text>
+                )}
+              </view>
+            )}
+            {['ready', 'held'].map((key) => {
+              const items = key === 'ready' ? data.ready : data.held
+              return (
+                <view key={key} className="shrink-0">
+                  <view className="flex-row items-center gap-2 section shrink-0">
+                    <text className="font-medium">
+                      {key === 'ready' ? 'Parallel candidates' : 'Needs attention'} · {items.length}
+                    </text>
+                  </view>
+                  {items.map((item) => {
+                    const reason =
+                      'reason' in item && typeof item.reason === 'string'
+                        ? item.reason.replaceAll('_', ' ')
+                        : ''
+                    const owner =
+                      ('owner' in item && typeof item.owner === 'string' && item.owner) ||
+                      item.assign ||
+                      item.owners.join(', ')
+                    const flag = item.priority?.includes(' / ') ? '!' : item.priority?.slice(-2).toUpperCase()
+                    return (
+                      <view
+                        key={item.number}
+                        className={
+                          'flex-row items-center queueIssue shrink-0 ' +
+                          (item.number === selected?.number ? 'bg-selected' : '')
+                        }
+                      >
+                        <view
+                          className="priorityFlag"
+                          onPointerDown={() => {
+                            if (!editable || loading) return
+                            drag.current = item
+                            choose(item)
+                          }}
+                        >
+                          {flag ? <text className="font-medium">{flag}</text> : <Icon name="bars" />}
+                        </view>
+                        <pressable
+                          className="flex-1 min-w-0"
+                          onPress={() => {
+                            drag.current = null
+                            choose(undefined)
+                            select(item)
+                          }}
+                        >
+                          <view className="gap-1 py-2.5">
+                            <view className="flex-row items-center gap-2">
+                              <text className="w-[52px] font-mono text-xs text-muted">#{item.number}</text>
+                              <text className="flex-1 min-w-0 font-medium" numberOfLines={1}>
+                                {item.title}
+                              </text>
+                              {!narrow && !!owner && (
+                                <text className="max-w-[120px] text-xs text-muted" numberOfLines={1}>
+                                  {owner}
+                                </text>
+                              )}
+                              {!narrow && !!reason && (
+                                <text className="max-w-[150px] text-xs text-muted" numberOfLines={1}>
+                                  {reason}
+                                </text>
+                              )}
+                            </view>
+                            {narrow && !!(reason || owner) && (
+                              <text className="text-xs text-muted" numberOfLines={1}>
+                                {[reason, owner].filter(Boolean).join(' · ')}
+                              </text>
+                            )}
+                          </view>
+                        </pressable>
+                      </view>
+                    )
+                  })}
+                </view>
+              )
+            })}
+            <view className="flex-row items-center gap-2 section shrink-0">
+              <text className="font-medium">
+                Pull requests · {data.pulls.length}
+                {data.truncated ? '+' : ''}
+              </text>
+            </view>
+            {data.pulls.map((p) => (
+              <pressable className="shrink-0" key={p.number} onPress={() => openLink(p.url)}>
+                <view className="flex-row items-center row shrink-0">
+                  <Icon name="pull" />
+                  <text className="w-[52px] font-mono text-xs text-muted">#{p.number}</text>
+                  <text className="flex-1 min-h-0 min-w-0 font-medium" numberOfLines={1}>
+                    {p.title}
+                  </text>
+                  <text className="text-xs text-muted">{p.draft ? 'Draft' : p.head.slice(0, 8)}</text>
+                </view>
+              </pressable>
+            ))}
+          </view>
         </scroll-view>
       )}
       <Alert message={error} dismiss={() => report('')} />
