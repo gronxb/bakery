@@ -123,3 +123,24 @@ test('intentional deferred CI cannot request approval before independent verific
   handoff.next='Check independent approval'
   assert.equal(next(),'Request independent queue approval')
 })
+
+test('observed approval wait orders peers and resets after head, target or gate changes',async t=>{
+  const {dashboard}=await import('../coordinator.ts')
+  const {orderPulls}=await import('../delivery.ts')
+  t.mock.timers.enable({apis:['Date'],now:10000})
+  const first={...pull(1),labels:[]}
+  const second={...pull(2),labels:[]}
+  const snapshot=(items:PullSummary[],previous=[],sha='base')=>dashboard('o/r','local-coordinator-only',
+    {branch:'main',main:{...base,sha,count:1,problems:[]},truncated:false,pulls:orderPulls(items,'main',sha)},
+    [],[],8,[],null,previous)
+  const prior=snapshot([second])
+  t.mock.timers.tick(11*60000)
+  const live=snapshot([first,second],prior.approvals)
+  assert.deepEqual(live.pulls.map(p=>p.number),[2,1])
+  assert.deepEqual(live.approvals.map(p=>p.minutes),[11,0])
+  assert.equal(snapshot([{...second,head:'new'}],live.approvals).approvals[0].minutes,0)
+  assert.equal(snapshot([{...second,base:'next'}],live.approvals,'next').approvals[0].minutes,0)
+  const held=snapshot([{...second,labels:['queue: waiting']}],live.approvals)
+  assert.deepEqual(held.approvals,[])
+  assert.equal(snapshot([second],held.approvals).approvals[0].minutes,0)
+})

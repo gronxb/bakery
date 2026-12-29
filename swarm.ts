@@ -161,6 +161,7 @@ export function frame(board: Dashboard, limit: number) {
     branch,
     main,
     progress: board.progress,
+    approvals:board.approvals,
     awaitingMain: board.team?.awaitingMain ?? [],
     handoffs: pulls.flatMap((p) =>
       'handoff' in p && p.handoff ? [{ ...p.handoff, gate: p.nextAction }] : [],

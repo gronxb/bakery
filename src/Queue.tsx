@@ -259,6 +259,17 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
                 )}
               </view>
             )}
+            {data.stale === false && tab === 'Next' && data.approvals.length > 0 && (
+              <pressable onPress={()=>openLink(data.pulls.find(p=>p.number===data.approvals[0].number).url)}>
+                <view className="flex-row items-center row">
+                  <Icon name="pull" />
+                  <text className="font-medium flex-1 min-w-0" numberOfLines={1}>
+                    Independent review · {data.approvals.length} waiting
+                  </text>
+                  <text className="text-xs text-muted">#{data.approvals[0].number} · {data.approvals[0].minutes}m observed</text>
+                </view>
+              </pressable>
+            )}
             {data.stale === false && tab === 'Next' && !!data.team?.roster.length && (
               <view className="shrink-0">
                 <view className="flex-row section items-center gap-2">
@@ -372,6 +383,7 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
                         <text className="text-xs text-muted leading-[18px]" numberOfLines={narrow ? 2 : 1}>
                           {[
                             'handoff' in p && p.handoff && p.handoff.agent.split('@')[0],
+                            ...data.approvals.filter(a=>a.number===p.number).map(a=>'Approval wait · '+a.minutes+'m observed'),
                             p.waitingHours >= 12 && p.waitingHours + 'h since commit',
                             !!p.overlaps?.length && 'Shared files with #' + p.overlaps.join(', #'),
                             'handoff' in p && p.handoff && p.handoff.next !== p.nextAction && p.handoff.next,

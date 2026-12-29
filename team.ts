@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { reservations, type Claim } from './queue.ts'
@@ -25,6 +26,31 @@ export function team(db: DatabaseSync, repo: string) {
     CREATE TABLE IF NOT EXISTS landings(repo TEXT, issue INTEGER, number INTEGER, head TEXT, sha TEXT, PRIMARY KEY(repo,issue));
     CREATE TABLE IF NOT EXISTS reports(repo TEXT, fence TEXT, payload TEXT, PRIMARY KEY(repo,fence));
     CREATE TABLE IF NOT EXISTS slices(repo TEXT, request TEXT, payload TEXT, PRIMARY KEY(repo,request));`)
+  // Publish a wake-up in the same transaction as a reservation or handoff.
+  db.exec('CREATE TABLE IF NOT EXISTS queue_changes(repo TEXT PRIMARY KEY, revision INTEGER NOT NULL)')
+  for (const table of ['reservations', 'inspections', 'reports', 'slices', 'landings']) {
+    for (const event of ['INSERT', 'UPDATE']) {
+      db.exec(`CREATE TRIGGER IF NOT EXISTS notify_${table}_${event} AFTER ${event} ON ${table}
+        BEGIN
+          INSERT INTO queue_changes VALUES(NEW.repo,1)
+          ON CONFLICT(repo) DO UPDATE SET revision=revision+1;
+        END`)
+    }
+  }
+  const readRevision = db.prepare('SELECT revision FROM queue_changes WHERE repo=?')
+  const cursor = () => Number(readRevision.get(repo)?.revision ?? 0)
+  async function wait(after: number, seconds: number) {
+    const deadline = performance.now() + seconds * 1000
+    while (cursor() === after && performance.now() < deadline)
+      await sleep(Math.min(500, deadline - performance.now()))
+    const revision = cursor()
+    return {
+      changed: revision !== after,
+      cursor: revision,
+      scope: 'local-reservations',
+      next: 'refresh_required',
+    }
+  }
   function atomic<T>(run: () => T) {
     db.exec('BEGIN IMMEDIATE')
     try {
@@ -138,18 +164,26 @@ export function team(db: DatabaseSync, repo: string) {
     })
   }
   const same = (p: Work, q: Work) => p.number === q.number && p.head === q.head && p.base === q.base
+  function linked(p: LivePull, agent: string, submitted: Report[]) {
+    return (
+      !p.labels.includes('queue: waiting') &&
+      submitted.some((r) => r.number === p.number && r.head === p.head && p.issues.includes(r.issue)) &&
+      !submitted.some((r) => r.number === p.number && r.agent === agent)
+    )
+  }
   function take(agent: string, requestId: string, pulls: LivePull[]) {
     return atomic(() => {
       const worker = member(agent)
       if (worker.role !== 'verify') throw Error('Register for verification first.')
       const list = checks()
+      const submitted = latest()
       const retry = list.find((c) => c.requestId === requestId)
       if (retry) {
         if (
           retry.agent !== agent ||
           retry.outcome !== 'active' ||
           retry.expires <= Date.now() ||
-          !pulls.some((p) => same(p, retry) && !p.labels.includes('queue: waiting'))
+          !pulls.some((p) => same(p, retry) && linked(p, agent, submitted))
         )
           throw Error('Reconcile the previous check.')
         return retry
@@ -159,15 +193,12 @@ export function team(db: DatabaseSync, repo: string) {
         jobs.list().some((j) => j.owner === agent)
       )
         throw Error('Finish the current assignment first.')
-      const submitted = latest()
       const reserved = reviews.list()
       for (const p of pulls) {
         if (
           !p.head ||
           !p.base ||
-          p.labels.includes('queue: waiting') ||
-          !submitted.some((r) => r.number === p.number && r.head === p.head && p.issues.includes(r.issue)) ||
-          submitted.some((r) => r.number === p.number && r.agent === agent) ||
+          !linked(p, agent, submitted) ||
           reserved.some((r) => r.number === p.number && r.outcome === 'active')
         )
           continue
@@ -216,7 +247,7 @@ export function team(db: DatabaseSync, repo: string) {
           (!live ||
             !same(job, live) ||
             job.expires <= Date.now() ||
-            live.labels.includes('queue: waiting') ||
+            !linked(live, agent, latest()) ||
             !evidence.trim()))
       )
         throw Error('Stale assignment. Confirm stop and release the check.')
@@ -308,6 +339,8 @@ export function team(db: DatabaseSync, repo: string) {
     return required.every((check) => results.some((c) => c.check === check))
   }
   return {
+    cursor,
+    wait,
     register: (m: Member) => atomic(() => register(m)),
     member,
     completed,

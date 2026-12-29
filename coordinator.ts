@@ -28,6 +28,8 @@ type Args = {
   capabilities?: string[]
   verdict?: 'pass' | 'blocked' | 'released'
   kind?: 'issue' | 'check'
+  cursor?: number
+  seconds?: number
   previousHead?: string
   main?: string
   pull?: number
@@ -130,6 +132,10 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
   }
   if (action === 'gate') return gate(get, repo, args.number, id ? repository(repo, id) : undefined)
   const configured = coordinator(repo, id)
+  if (action === 'wait') {
+    if (!configured) throw Error('Connect to the designated coordinator.')
+    return team(db, repo).wait(args.cursor, args.seconds ?? 20)
+  }
   let local: ReturnType<typeof coordinator> = null
   // Never select work from a local draft or a stale search result.
   async function loadBoard(): Promise<Dashboard> {
@@ -174,8 +180,8 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
       }
     }
     if ((await auth('status')).id !== id) throw Error('Account changed')
-    store.remember(key, started, snapshot)
-    return dashboard(
+    const previous = store.cached(key)?.data.approvals
+    const board = dashboard(
       repo,
       local ? 'local-coordinator-only' : 'recommendation-only',
       snapshot.delivery,
@@ -184,7 +190,10 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
       action === 'take' ? snapshot.rows.length : (args.limit ?? 8),
       local ? inspections(db, repo).list() : [],
       local ? team(db, repo).summary(snapshot.delivery.pulls) : null,
+      previous,
     )
+    store.remember(key, started, { ...snapshot, approvals: board.approvals })
+    return board
   }
   if (action === 'next' || action === 'swarm') {
     const board = await loadBoard()
@@ -214,11 +223,14 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     const members = team(db, repo)
     const agent = process.env.BAKERY_AGENT
     if (action === 'team') {
+      const cursor = members.cursor()
       const board = await loadBoard()
       if (board.stale === true || board.truncated || !board.team)
         throw Error('Refresh the designated coordinator.')
       return {
         ...board.team,
+        cursor,
+        approvals: board.approvals,
         progress: board.progress,
         next: board.next,
         reservations: board.reservations,
@@ -463,6 +475,7 @@ export type Dashboard =
       pulls: never[]
       reservations: never[]
     }
+type ApprovalWait = { number: number; head: string; base: string; since: number }
 export function dashboard(
   repo: string,
   authority: string,
@@ -472,6 +485,7 @@ export function dashboard(
   limit: number,
   records: Inspection[] = [],
   roster: ReturnType<ReturnType<typeof team>['summary']> | null = null,
+  previous: ApprovalWait[] = [],
 ) {
   const pulls = delivery.pulls.map(({ files, ...p }) => {
     const inspection = records.find(
@@ -506,6 +520,34 @@ export function dashboard(
           ? 'Resolve blocker'
           : 'Check evidence'
     return { ...p, inspection, nextAction }
+  })
+  const now = Date.now()
+  const pending = pulls.filter(
+    (p) =>
+      !delivery.truncated &&
+      delivery.main.state === 'passed' &&
+      p.nextAction === 'Request independent queue approval' &&
+      p.head &&
+      p.base === delivery.main.sha &&
+      p.target === delivery.branch &&
+      !p.inspection,
+  )
+  const waitingForReview = pending
+    .map((p) => {
+      const { number, head, base } = p
+      const since =
+        previous.find((r) => r.number === number && r.head === head && r.base === base)?.since ?? now
+      return { pull: p, number, head, base, since }
+    })
+    .sort((a, b) => Number(b.pull.blocker) - Number(a.pull.blocker) || a.since - b.since)
+  const approvals = waitingForReview.map(({ pull, ...item }) => ({
+    ...item,
+    minutes: Math.max(0, Math.floor((now - item.since) / 60000)),
+  }))
+  // Preserve stack and integration priorities. Only reorder the independent approval slots.
+  let i = 0
+  pulls.forEach((p, index) => {
+    if (pending.includes(p)) pulls[index] = waitingForReview[i++].pull
   })
   const linked = pullLinks(delivery.pulls, rows)
   const { ready: candidates, held: waiting } = plan(rows, claims, delivery.truncated ? 0 : limit, linked)
@@ -564,6 +606,7 @@ export function dashboard(
                       : 'triage'
   return {
     progress,
+    approvals,
     repo,
     authority,
     next,

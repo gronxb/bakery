@@ -237,6 +237,7 @@ A live coordinator returns `next: complete` when GitHub has zero open issues (in
 | `bakery_team` · `bakery_register` · `bakery_take` | Inspect the roster, register a worker, or reserve one matching assignment. |
 | `bakery_start` · `bakery_submit` · `bakery_refresh_handoff` | Start an issue, hand off an explicitly linked PR, or refresh a changed head as the original owner. |
 | `bakery_report_check` · `bakery_verify_main` | Report one independent check or reconcile verified delivery. On eligible BakeNative sub-issues these lifecycle calls can update GitHub status through completion. |
+| `bakery_wait` | Wait up to 25 seconds for coordinator changes using a `bakery_team` cursor. Refresh live GitHub state before acting. |
 | `bakery_recover` | Recover a stopped assignment after a lost response with its original request ID and worker identity. |
 | `bakery_gate` | Inspect reviews, checks and delivery evidence for a PR. No merge authority. |
 | `bakery_claim_pull` · `bakery_finish_pull` | Reserve one inspection on the designated coordinator. Report a blocker or inspection evidence for the exact head and target after the worker stops. This never approves a PR. |

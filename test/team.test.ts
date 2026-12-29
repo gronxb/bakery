@@ -81,6 +81,9 @@ test('stopped work transfers to parallel verification, never back to its author 
   assert.equal(pool.take('b', 'self', [pull]), null)
   const first = pool.take('one', '1', [pull])
   assert.deepEqual(pool.take('one', '1', [pull]), first)
+  const unlinked = { ...pull, issues: [] }
+  assert.throws(() => pool.take('one', '1', [unlinked]), /Reconcile/)
+  assert.throws(() => pool.finish('one', first.fence, 'pass', 'no link', unlinked), /Stale/)
   const second = pool.take('two', '2', [pull])
   const third = pool.take('three', '3', [pull])
   assert.equal(pool.take('four', '4', [pull]), null)
