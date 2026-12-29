@@ -9,11 +9,11 @@ importers:
   .:
     dependencies:
       '@bake-native/core':
-        specifier: 0.14.0
-        version: 0.14.0
+        specifier: 0.15.0
+        version: 0.15.0
       '@bake-native/react':
-        specifier: 0.14.0
-        version: 0.14.0(bake-native@0.14.0(@types/node@24.19.5)(jiti@2.7.0))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: 0.15.0
+        version: 0.15.0(bake-native@0.15.0(@types/node@24.19.5)(jiti@2.7.0))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@modelcontextprotocol/sdk':
         specifier: 1.32.3
         version: 1.32.3(zod@4.6.7)
@@ -27,8 +27,8 @@ importers:
         specifier: 1.4.0
         version: 1.4.0
       bake-native:
-        specifier: 0.14.0
-        version: 0.14.0(@types/node@24.19.5)(jiti@2.7.0)
+        specifier: 0.15.0
+        version: 0.15.0(@types/node@24.19.5)(jiti@2.7.0)
       marked:
         specifier: 18.4.5
         version: 18.4.5
@@ -67,31 +67,31 @@ packages:
     resolution: {integrity: sha512-U4+70Pc5ZS9osnCBCE5Jha/ciHM+Yp+CNMNC/7HvYbNRk1Ldd+f7qO65W5qfhu/TCv+/ozljlXXe9Nj8419DMA==}
     engines: {node: '>=10'}
 
-  '@bake-native/bundler-vite@0.14.0':
-    resolution: {integrity: sha512-udnwnRVgfGtAcPxp0NsIkuO/feg1wUQnI57cnGFR6MFTCkvZ6WB5yUwHcAc3fVwUClnGGsl+rPCBNt9xlBMnZQ==}
+  '@bake-native/bundler-vite@0.15.0':
+    resolution: {integrity: sha512-uJGAjFTh52fVeqMIg83/yqubyM59k9ahv4nl854yAb06ej5NYsuA0pABeJ0PFiuW0keoBuAwHbiV9GgkhXVEbQ==}
     engines: {node: '>=22.22.2'}
 
-  '@bake-native/codegen@0.14.0':
-    resolution: {integrity: sha512-HGg8emJdf6Dke2DV0IXFPkwx33cz21OcMfbydl01PKE4AHifx784Vfl+Vw8QDhn17qEyQeo0qqOh0QZVqlFhFQ==}
+  '@bake-native/codegen@0.15.0':
+    resolution: {integrity: sha512-L1gMWfDH/y2R6yat2lyxp2yFQDKT8qXk+j0zLDOAQG5rSV7ULvJuucav0V8qu+ZuFQpsDleQZTz9QFI3whO82w==}
     engines: {node: '>=22.22.2'}
 
-  '@bake-native/compiler@0.14.0':
-    resolution: {integrity: sha512-qUXRA/xKrlICIbliYFV/qc2DLtKhl4X+kuEFQwZpuVCCCscaH8HQQBQC+AKt4ECqHb0rIGVCZk1ppJ8Xmi6LCQ==}
+  '@bake-native/compiler@0.15.0':
+    resolution: {integrity: sha512-wRyEn2a1KJ1tvmJUNJpAVYlQTk+/Fmyur4qPkCaKdnuB+oyzllBFTmypN2bgGHDL9QUlDwRZAoYwtByxKaHmRw==}
     engines: {node: '>=22.22.2'}
 
-  '@bake-native/core@0.14.0':
-    resolution: {integrity: sha512-RQWDNsY/JxaDafRLiEHRBzx+LWgVFIp50kGL/Da4+hzpDnR7vhQI0OXYCM8gHwn0/PIVjzxklX94el/2ubjJTw==}
+  '@bake-native/core@0.15.0':
+    resolution: {integrity: sha512-qM2NsQ9KMZCU8lKl6GZCWwA5kVUfXA2dvkPRq/AF3Eso7gX+5Jx8oQHbsy22yYzu5Admp+27j07jGzyGgR2t6A==}
 
   '@bake-native/debugger-frontend@0.2.1':
     resolution: {integrity: sha512-64uJ8dk02NqIgDqk6t9GGpLr3PsgVIVvONOzuOmblOnvdXH7nRl0fCaAr8TQOcLIxTvnyZYrWMTNl+v4Up13uA==}
     engines: {node: '>=22.14.0'}
 
-  '@bake-native/react@0.14.0':
-    resolution: {integrity: sha512-cKGLGiO+j4MRLebiA9eWbrFnCq2MNUdGpAc7iYLwB1ii1KF7FvBnfschHeEG5zZ5uwMR7aNMQQ3SM5uZr9AcyA==}
+  '@bake-native/react@0.15.0':
+    resolution: {integrity: sha512-IaLHqxvQlD8gWSifJzLbxG98FrcskY8UdCmFYk3ZpmhqHG7460tEtyjJc7CzWBrhhCS9DG7VIV++XwMCBK4gcQ==}
     engines: {node: '>=22.22.2'}
     peerDependencies:
       '@bake-native/screens': ^0.4.0
-      bake-native: ^0.14.0
+      bake-native: ^0.15.0
       react: ^19.3.0
       react-dom: ^19.3.0
     peerDependenciesMeta:
@@ -102,27 +102,27 @@ packages:
       react-dom:
         optional: true
 
-  '@bake-native/toolchain-darwin-arm64@0.14.0':
-    resolution: {integrity: sha512-/gU/OI65iJV5cFzy7Q/RSjETvQ5eLJVTExxZutUfdbH/EdrElK86ByeJCS6xpStUNpCabr98RJreXvsaTI3aFw==}
+  '@bake-native/toolchain-darwin-arm64@0.15.0':
+    resolution: {integrity: sha512-2pwQrAd3JjQfp23+OphtTS+Jnukv7ZScNJNB3xW2HifNNoWjr0Nd1wIB/o+yuwuxSMhVc/Zny/WNJFdxQhsK5g==}
     engines: {node: '>=22.14.0'}
     cpu: [arm64]
     os: [darwin]
 
-  '@bake-native/toolchain-darwin-x64@0.14.0':
-    resolution: {integrity: sha512-iYTbVi6RXgkFW8QHOcfeE8VsTRny2ofdV2RsdU20PlIIRIRJ5a1D+xGOvFtBhjv6Jcyr6HYI+Z9tEoIS9ONlpQ==}
+  '@bake-native/toolchain-darwin-x64@0.15.0':
+    resolution: {integrity: sha512-4g+ApAB3YrYYbiV0YXdzefIxZgmuw2g2M54DgkynFSpKmRSyGKyIaEtj4oonfQ0RWUw8lpGkS3IbYZpxixn1rw==}
     engines: {node: '>=22.14.0'}
     cpu: [x64]
     os: [darwin]
 
-  '@bake-native/toolchain-linux-x64@0.14.0':
-    resolution: {integrity: sha512-UBE6lKOn78sKtDFlJeMD4pqIMIs04SXFZ7KP1/uDLvO8726WoR+zdW4dirn/kdbOvORGzDRilKWboy0HgjyBkg==}
+  '@bake-native/toolchain-linux-x64@0.15.0':
+    resolution: {integrity: sha512-RHu2jgcl/pLfZD8tnraEnUyus2JNWGJel16/p/xcRzEjB5BLmsIR0dww+tMHvJckYLDPObystG6bJ+ZlU6eiBQ==}
     engines: {node: '>=22.14.0'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@bake-native/toolchain-win32-x64@0.14.0':
-    resolution: {integrity: sha512-24vMQL2CcOJ8do+e9jThwiXA0/pIkjGvtzZJSW472unRnxJA2FBcz9DGddcmS2UbZ6W8wKEnm5maGlHjMrrs9Q==}
+  '@bake-native/toolchain-win32-x64@0.15.0':
+    resolution: {integrity: sha512-s/fFK9urWDHPobg9Q6MnQ9ufHfvvuymLEAmHY+AMBfDYDD7Qeg5+8rKSul7SoyWTMJ3KmuneKhm/xsSFMDbnsA==}
     engines: {node: '>=22.14.0'}
     cpu: [x64]
     os: [win32]
@@ -828,8 +828,8 @@ packages:
     resolution: {integrity: sha512-+NAXNqgCrB95ya4Sr66i1CL2hqLVckAk7xwRYWdcm39/ELQ6YNn1aw5r0bdQtqNZgQpEWzc5yc/igXc7aL5SLA==}
     engines: {node: '>= 0.4'}
 
-  bake-native@0.14.0:
-    resolution: {integrity: sha512-YMXmLP0vyi/EcsLs/3iqHFXDslR81ulIYTMM8LoQub/0FfyN4ckT/uyeiylZzohOT3QxYv7keuhcpWkG8RwK3Q==}
+  bake-native@0.15.0:
+    resolution: {integrity: sha512-lopWPttMPwcZzkiswo+fcqP1lWE+BELXpiuWP8uAmpUCu9E+KKULSjM8Uu+zuOzIoOSDOE0p0eOoTvedBKXbbg==}
     engines: {node: '>=22.22.2'}
     hasBin: true
 
@@ -1449,7 +1449,7 @@ snapshots:
 
   '@alloc/quick-lru@5.3.0': {}
 
-  '@bake-native/bundler-vite@0.14.0(@types/node@24.19.5)(jiti@2.7.0)':
+  '@bake-native/bundler-vite@0.15.0(@types/node@24.19.5)(jiti@2.7.0)':
     dependencies:
       vite: 8.3.8(@types/node@24.19.5)(jiti@2.7.0)
     transitivePeerDependencies:
@@ -1466,17 +1466,17 @@ snapshots:
       - tsx
       - yaml
 
-  '@bake-native/codegen@0.14.0':
+  '@bake-native/codegen@0.15.0':
     dependencies:
-      '@bake-native/compiler': 0.14.0
-      '@bake-native/core': 0.14.0
+      '@bake-native/compiler': 0.15.0
+      '@bake-native/core': 0.15.0
     transitivePeerDependencies:
       - svelte
       - vite-plus
 
-  '@bake-native/compiler@0.14.0':
+  '@bake-native/compiler@0.15.0':
     dependencies:
-      '@bake-native/core': 0.14.0
+      '@bake-native/core': 0.15.0
       '@tsrx/oxc': 0.24.0
       magic-string: 0.30.21
       postcss-selector-parser: 7.2.1
@@ -1484,30 +1484,30 @@ snapshots:
       - svelte
       - vite-plus
 
-  '@bake-native/core@0.14.0': {}
+  '@bake-native/core@0.15.0': {}
 
   '@bake-native/debugger-frontend@0.2.1': {}
 
-  '@bake-native/react@0.14.0(bake-native@0.14.0(@types/node@24.19.5)(jiti@2.7.0))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@bake-native/react@0.15.0(bake-native@0.15.0(@types/node@24.19.5)(jiti@2.7.0))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
-      '@bake-native/core': 0.14.0
+      '@bake-native/core': 0.15.0
       magic-string: 0.30.21
       react: 19.3.1
       react-reconciler: 0.34.0(react@19.3.1)
     optionalDependencies:
-      bake-native: 0.14.0(@types/node@24.19.5)(jiti@2.7.0)
+      bake-native: 0.15.0(@types/node@24.19.5)(jiti@2.7.0)
       react-dom: 19.3.1(react@19.3.1)
 
-  '@bake-native/toolchain-darwin-arm64@0.14.0':
+  '@bake-native/toolchain-darwin-arm64@0.15.0':
     optional: true
 
-  '@bake-native/toolchain-darwin-x64@0.14.0':
+  '@bake-native/toolchain-darwin-x64@0.15.0':
     optional: true
 
-  '@bake-native/toolchain-linux-x64@0.14.0':
+  '@bake-native/toolchain-linux-x64@0.15.0':
     optional: true
 
-  '@bake-native/toolchain-win32-x64@0.14.0':
+  '@bake-native/toolchain-win32-x64@0.15.0':
     optional: true
 
   '@emnapi/core@2.0.0-beta.2':
@@ -1972,18 +1972,18 @@ snapshots:
 
   async-generator-function@1.0.0: {}
 
-  bake-native@0.14.0(@types/node@24.19.5)(jiti@2.7.0):
+  bake-native@0.15.0(@types/node@24.19.5)(jiti@2.7.0):
     dependencies:
-      '@bake-native/bundler-vite': 0.14.0(@types/node@24.19.5)(jiti@2.7.0)
-      '@bake-native/codegen': 0.14.0
-      '@bake-native/compiler': 0.14.0
-      '@bake-native/core': 0.14.0
+      '@bake-native/bundler-vite': 0.15.0(@types/node@24.19.5)(jiti@2.7.0)
+      '@bake-native/codegen': 0.15.0
+      '@bake-native/compiler': 0.15.0
+      '@bake-native/core': 0.15.0
       '@bake-native/debugger-frontend': 0.2.1
     optionalDependencies:
-      '@bake-native/toolchain-darwin-arm64': 0.14.0
-      '@bake-native/toolchain-darwin-x64': 0.14.0
-      '@bake-native/toolchain-linux-x64': 0.14.0
-      '@bake-native/toolchain-win32-x64': 0.14.0
+      '@bake-native/toolchain-darwin-arm64': 0.15.0
+      '@bake-native/toolchain-darwin-x64': 0.15.0
+      '@bake-native/toolchain-linux-x64': 0.15.0
+      '@bake-native/toolchain-win32-x64': 0.15.0
     transitivePeerDependencies:
       - '@types/node'
       - '@vitejs/devtools'

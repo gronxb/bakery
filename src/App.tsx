@@ -1,14 +1,14 @@
 import { StatusButton, StatusLayer, statusName } from './StatusMenu'
 import { row as issueFromGitHub } from './mobileData.ts'
 import React, { useState, useEffect, useRef, useCallback, memo } from 'react'
-import { SafeAreaView, useWindowDimensions } from '@bake-native/react'
+import { SafeAreaView, Window, useWindowDimensions } from '@bake-native/react'
 import { issueTree, type Ticket } from './issues.ts'
 import { Icon } from './Icon'
 import { Action, Picker, Sidebar, Alert } from './Workspace'
 import { Queue } from './Queue'
 import { Editor } from './Editor'
 import { Markdown } from './Markdown'
-import { AppState } from '@bake-native/core'
+import { AppState, Platform } from '@bake-native/core'
 import { Welcome } from './Welcome'
 import { Settings } from './Settings'
 import { ios, auth, mobileRequest, openLink, desktopRequest } from './mobile'
@@ -220,6 +220,27 @@ function Detail({ item, select, close, save, error }) {
     </scroll-view>
   )
 }
+function WindowHeader({ title }: { title?: string }) {
+  const { width } = useWindowDimensions()
+  // Mirror the space BakeNative reserves for the native controls on wide windows.
+  const balance = Platform.OS === 'windows' ? 'pl-[138px]' : 'pr-[76px]'
+  return (
+    <Window.TitleBar className="bg-[#f7f8fa]">
+      <Window.TitleBar.Center className={width >= 560 ? balance : ''}>
+        <view className="flex-row items-center min-w-0 gap-2 px-3">
+          <text className="text-xs font-semibold text-heading">Bakery</text>
+          {!!title && (
+            <>
+              <Icon name="right" />
+              <text numberOfLines={1} className="text-xs font-medium text-ink min-w-0 shrink">{title}</text>
+            </>
+          )}
+        </view>
+      </Window.TitleBar.Center>
+    </Window.TitleBar>
+  )
+}
+
 export default function App() {
   const [account, change] = useState(null)
   const [failed, fail] = useState(false)
@@ -447,6 +468,7 @@ function Board({ account, change }) {
     return (
       <SafeAreaView className="phone">
         <StatusLayer enabled={!!account.id} save={setIssueStatus}>
+        {!ios && <WindowHeader title={repo + ' #' + item.number} />}
         <Detail
           error={message}
           save={save}
@@ -465,7 +487,7 @@ function Board({ account, change }) {
       </SafeAreaView>
     )
   const workspace = (
-    <StatusLayer enabled={!!account.id} save={setIssueStatus}>
+    <>
       {!compact && (
         <Sidebar
           repo={repo}
@@ -604,7 +626,17 @@ function Board({ account, change }) {
       </view>
       {!settings && <Alert message={message} dismiss={()=>status('')} />}
       {indicator}
+    </>
+  )
+  const content = (
+    <StatusLayer enabled={!!account.id} save={setIssueStatus}>
+      {ios ? workspace : (
+        <>
+          <WindowHeader title={settings ? 'Settings' : picking ? 'Repositories' : repo} />
+          <view className="flex-1 min-h-0 flex-row">{workspace}</view>
+        </>
+      )}
     </StatusLayer>
   )
-  return ios ? <SafeAreaView className="phone">{workspace}</SafeAreaView> : <view className="app">{workspace}</view>
+  return ios ? <SafeAreaView className="phone">{content}</SafeAreaView> : <view className="app flex-col">{content}</view>
 }

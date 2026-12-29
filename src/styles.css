@@ -39,7 +39,6 @@ body {
   color: #22232a;
   font-family: Geist;
   font-size: 13px;
-  flex-direction: row;
 }
 .detail {
   flex-shrink: 0;

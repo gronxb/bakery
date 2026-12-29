@@ -1,12 +1,12 @@
 minimumReleaseAgeExclude:
   - marked@18.4.5
-  - '@bake-native/bundler-vite@0.14.0'
-  - '@bake-native/codegen@0.14.0'
-  - '@bake-native/compiler@0.14.0'
-  - '@bake-native/core@0.14.0'
-  - '@bake-native/react@0.14.0'
-  - '@bake-native/toolchain-darwin-arm64@0.14.0'
-  - '@bake-native/toolchain-darwin-x64@0.14.0'
-  - '@bake-native/toolchain-linux-x64@0.14.0'
-  - '@bake-native/toolchain-win32-x64@0.14.0'
-  - bake-native@0.14.0
+  - '@bake-native/bundler-vite@0.15.0'
+  - '@bake-native/codegen@0.15.0'
+  - '@bake-native/compiler@0.15.0'
+  - '@bake-native/core@0.15.0'
+  - '@bake-native/react@0.15.0'
+  - '@bake-native/toolchain-darwin-arm64@0.15.0'
+  - '@bake-native/toolchain-darwin-x64@0.15.0'
+  - '@bake-native/toolchain-linux-x64@0.15.0'
+  - '@bake-native/toolchain-win32-x64@0.15.0'
+  - bake-native@0.15.0
