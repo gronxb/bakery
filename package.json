@@ -2,10 +2,11 @@
   "name": "bakery",
   "version": "0.1.0",
   "private": true,
+  "packageManager": "pnpm@11.25.0",
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "build": "npm run build:auth && bake package desktop --target mac --viewport 1280x800 --no-sign --no-notarize",
+    "build": "pnpm run build:auth && bake package desktop --target mac --viewport 1280x800 --no-sign --no-notarize",
     "start": "node server.mjs",
     "mcp": "node mcp.mjs",
     "dry-run": "node migration/plan.mjs",

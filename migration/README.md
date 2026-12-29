@@ -2,7 +2,7 @@
 
 Only this adapter reads the legacy queue. Bakery and its MCP server use GitHub issues and native sub-issues.
 
-Run `npm run dry-run -- <path-to-queue.json>` after building the Mac app. The command reads GitHub and writes an atomic report under Application Support/Bakery Preview, outside the checkout. No apply command is provided.
+Run `pnpm run dry-run <path-to-queue.json>` after building the Mac app. The command reads GitHub and writes an atomic report under Application Support/Bakery Preview, outside the checkout. No apply command is provided.
 
 ## Review order
 

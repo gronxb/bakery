@@ -23,7 +23,7 @@ function start() {
   helper.once('close', () => {
     helper = null
     for (const { reject } of queue.splice(0))
-      reject(Error('Build the macOS login helper with npm run build.'))
+      reject(Error('Build the macOS login helper with pnpm run build.'))
   })
 }
 function send(request) {

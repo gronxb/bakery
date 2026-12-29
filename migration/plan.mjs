@@ -5,7 +5,7 @@ import { auth, closeAuth } from '../auth.mjs'
 import { issues } from '../github.mjs'
 import { plan, repo } from './bake-native.mjs'
 
-if (process.argv.length !== 3) throw Error('Usage: npm run dry-run -- <ledger.json>')
+if (process.argv.length !== 3) throw Error('Usage: pnpm run dry-run <ledger.json>')
 const { rows } = JSON.parse(readFileSync(process.argv[2], 'utf8'))
 const dir = join(homedir(), 'Library', 'Application Support', 'Bakery Preview')
 const file = join(dir, 'bake-native-plan.json')

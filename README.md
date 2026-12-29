@@ -32,22 +32,22 @@ Signed-in Mac users can inspect up to 20 closing PR references, review decisions
 
 ## Get started
 
-Use an Apple silicon Mac with Node.js 24, npm, Xcode and the Swift compiler. iOS builds also need XcodeGen. BakeNative and its host tools come from the npm lockfile.
+Use an Apple silicon Mac with Node.js 24, pnpm, Xcode and the Swift compiler. iOS builds also need XcodeGen. BakeNative and its host tools come from the pnpm lockfile.
 
 ```sh
 git clone https://github.com/gronxb/bakery.git
 cd bakery
-npm ci
-npm run build
-npm start
+pnpm install --frozen-lockfile
+pnpm run build
+pnpm start
 ```
 
-Enter `owner/repo` in the picker, or start directly with `npm start -- owner/repo`. Run `npm test` for the local suite.
+Enter `owner/repo` in the picker, or start directly with `pnpm start owner/repo`. Run `pnpm test` for the local suite.
 
 ### iPhone simulator
 
 ```sh
-npm run build:ios
+pnpm run build:ios
 ```
 
 Install `dist/standalone/ios-simulator/Bakery.app` on an Apple silicon iOS Simulator. The iPhone app connects directly to GitHub. It works independently of the Mac companion.
@@ -63,8 +63,8 @@ Both apps use the same [GitHub App device flow](https://docs.github.com/en/apps/
 
 ```sh
 printf '%s\n' 'YOUR_PUBLIC_CLIENT_ID' > ios/App/GitHubClientID.txt
-npm run build
-npm run build:ios
+pnpm run build
+pnpm run build:ios
 ```
 
 5. Restart Bakery on Mac and reinstall the iOS build. Choose **Sign in with GitHub** on each device. Enter the displayed code at [github.com/login/device](https://github.com/login/device), approve access and return to Bakery. The picker lists repositories accessible to both the user and the app installation.
@@ -111,6 +111,6 @@ Reads accept `refresh: true` to wait for GitHub. For edits, first call `bakery_g
 
 ## Build notes
 
-The macOS preview is ad hoc signed and needs the local companion launched by `npm start`. Its loopback API on port 4387 rejects browser origins but trusts local processes with the app header. Run it on a trusted single-user Mac. The iOS build targets a simulator.
+The macOS preview is ad hoc signed and needs the local companion launched by `pnpm start`. Its loopback API on port 4387 rejects browser origins but trusts local processes with the app header. Run it on a trusted single-user Mac. The iOS build targets a simulator.
 
 The host uses [BakeNative](https://github.com/gronxb/bake-native). The iOS starter is adapted from create-bake-app 0.13.0 under [Apache-2.0](licenses/BakeNative-Apache-2.0.txt). Preserve generated third-party notices when redistributing builds, including Geist, Geist Mono, Hermes, React and marked. The Node companion uses the official MCP SDK and Zod. Lightning CSS is a build dependency.
