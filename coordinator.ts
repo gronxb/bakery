@@ -1,3 +1,6 @@
+import { issueTrack } from './triage.ts'
+import { bakeNative } from './bakeNative.ts'
+import { planTrains } from './train.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -18,6 +21,7 @@ export const previewLimit = 16
 
 type Args = {
   repo: string
+  ifApproved?: readonly number[]
   account?: string
   capability?: string
   number?: number
@@ -95,7 +99,15 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
       throw Error('Assignment not confirmed. Refresh the issue.')
     return { intent: args.capability, number: args.number, dispatched: false }
   }
-  if (action === 'gate') return gate(get, repo, args.number)
+  if (action === 'train') {
+    if (repo !== bakeNative || !id) throw Error('Sign in and select a repository with a train policy.')
+    const snapshot = await overview(get, repo, repository(repo, id))
+    if (snapshot.truncated || (await auth('status')).id !== id) throw Error('Refresh the train snapshot.')
+    const { branch, main, pulls } = snapshot
+    if (args.ifApproved?.some(n => !pulls.some(p => p.number === n))) throw Error('Refresh open PRs.')
+    return planTrains(pulls, { branch, sha: main.sha, state: main.state }, [], args.ifApproved)
+  }
+  if (action === 'gate') return gate(get, repo, args.number, id ? repository(repo, id) : undefined)
   const configured = coordinator(repo)
   let local: ReturnType<typeof coordinator> = null
   // Never select work from a local draft or a stale search result.
@@ -265,11 +277,15 @@ export function dashboard(
     return { ...p, inspection, nextAction }
   })
   const linked = pullLinks(delivery.pulls, rows)
-  const { ready, held: waiting } = plan(rows, claims, delivery.truncated ? 0 : limit, linked)
+  const { ready: candidates, held: waiting } = plan(rows, claims, delivery.truncated ? 0 : limit, linked)
   if (delivery.truncated)
     for (const item of waiting) if (item.reason === 'capacity') item.reason = 'verify_pr_links'
   const byNumber = new Map(rows.map((r) => [r.number, r]))
-  const held = waiting.map((wait) => ({ ...byNumber.get(wait.number), ...wait }))
+  const ready = candidates.map(i => ({ ...i, track: issueTrack(i) }))
+  const held = waiting.map(wait => {
+    const issue = byNumber.get(wait.number)
+    return { ...issue, ...wait, track: issueTrack(issue, wait.reason) }
+  })
 
   const main = delivery.main.state
   const next =
@@ -279,7 +295,7 @@ export function dashboard(
         ? 'inspect_main_ci'
         : pulls.some(
               (p) =>
-                !p.inspection &&
+                !p.inspection && p.nextAction !== 'Parked' &&
                 (!p.draft ||
                   p.blocker ||
                   ['FAILURE', 'ERROR'].includes(p.ci) ||

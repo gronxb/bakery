@@ -98,6 +98,12 @@ tool(
   true,
 )
 tool(
+  'train',
+  'Preview the BakeNative train policy on live GitHub data. ifApproved simulates independent approvals. No approvals, writes or merges.',
+  { repo, ifApproved: z.array(number).max(100).optional() },
+  true,
+)
+tool(
   'gate',
   'Check a pull request against the current default branch, exact head review, checks and merge ancestry. Never merges.',
   { repo, number },

@@ -15,7 +15,7 @@ export const config = {
     bakery:
       process.platform !== 'win32' && existsSync(cli)
         ? { command: cli, args: ['mcp'] }
-        : { command: process.execPath, args: [fileURLToPath(new URL('./mcp.ts', import.meta.url))] },
+        : { command: process.execPath, args: [fileURLToPath(new URL('./cli/main.ts', import.meta.url)), 'mcp'] },
   },
 }
 const marker = join(dataDir, 'coordinator-id')

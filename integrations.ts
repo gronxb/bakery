@@ -51,8 +51,8 @@ function cli(id: Client, ...args: string[]) {
 function check(entry: { disabled?: boolean; command: string; args: string[] }) {
   return !entry.disabled &&
     entry.command === bakery.command &&
-    entry.args?.length === 1 &&
-    entry.args[0] === bakery.args[0]
+    Array.isArray(entry.args) && entry.args.length === bakery.args.length &&
+    bakery.args.every((arg, i) => entry.args[i] === arg)
     ? 'configured'
     : 'conflict'
 }

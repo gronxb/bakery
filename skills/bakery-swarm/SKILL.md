@@ -35,3 +35,9 @@ Use this as the GitHub work source for the installed `swarm` skill. Keep its fou
 ## Report
 
 Give one table with issue or PR, worker, verdict, tested SHAs, evidence and next action. Include skipped scopes, gaps, stale claims and the race rule if used. Distinguish a proposal, an active reservation and a verified landing.
+
+## Parallel verification and landing
+
+- Keep one inspection owner per PR. Once the owner has the reservation, distribute independent read-only checks from `slices` within the shared slot budget. Each result must identify its slice key, head, base, environment, method, evidence and verdict. Collect one result per key and environment. A missing or mismatched result is a gap. The owner routes fixes back to the author and never self-approves.
+- Work size estimates the review effort. Check the risk and changed paths separately. Prioritize blockers and ageing PRs before small low-risk work. Separate verification from implementation, and never claim a parent or start a new writer to duplicate an existing PR.
+- For BakeNative, call `bakery_train` only for planning. A deliberately deferred CI gate still needs a green train. Never interpret a hypothetical approval, an agent verdict, or the queue label alone as permission to merge. The first independently approved change need not wait for a full batch. Revalidate the exact combination on current main and use only the designated merge writer.

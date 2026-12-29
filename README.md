@@ -21,7 +21,7 @@ Bakery helps a team of agents decide **what can start, what must wait, and what 
 
 Imagine three issues touching `src/editor`, `src/editor/menu.ts` and `docs`. The editor and docs can run together. The menu waits for the editor. A green PR still needs review, integration and verification on the default branch.
 
-> **Preview** · Browsing and planning work with read-only GitHub access. Issue editor drafts stay on the device. The desktop agent queue can publish a confirmed priority label change to one explicitly configured repository. Bakery never starts paid workers, approves PRs or merges changes.
+> **Preview** · Browsing and planning work with read-only GitHub access. Issue editor drafts stay on the device. The desktop agent queue can publish a confirmed priority label change to one explicitly configured repository. Signed-in users can also change open leaf sub-issue statuses in `gronxb/bake-native`. Selecting **Done** closes the issue. Bakery never starts paid workers, approves PRs or merges changes.
 
 ## The workspace
 
@@ -130,15 +130,22 @@ Start a new session and check for `bakery_swarm`. Sign in on desktop for private
 
 ### Bakery CLI
 
-On macOS, build with [Blood](https://blood-lang.org/) 0.0.26 and Node.js 24. The CLI replaces itself with the same stdio MCP server the desktop uses. No shell or second scheduler is involved.
+The TypeScript CLI uses [Optique](https://github.com/dahlia/optique) and Node.js 24. All commands use the same GitHub session and domain as the app. Inspection commands print JSON. Only the MCP protocol uses stdout in server mode.
 
 ```sh
+pnpm install --frozen-lockfile
 pnpm run build:cli
 export PATH="$PWD/dist:$PATH"
+bakery --help
+bakery next owner/repo
+bakery swarm owner/repo --limit 4
+bakery gate owner/repo 42
 bakery mcp
 ```
 
-Run `pnpm mcp:setup` after the build for an absolute command path. Without the optional CLI, including on Windows, setup uses Node directly.
+On Windows use `node cli/main.ts` in place of `bakery`. Run `pnpm mcp:setup` for the local client configuration. Start the desktop app once and sign in before querying private repositories.
+
+For BakeNative, `bakery train gronxb/bake-native --if-approved 42 --if-approved 43` simulates independent approval of two open PRs. It reads fresh GitHub evidence and returns proposed batches, excluded PRs and each deferral reason. This preview never grants approval or merges. A label alone cannot prove who approved which commit.
 
 For manual setup, install [bakery-swarm](skills/bakery-swarm/SKILL.md) alongside [pstack swarm](https://github.com/cursor/plugins/blob/main/pstack/skills/swarm/SKILL.md). For Codex on macOS, link the skill once from the checkout.
 

@@ -17,13 +17,17 @@ type Brief = { base: string; done: string } & (
       dependsOn: number[]
       issues: number[]
       nextAction: string
+      slices: {key:string; check:string}[]
+      profile?: Live['pulls'][number]['profile']
+      train?: Live['pulls'][number]['train']
       failedChecks: string[]
     }
-  | (Issue & { kind: 'triage'; readOnly: true })
+  | (Issue & { kind: 'triage'; readOnly: true; track?: string })
   | (Issue & {
       kind: 'candidate'
       branch: string
       capability: string | null
+      track?: string
       scope: Ticket['scope']
       claimRequired: true
     })
@@ -52,7 +56,7 @@ export function frame(board: Dashboard, limit: number) {
   const inspections: Brief[] = []
   for (const p of pulls.filter(
     (p) =>
-      !p.inspection &&
+      !p.inspection && p.nextAction !== 'Parked' &&
       (!p.draft || p.blocker || p.review === 'CHANGES_REQUESTED' || ['FAILURE', 'ERROR'].includes(p.ci)),
   ))
     inspections.push({
@@ -67,6 +71,12 @@ export function frame(board: Dashboard, limit: number) {
       dependsOn: p.dependsOn,
       issues: p.issues,
       nextAction: p.nextAction,
+      slices: (p.profile?.slices ?? ['inspect']).map(check => ({
+        key: [board.repo, p.number, p.head, p.base, check].join(':'),
+        check,
+      })),
+      profile: p.profile,
+      train: p.train,
       failedChecks: p.failedChecks,
       done: 'Call bakery_gate for this PR. Check the target branch and confirm both SHAs and report blockers. No approval or merge.',
     })
@@ -79,6 +89,7 @@ export function frame(board: Dashboard, limit: number) {
         url: r.url,
         revision: r.revision,
         capability: r.assign,
+        track: r.track,
         scope: r.scope,
         base: main.sha,
         branch,
@@ -93,6 +104,7 @@ export function frame(board: Dashboard, limit: number) {
     ]) {
       work.push({
         kind: 'triage',
+        track: r.track,
         readOnly: true,
         number: r.number,
         url: r.url,

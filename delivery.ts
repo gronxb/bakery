@@ -1,3 +1,5 @@
+import { profile } from './triage.ts'
+import { bakeNative, checkFields, trainAction, trainSignal, type Signal } from './bakeNative.ts'
 type Get = (path: string) => Promise<any>
 type Check = { name: string; conclusion: string | null; html_url: string; id: number }
 type Pull = {
@@ -44,10 +46,14 @@ export async function checks(get: Get, root: string, sha: string) {
             : items.some((c) => c.result === 'success')
               ? 'passed'
               : 'unknown'
-  return { sha, state, problems, count: items.length }
+  return { sha, state, problems, count: items.length, passed: items.filter(c => c.result === 'success').map(c => c.name) } as {sha:string; state:string; problems:typeof problems; count:number; passed?:string[]}
 }
 
-type PullSummary = {
+export type PullSummary = {
+  profile?: ReturnType<typeof profile>
+  updatedAt?: string
+  train?: Signal
+  mergeable?: string
   number: number
   title: string
   url: string
@@ -75,7 +81,12 @@ export function orderPulls(pulls: PullSummary[], branch: string) {
     const blocker = parents.has(p.source)
     const failed = ['FAILURE', 'ERROR'].includes(p.ci)
     const changes = p.review === 'CHANGES_REQUESTED'
-    const nextAction = failed
+    const advice = p.train && trainAction(p.train, p.labels, p.mergeable, p.review)
+    const action = p.labels.includes('queue: waiting') ? 'Parked' : advice
+      ? p.target !== branch && (advice === 'Request independent queue approval' || advice === 'Verify approval on head')
+        ? dependsOn.length ? 'Check parent #' + dependsOn.join(', #') : 'Verify target'
+        : advice
+      : failed
       ? 'Inspect checks'
       : changes
         ? 'Address feedback'
@@ -92,15 +103,24 @@ export function orderPulls(pulls: PullSummary[], branch: string) {
                   : p.review === 'APPROVED'
                     ? 'Verify integration'
                     : 'Review changes'
+    const nextAction = action === 'Request independent queue approval' && p.profile?.risk === 'Sensitive'
+      ? 'Verify impact before approval' : action
+    const age = Date.parse(p.updatedAt)
+    const rank = !p.train ? (blocker ? 0 : p.draft || dependsOn.length ? 3 : failed || changes ? 1 : 2)
+      : action === 'Parked' ? 9 : blocker ? 0 : action === 'Verify approval on head' ? 1
+      : action === 'Request independent queue approval' ? 2 : action === 'Track checks' ? 5 : 3
     return {
       ...p,
       dependsOn,
       blocker,
       nextAction,
-      rank: blocker ? 0 : p.draft || dependsOn.length ? 3 : failed || changes ? 1 : 2,
+      rank,
+      weight: !p.train ? 0 : Date.now() - age >= 12 * 3600_000 ? -1 :
+        p.profile?.size === 'S' && p.profile.risk === 'Low risk' ? 0 : 1,
     }
   })
-  return ranked.sort((a, b) => a.rank - b.rank || b.number - a.number).map(({ rank, ...p }) => p)
+  return ranked.sort((a, b) => a.rank - b.rank || a.weight - b.weight ||
+    (a.train && b.train ? a.number - b.number : b.number - a.number)).map(({ rank, weight, ...p }) => p)
 }
 
 export async function openPulls(
@@ -108,6 +128,7 @@ export async function openPulls(
   repo: string,
   query?: (fields: string, cursor?: string) => Promise<any>,
 ) {
+  const native = repo.toLowerCase() === bakeNative
   const pulls = new Map<number, PullSummary>()
   let cursor: string | undefined
   let truncated = false
@@ -139,11 +160,12 @@ export async function openPulls(
       `pullRequests(first:50,states:OPEN${cursor ? ',after:$cursor' : ''}){
       pageInfo{hasNextPage endCursor} nodes{
         number title url author{login} isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository
-        labels(first:100){nodes{name}} reviewDecision
-        changedFiles files(first:100){nodes{path} pageInfo{hasNextPage endCursor}}
+        labels(first:100){nodes{name}} reviewDecision ${native ? 'mergeable baseRef{target{oid}}' : ''}
+        additions deletions updatedAt changedFiles files(first:100){nodes{path} pageInfo{hasNextPage endCursor}}
         closingIssuesReferences(first:50){pageInfo{hasNextPage} nodes{number repository{nameWithOwner}}}
-        commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(last:30){
-          nodes{... on CheckRun{name conclusion} ... on StatusContext{context state}}
+        commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(last:50){
+          pageInfo{hasPreviousPage}
+          nodes{... on CheckRun{name conclusion ${native ? checkFields : ''}} ... on StatusContext{context state ${native ? 'description' : ''}}}
         }}}}}
       }}`,
       cursor,
@@ -173,16 +195,23 @@ export async function openPulls(
       )
         truncated = true
       const commit = p.commits.nodes[0]?.commit
+      const contexts = commit?.statusCheckRollup?.contexts
+      const train = native && commit?.oid === p.headRefOid && contexts && !p.headRefName.startsWith('train/')
+        ? trainSignal(contexts.nodes, !contexts.pageInfo.hasPreviousPage, p.headRefName) : undefined
       if (p.closingIssuesReferences.pageInfo.hasNextPage) truncated = true
       pulls.set(p.number, {
         number: p.number,
         title: p.title,
         url: p.url,
+        updatedAt: p.updatedAt,
+        profile: files.length === p.changedFiles && Number.isSafeInteger(p.additions + p.deletions)
+          ? profile(files, p.additions + p.deletions) : undefined,
+        ...(train ? { train, mergeable: p.mergeable } : {}),
         author: p.author?.login,
         draft: p.isDraft,
         files,
         head: p.headRefOid,
-        base: p.baseRefOid,
+        base: native ? p.baseRef?.target?.oid : p.baseRefOid,
         target: p.baseRefName,
         source: p.isCrossRepository ? null : p.headRefName,
         labels: p.labels.nodes.map((l) => l.name),
@@ -222,7 +251,7 @@ export async function overview(get: Get, repo: string, query?: Parameters<typeof
   return { branch, main, truncated: pulls.truncated, pulls: orderPulls(pulls.rows, branch) }
 }
 
-export async function gate(get: Get, repo: string, number: number) {
+export async function gate(get: Get, repo: string, number: number, query?: Parameters<typeof openPulls>[2]) {
   const root = 'repos/' + repo
   const path = root + '/pulls/' + number
   const [meta, pr]: [{ default_branch: string }, Pull] = await Promise.all([get(root), get(path)])
@@ -257,6 +286,28 @@ export async function gate(get: Get, repo: string, number: number) {
   if (pr.merged && pr.merge_commit_sha) {
     const comparison = await get(root + '/compare/' + pr.merge_commit_sha + '...' + base + '?per_page=1')
     included = ['ahead', 'identical'].includes(comparison.status)
+  }
+  let train: Signal | undefined
+  let confirmed = false
+  if (repo === bakeNative && query && pr.state === 'open' && !pr.head.ref.startsWith('train/')) {
+    const { pullRequest } = await query(`pullRequest(number:${number}){commits(last:1){nodes{commit{oid
+      statusCheckRollup{contexts(last:50){pageInfo{hasPreviousPage} nodes{
+        ... on CheckRun{name conclusion ${checkFields}} ... on StatusContext{context state description}
+      }}}}}}}`)
+    const commit = pullRequest?.commits.nodes[0]?.commit
+    const contexts = commit?.statusCheckRollup?.contexts
+    if (commit?.oid === head.sha && contexts) {
+      train = trainSignal(contexts.nodes, !contexts.pageInfo.hasPreviousPage, pr.head.ref)
+      const passed = contexts.nodes.filter(c => c.name && c.conclusion === 'SUCCESS')
+      confirmed = passed.length > 0 && passed.every(c => head.passed.includes(c.name))
+    }
+  }
+  if (train && train.fast === 'passed') {
+    const gates = head.problems.filter(c => c.name === 'CI gate' && c.result === 'failure')
+    if (!confirmed || head.state !== 'failed' || gates.length !== 1 || review === 'unknown' ||
+      head.problems.some(c => c !== gates[0] && !(c.name === 'merge-keeper/train' && train.previousFailure))) {
+      train = { ...train, fast: 'unknown' }
+    }
   }
   const [now, branch] = await Promise.all([get(path), get(ref)])
   const stale =
@@ -299,7 +350,12 @@ export async function gate(get: Get, repo: string, number: number) {
     main,
     head,
     review,
-    next,
+    next: !stale && now.state === 'open' && now.labels?.some(l => l.name === 'queue: waiting') ? 'parked'
+      : train && !stale && main.state === 'passed' && target.branch === meta.default_branch
+      ? trainAction(train, now.labels.map(l => l.name), now.mergeable === true ? 'MERGEABLE' :
+        now.mergeable === false ? 'CONFLICTING' : 'UNKNOWN', review.toUpperCase()).toLowerCase().replaceAll(' ', '_')
+      : next,
+    train,
     stale,
     integration: 'unverified',
     included,

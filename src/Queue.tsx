@@ -338,11 +338,14 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
                         <text className="text-xs text-muted leading-[18px]" numberOfLines={narrow ? 2 : 1}>
                           {[
                             p.inspection && p.inspection.owner + ' · ' + p.inspection.outcome,
+                            p.profile && p.profile.size + ' · ' + p.profile.risk,
                             p.draft ? 'Draft' : 'Open',
                             ...p.labels.filter((l) => l.startsWith('bakery:')),
                             p.blocker && 'Blocks a stack',
-                            p.failedChecks?.join(', '),
-                            'CI ' + p.ci.toLowerCase(),
+                            p.train?.previousFailure,
+                            p.train?.deferred && 'Train gate deferred',
+                            p.failedChecks?.filter(name => !p.train?.deferred || name !== 'CI gate').join(', '),
+                            p.train?.deferred ? 'Fast checks ' + p.train.fast : 'CI ' + p.ci.toLowerCase(),
                             p.review !== 'UNKNOWN' && p.review.toLowerCase().replaceAll('_', ' '),
                             p.head.slice(0, 8) + ' → ' + p.target,
                             p.author && '@' + p.author,
@@ -366,20 +369,22 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
               </>
             )}
             {(tab === 'Next' || tab === 'Issues' || data.stale) &&
-              ['ready', 'held'].map((key) => {
-                const items = key === 'ready' ? data.ready : data.held
+              ['Finish existing work', 'Verification', 'Parallel candidates', 'Triage', 'On hold'].map((track) => {
+                const items = [...data.ready, ...data.held].filter(i => ('track' in i ? i.track : 'On hold') === track)
+                const candidates = track === 'Parallel candidates'
+                if (!items.length && (!candidates || data.stale)) return null
                 return (
-                  <view key={key} className="shrink-0">
+                  <view key={track} className="shrink-0">
                     <view className="flex-row items-center gap-2 section shrink-0">
                       <text className="font-medium">
-                        {key === 'ready' ? 'Parallel candidates' : 'On hold'} · {items.length}
+                        {track} · {items.length}
                       </text>
                       <view className="flex-1" />
                       {tab === 'Next' && items.length > 3 && (
                         <Action on={() => switchTab('Issues')}>View all</Action>
                       )}
                     </view>
-                    {key === 'ready' && !data.stale && (
+                    {candidates && !data.stale && (
                       <view className="px-4 py-3 gap-1">
                         <text className="text-xs text-muted leading-[18px]">
                           {data.truncated
