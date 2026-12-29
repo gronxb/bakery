@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { issueTree } from '../src/issues.ts'
 import { ticket, search } from '../domain.ts'
 import { plan, repo } from '../migration/bake-native.ts'
 
@@ -72,4 +73,17 @@ test('closed sub-issues retain their reason instead of counting every closure as
     ['Done', 'Not planned', 'Duplicate'],
   )
   assert.ok(items.every((i) => i.group === 'Closed'))
+})
+
+test('inline expansion keeps closed descendants under their own parent and search flat', () => {
+  const root = ticket(issue(1))
+  const child = ticket({ ...issue(2), parent: { url: root.url } })
+  const closed = ticket({ ...issue(3, [], 'CLOSED'), parent: { url: child.url } })
+  const other = ticket({ ...issue(4), parent: { number: 1, url: 'other/1' } })
+  const rows = [closed, other, child, root]
+  const tree = issueTree(search(rows, '', undefined, true))
+  assert.deepEqual(tree.roots, [root])
+  assert.deepEqual(tree.children.get(root.url), [child])
+  assert.deepEqual(tree.children.get(child.url), [closed])
+  assert.deepEqual(search(rows, '#3', undefined, true), [closed])
 })

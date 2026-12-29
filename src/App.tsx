@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, memo } from 'react'
 import { SafeAreaView, useWindowDimensions } from '@bake-native/react'
-import type { Ticket } from './issues.ts'
+import { issueTree, type Ticket } from './issues.ts'
 import { Icon } from './Icon'
 import { Action, Picker, Sidebar, Alert } from './Workspace'
 import { Queue } from './Queue'
@@ -13,39 +13,87 @@ import { ios, auth, mobileRequest, openLink, desktopRequest } from './mobile'
 import { readTimeout } from './readTimeout'
 import './styles.css'
 
-const Row = memo(function Row({ item, select, selected, compact }: {item: Ticket; select: (item: Ticket) => void; selected?: boolean; compact: boolean}) {
+type RowProps = {
+  item: Ticket
+  select: (item: Ticket) => void
+  selected?: boolean
+  compact?: boolean
+  toggle?: () => void
+  expanded?: boolean
+  depth?: number
+}
+
+const Row = memo(function Row({ item, select, selected, compact, toggle, expanded, depth = 0 }: RowProps) {
   return (
-    <pressable onPress={() => select(item)}>
-      <view className={'flex-row items-center row ' + (selected ? 'bg-selected' : '')}>
-        {!compact && (item.priority ? <text className="text-xs text-muted">{item.priority}</text> : <Icon name="bars" />)}
-        <text className="w-[52px] font-mono text-xs text-muted">#{item.number}</text>
-        <Icon name={item.stage} />
-        {item.parent && <Icon name="child" />}
-        <text className="flex-1 min-h-0 min-w-0 font-medium" numberOfLines={1}>
-          {item.title}
-        </text>
-        {!!item.parent && <text className="text-xs text-muted leading-[18px]">{item.githubStatus || item.stage}</text>}
-        {!!item.sync && <text className="text-[11px] text-pending">{item.sync}</text>}
-        {!!item.children && (
-          <view className="flex-row items-center gap-2">
-            <Icon name="child" />
-            <text className="text-xs text-muted">{item.children}</text>
+    <view className={'flex-row items-center shrink-0 sectionDivider ' + (selected ? 'bg-selected' : depth ? 'bg-card' : '')}
+      style={{ paddingLeft: depth ? Math.min(depth, 3) * 20 + (compact ? 0 : 24) : 0 }}>
+      {toggle && (
+        <pressable accessibilityLabel={(expanded ? 'Collapse' : 'Expand')+' sub-issues of #'+item.number} onPress={toggle}>
+          <view className="w-[32px] h-[38px] items-center justify-center action">
+            <Icon name={expanded?'down':'right'}/>
           </view>
-        )}
-        {!compact && (
-          <>
-            <text className="text-xs text-[#858690]">{item.revision.slice(0, 10)}</text>
-            {item.owners.length ? (
-              <text className="rounded-[9px] bg-[#ebeafc] text-[#5652ac] px-[5px] py-0.5 text-[11px]">{item.owners[0][0].toUpperCase()}</text>
-            ) : (
-              <Icon name="person" />
-            )}
-          </>
-        )}
-      </view>
-    </pressable>
+        </pressable>
+      )}
+      <pressable className="flex-1 min-w-0" onPress={() => select(item)}>
+        <view className={'flex-row items-center h-[38px] gap-2 pr-4 hover:bg-card ' + (toggle ? '' : 'pl-8')}>
+          {!compact && !depth && (item.priority ? <text className="text-xs text-muted">{item.priority}</text> : <Icon name="bars" />)}
+          <text className="w-[52px] font-mono text-xs text-muted">#{item.number}</text>
+          <Icon name={item.stage} />
+          {!!item.parent && !depth && <Icon name="child" />}
+          <text className="flex-1 min-h-0 min-w-0 font-medium" numberOfLines={1}>
+            {item.title}
+          </text>
+          {!!item.parent && <text className="text-xs text-muted leading-[18px]">{item.group === 'Closed' ? item.stage : item.githubStatus || item.stage}</text>}
+          {!!item.sync && <text className="text-[11px] text-pending">{item.sync}</text>}
+          {!!item.children && (
+            <view className="flex-row items-center gap-2">
+              <Icon name="child" />
+              <text className="text-xs text-muted">{item.children}</text>
+            </view>
+          )}
+          {!compact && !depth && (
+            <>
+              <text className="text-xs text-[#858690]">{item.revision.slice(0, 10)}</text>
+              {item.owners.length ? (
+                <text className="rounded-[9px] bg-[#ebeafc] text-[#5652ac] px-[5px] py-0.5 text-[11px]">{item.owners[0][0].toUpperCase()}</text>
+              ) : (
+                <Icon name="person" />
+              )}
+            </>
+          )}
+        </view>
+      </pressable>
+    </view>
   )
 })
+
+function Branch({item, tree, expanded, toggle, select, current, compact, depth=0}: {
+  item: Ticket
+  tree: ReturnType<typeof issueTree>
+  expanded: Set<string>
+  toggle: (url:string)=>void
+  select: RowProps['select']
+  current?: string
+  compact: boolean
+  depth?: number
+}) {
+  const children = tree.children.get(item.url) ?? []
+  const open = expanded.has(item.url)
+  return (
+    <>
+      <Row item={item} select={select} compact={compact} selected={current===item.url}
+        toggle={children.length || item.children ? ()=>toggle(item.url) : undefined} expanded={open} depth={depth}/>
+      {open && children.map(child=>(
+        <Branch key={child.url} item={child} tree={tree} expanded={expanded} toggle={toggle}
+          select={select} current={current} compact={compact} depth={depth+1}/>
+      ))}
+      {open && children.length < item.children && (
+        <Action on={()=>select(item)}>View all sub-issues in details</Action>
+      )}
+    </>
+  )
+}
+
 function Detail({ item, select, close, save, error }) {
   const b = item.branch
   const {width} = useWindowDimensions()
@@ -55,7 +103,7 @@ function Detail({ item, select, close, save, error }) {
         <view className="flex-row items-center gap-2">
           {!!item.stage && <Icon name={item.stage} />}
           <text className="flex-1 min-h-0 min-w-0">
-            {item.githubStatus || item.stage || item.repo} · #{item.number}{item.assign ? " · " + item.assign : ""}
+            {item.group === 'Closed' ? item.stage : item.githubStatus || item.stage || item.repo} · #{item.number}{item.assign ? " · " + item.assign : ""}
           </text>
           {!!item.url && <Action icon="github" label="Open issue on GitHub" on={() => openLink(item.url)} />}
           <Action icon="close" on={close} />
@@ -151,7 +199,18 @@ function Board({ account, change }) {
   const [queueTab, setQueueTab] = useState('Next')
   const [term, edit] = useState('')
   const [submitted, submit] = useState('')
-  const [rows, setRows] = useState<Ticket[]>([])
+  const [allRows, setRows] = useState<Ticket[]>([])
+  const tree = React.useMemo(() => issueTree(allRows), [allRows])
+  const rows = group === 'Search' ? allRows : tree.roots
+  const [expanded, expand] = useState(new Set<string>())
+  function toggle(url:string) {
+    expand(previous=>{
+      const next=new Set(previous)
+      if (next.has(url)) next.delete(url)
+      else next.add(url)
+      return next
+    })
+  }
   const [item, show] = useState(null)
   const [limit, more] = useState(50)
   const [message, status] = useState('')
@@ -207,7 +266,7 @@ function Board({ account, change }) {
         if (initial) list(initial, 'Open')
       })
     load(
-      'search?repo=' + encodeURIComponent(next) + (q ? '&query=' + encodeURIComponent(q) : ''),
+      'search?tree=1&repo=' + encodeURIComponent(next) + (q ? '&query=' + encodeURIComponent(q) : ''),
       (data) => {
         setRows(data)
         if (ios && !account.id) setRepos((old) => [next, ...old.filter((r) => r !== next)])
@@ -227,7 +286,7 @@ function Board({ account, change }) {
       running = true
       try {
         const result = await sync(
-          'search?mode=refresh&repo=' + encodeURIComponent(repo) + '&query=' + encodeURIComponent(submitted),
+          'search?tree=1&mode=refresh&repo=' + encodeURIComponent(repo) + '&query=' + encodeURIComponent(submitted),
         )
         if (closed || id !== sequence.current) return
         setRows(result.data)
@@ -278,7 +337,7 @@ function Board({ account, change }) {
       show(data)
       status('')
       const cached = await request(
-        'search?mode=cache&repo=' + encodeURIComponent(repo) + '&query=' + encodeURIComponent(submitted),
+        'search?tree=1&mode=cache&repo=' + encodeURIComponent(repo) + '&query=' + encodeURIComponent(submitted),
       )
       if (id === sequence.current && cached) setRows(cached.data)
     } catch (e) {
@@ -439,14 +498,11 @@ function Board({ account, change }) {
                       <text className="font-medium">{stage}</text>
                       <text className="text-xs text-muted">{items.length}</text>
                     </view>
-                    {items.slice(0, limit).map((i) => (
-                      <Row
-                        key={i.url}
-                        item={i}
-                        select={select}
-                        compact={compact || !!item}
-                        selected={item?.url === i.url}
-                      />
+                    {items.slice(0, limit).map((i) => group === 'Search' ? (
+                      <Row key={i.url} item={i} select={select} compact={compact || !!item} selected={item?.url === i.url}/>
+                    ) : (
+                      <Branch key={i.url} item={i} select={select} compact={compact || !!item}
+                        tree={tree} expanded={expanded} toggle={toggle} current={item?.url}/>
                     ))}
                     {items.length > limit && <Action on={() => more(limit + 50)}>Show more</Action>}
                   </view>

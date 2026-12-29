@@ -149,7 +149,7 @@ export async function readMobile(storage, account, get, path, body = undefined) 
   }
   const edits = await pending()
   const view = (i) => (i.repo.toLowerCase() === repo ? overlay(i, edits[i.number]) : i)
-  if (action === 'search') return { ...snapshot, data: search(snapshot.data.map(view), args.query) }
+  if (action === 'search') return { ...snapshot, data: search(snapshot.data.map(view), args.query, args.group, args.tree === '1') }
   snapshot.data = view(snapshot.data)
   snapshot.data.items = snapshot.data.items.map(view)
   return forViewer(snapshot)

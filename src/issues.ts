@@ -79,8 +79,9 @@ export function ticket(i: GitIssue) {
   }
 }
 
-export function search(rows: Ticket[], query = '', group?: string) {
+export function search(rows: Ticket[], query = '', group?: string, tree = false) {
   const term = query.trim().toLowerCase()
+  if (tree && !term && !group) return rows
   return rows.filter(
     (r) =>
       (!group || group === r.group) &&
@@ -156,4 +157,18 @@ export function parentCounts(before: Ticket[], updates: Ticket[]) {
     const prior = current.get(item.number)
     return prior && prior.children !== item.children ? [{ ...prior, children: item.children }] : []
   })
+}
+
+export function issueTree(rows: Ticket[]) {
+  const children = new Map<string, Ticket[]>()
+  const roots: Ticket[] = []
+  for (const row of rows) {
+    if (!row.parent) roots.push(row)
+    else {
+      const key = row.parent.url
+      if (!children.has(key)) children.set(key, [])
+      children.get(key).push(row)
+    }
+  }
+  return { roots, children }
 }

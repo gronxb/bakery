@@ -23,6 +23,7 @@ export type RequestArgs = {
   account?: string
   number?: number
   revision?: string
+  tree?: string
   query?: string
   group?: string
   version?: string
@@ -85,7 +86,7 @@ export async function execute(action: string, args: RequestArgs = {}, mode = 'au
         .map((e) => [e.key, e]),
     )
     const rows = data.map((i) => store.overlay(i, edits.get(issueKey(i)) ?? null))
-    data = search(rows, query, group)
+    data = search(rows, query, group, args.tree === '1')
   } else if (detail) {
     checkRevision(data, revision)
     data = store.overlay(data)

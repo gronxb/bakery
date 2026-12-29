@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { issueTree } from '../src/issues.ts'
 import { readMobile } from '../src/mobileData.ts'
 
 const repo = 'team/private'
@@ -135,11 +136,12 @@ test('a visible list refresh includes boundary edits and keeps unchanged issues 
 test('a new sub-issue refreshes its unchanged parent but stays out of the default list', async () => {
   const db = device()
   const path = 'search?repo=' + repo + '&mode=refresh'
-  const parent = { ...issue, updated_at: '2026-12-20T01:00:00Z' }
+  const parent = { ...issue, html_url: 'https://github.com/' + repo + '/issues/7', updated_at: '2026-12-20T01:00:00Z' }
   await readMobile(db, '42', async () => [parent], path)
   const child = {
     ...parent,
     number: 8,
+    html_url: 'https://github.com/' + repo + '/issues/8',
     updated_at: '2026-12-20T02:00:00Z',
     parent_issue_url: parent.repository_url + '/issues/7',
     status: { name: 'In review' },
@@ -154,6 +156,10 @@ test('a new sub-issue refreshes its unchanged parent but stays out of the defaul
     result.data.map((r) => [r.number, r.children]),
     [[7, 1]],
   )
+  const cached = await readMobile(db, '42', null, path.replace('refresh', 'cache') + '&tree=1')
+  const tree = issueTree(cached.data)
+  assert.deepEqual(tree.roots, result.data)
+  assert.deepEqual(tree.children.get(parent.html_url).map(i => [i.number, i.githubStatus]), [[8, 'In review']])
   const found = await readMobile(db, '42', null, path.replace('refresh', 'cache') + '&query=%238')
   assert.equal(found.data[0].githubStatus, 'In review')
 })
