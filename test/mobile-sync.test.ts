@@ -131,3 +131,60 @@ test('a visible list refresh includes boundary edits and keeps unchanged issues 
   )
   assert.equal((await readMobile(db, '42', null, url.replace('refresh', 'cache'))).data.length, 2)
 })
+
+test('a new sub-issue refreshes its unchanged parent but stays out of the default list', async () => {
+  const db = device()
+  const path = 'search?repo=' + repo + '&mode=refresh'
+  const parent = { ...issue, updated_at: '2026-12-20T01:00:00Z' }
+  await readMobile(db, '42', async () => [parent], path)
+  const child = {
+    ...parent,
+    number: 8,
+    updated_at: '2026-12-20T02:00:00Z',
+    parent_issue_url: parent.repository_url + '/issues/7',
+    status: { name: 'In review' },
+  }
+  const result = await readMobile(
+    db,
+    '42',
+    async (url) => (url.endsWith('/issues/7') ? { ...parent, sub_issues_summary: { total: 1 } } : [child]),
+    path,
+  )
+  assert.deepEqual(
+    result.data.map((r) => [r.number, r.children]),
+    [[7, 1]],
+  )
+  const found = await readMobile(db, '42', null, path.replace('refresh', 'cache') + '&query=%238')
+  assert.equal(found.data[0].githubStatus, 'In review')
+})
+
+test('a late parent read cannot advance the issue cursor past other edits', async () => {
+  const db = device()
+  const path = 'search?repo=' + repo + '&mode=refresh'
+  const parent = { ...issue, updated_at: '2026-12-20T01:00:00Z' }
+  await readMobile(db, '42', async () => [parent], path)
+  const child = {
+    ...parent,
+    number: 8,
+    updated_at: '2026-12-20T02:00:00Z',
+    parent_issue_url: parent.repository_url + '/issues/7',
+  }
+  await readMobile(
+    db,
+    '42',
+    async (url) =>
+      url.endsWith('/issues/7')
+        ? { ...parent, updated_at: '2026-12-20T03:00:00Z', sub_issues_summary: { total: 1 } }
+        : [child],
+    path,
+  )
+  await readMobile(
+    db,
+    '42',
+    async (url) => {
+      assert.match(decodeURIComponent(url), /since=2026-12-20T01:59:59/)
+      return []
+    },
+    path,
+  )
+})

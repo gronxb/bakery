@@ -4,8 +4,8 @@ import { dataDir } from './paths.ts'
 import { join } from 'node:path'
 import { Store, issueKey } from './sync.ts'
 import { read, search, checkRevision } from './domain.ts'
-import { changedSince, ticket } from './src/issues.ts'
-import { repository, issueNumber, issues } from './github.ts'
+import { parentCounts, affectedParents, changedSince, ticket } from './src/issues.ts'
+import { repository, issueNumber, issues, parentSummaries } from './github.ts'
 
 process.umask(0o077)
 const stores = new Map()
@@ -49,6 +49,10 @@ export async function execute(action: string, args: RequestArgs = {}, mode = 'au
       const previous = store.cached(key)
       const since = changedSince(previous, start)
       const rows = (await issues(repo, account, since)).map(ticket)
+      if (since) {
+        const parents = affectedParents(previous.data,rows)
+        if (parents.length) rows.push(...parentCounts(previous.data,(await parentSummaries(repo,account,parents)).map(ticket)))
+      }
       if ((await auth('status')).id !== account) throw Error('Account changed. Reopen Bakery.')
       store.applyIssues(key, start, rows, since ? previous.full : undefined)
       return

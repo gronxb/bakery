@@ -453,9 +453,15 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
                                   </text>
                                 )}
                               </view>
-                              {item.labels.some((l) => l.startsWith('bakery:')) && (
+                              {(item.parent || item.labels.some((l) => l.startsWith('bakery:'))) && (
                                 <text className="text-xs text-muted leading-[18px]" numberOfLines={1}>
-                                  Open · {item.labels.filter((l) => l.startsWith('bakery:')).join(' · ')}
+                                  {[
+                                    item.parent && 'Parent #' + item.parent.number,
+                                    item.githubStatus || item.stage,
+                                    ...item.labels.filter((l) => l.startsWith('bakery:')),
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')}
                                 </text>
                               )}
                               {narrow && !!(reason || owner) && (

@@ -1,4 +1,4 @@
-import { ticket, search, overlay, mergePatch, changedSince } from './issues.ts'
+import { ticket, search, overlay, mergePatch, changedSince, affectedParents, parentCounts } from './issues.ts'
 import { forViewer } from '../markdown.ts'
 
 export async function installedRepos(get) {
@@ -30,6 +30,7 @@ function graphRow(i) {
     url: i.html_url,
     repository: { nameWithOwner: repo },
     updatedAt: i.updated_at,
+    stateReason: i.state_reason,
     labels: { nodes: i.labels },
     assignees: { nodes: i.assignees },
     state: i.state.toUpperCase(),
@@ -130,6 +131,11 @@ export async function readMobile(storage, account, get, path, body = undefined) 
     const changes = await pull(repo, args.number, get, !!account, since)
     if (since && Array.isArray(changes)) {
       const rows = new Map<number, ReturnType<typeof row>>(previous.data.map(i=>[i.number,i]))
+      const parents = []
+      for (const number of affectedParents(previous.data, changes)) {
+        parents.push(row(await get('repos/' + repo + '/issues/' + number)))
+      }
+      for (const parent of parentCounts(previous.data,parents)) rows.set(parent.number,parent)
       for (const row of changes) rows.set(row.number,row)
       snapshot = { data: [...rows.values()].sort((a,b)=>a.number-b.number), synced: started, full: previous.full }
     } else snapshot = { data: changes, synced: started, full: started }

@@ -62,3 +62,14 @@ test('migration protects already linked, foreign, closed, ambiguous, duplicate a
   rows[0].label = '**F1 · #1161** Moved'
   assert.throws(() => plan(rows, issues, mapping), /Mapping changed/)
 })
+
+test('closed sub-issues retain their reason instead of counting every closure as done', () => {
+  const items = ['COMPLETED', 'NOT_PLANNED', 'DUPLICATE'].map((stateReason, index) =>
+    ticket({ ...issue(index + 1, [], 'CLOSED'), stateReason }),
+  )
+  assert.deepEqual(
+    items.map((i) => i.stage),
+    ['Done', 'Not planned', 'Duplicate'],
+  )
+  assert.ok(items.every((i) => i.group === 'Closed'))
+})

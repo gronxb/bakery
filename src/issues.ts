@@ -4,6 +4,8 @@ export interface GitIssue {
   title: string
   url: string
   state: string
+  status?: { name: string }
+  stateReason?: string
   updatedAt?: string
   body?: string
   repository: { nameWithOwner: string }
@@ -12,7 +14,7 @@ export interface GitIssue {
   parent?: { url: string; number?: number; repository?: { nameWithOwner: string } }
   subIssues: { totalCount: number }
 }
-export type Ticket = ReturnType<typeof ticket> & {sync?: string; version?: string}
+export type Ticket = ReturnType<typeof ticket> & { sync?: string; version?: string }
 export function ticket(i: GitIssue) {
   const labels = i.labels.nodes.map((l) => l.name)
   const tags = labels.map((s) =>
@@ -21,18 +23,40 @@ export function ticket(i: GitIssue) {
       .replace(/^status\s*:\s*/, '')
       .replace(/[-_]/g, ' '),
   )
-  const assignments = labels.map(l=>l.toLowerCase()).filter(l=>l.startsWith('bakery:assign:'))
+  const assignments = labels.map((l) => l.toLowerCase()).filter((l) => l.startsWith('bakery:assign:'))
   const state = assignments.length > 1 ? 'conflict' : workflow(labels)
   if (state === 'running') tags.push('in progress')
   if (state === 'ready') tags.push('todo')
   if (['blocked', 'conflict'].includes(state)) tags.push('blocked')
   if (['review', 'train', 'verify', 'verified'].includes(state)) tags.push('review')
+  const githubStatus = i.status?.name ?? null
+  const reason = i.stateReason?.toUpperCase()
+  const closed =
+    reason === 'NOT_PLANNED'
+      ? 'Not planned'
+      : reason === 'DUPLICATE'
+        ? 'Duplicate'
+        : githubStatus === 'Not planned' || githubStatus === 'Duplicate'
+          ? githubStatus
+          : 'Done'
+  const native =
+    githubStatus === 'In progress'
+      ? 'In Progress'
+      : githubStatus === 'In review'
+        ? 'Review'
+        : ['Draft', 'Backlog', 'Todo'].includes(githubStatus)
+          ? githubStatus
+          : null
   const stage =
     i.state === 'CLOSED'
-      ? 'Done'
-      : (['Blocked', 'Review', 'In Progress', 'Todo'].find((s) => tags.includes(s.toLowerCase())) ??
-        'Backlog')
-  const group = stage === 'Done' ? 'Closed' : ['Todo', 'Backlog'].includes(stage) ? 'Open' : 'Active'
+      ? closed
+      : tags.includes('blocked')
+        ? 'Blocked'
+        : (native ??
+          ['Review', 'In Progress', 'Todo'].find((s) => tags.includes(s.toLowerCase())) ??
+          'Backlog')
+  const group =
+    i.state === 'CLOSED' ? 'Closed' : ['Todo', 'Backlog', 'Draft'].includes(stage) ? 'Open' : 'Active'
   const priorities = labels.filter((s) => /^(priority[: -]+)?p[0-4]$/i.test(s))
   return {
     repo: i.repository.nameWithOwner,
@@ -41,6 +65,8 @@ export function ticket(i: GitIssue) {
     title: i.title,
     revision: i.updatedAt,
     stage,
+    githubStatus,
+    stateReason: reason ?? null,
     workflow: state,
     assign: assignments.length === 1 ? assignments[0].slice('bakery:assign:'.length) : null,
     scope: scope(i.body),
@@ -59,7 +85,10 @@ export function search(rows: Ticket[], query = '', group?: string) {
     (r) =>
       (!group || group === r.group) &&
       (term
-        ? ['#' + r.number, r.title, r.stage, ...r.owners, ...r.labels].join(' ').toLowerCase().includes(term)
+        ? ['#' + r.number, r.title, r.stage, r.githubStatus, ...r.owners, ...r.labels]
+            .join(' ')
+            .toLowerCase()
+            .includes(term)
         : !r.parent),
   )
 }
@@ -88,7 +117,43 @@ export function mergePatch(row, prior, input) {
 
 // Re-read the boundary second. GitHub can update several issues at the same timestamp.
 export function changedSince(snapshot: { data: Ticket[]; full?: number }, now: number) {
-  if (!snapshot?.full || now < snapshot.full || now - snapshot.full >= 6 * 3600000) return
+  if (
+    !snapshot?.full ||
+    snapshot.data[0]?.githubStatus === undefined ||
+    now < snapshot.full ||
+    now - snapshot.full >= 6 * 3600000
+  )
+    return
   const latest = snapshot.data.reduce((max, row) => Math.max(max, Date.parse(row.revision)), 0)
   if (latest > 0) return new Date(latest - 1000).toISOString()
+}
+
+// Linking a child does not necessarily update its parent's updatedAt.
+export function affectedParents(before: Ticket[], changes: Ticket[]) {
+  const previous = new Map(before.map((row) => [row.number, row]))
+  const touched = new Set(changes.map((row) => row.number))
+  const parents = new Set<number>()
+  for (const row of changes) {
+    const old = previous.get(row.number)
+    if (old?.parent?.url === row.parent?.url && old?.group === row.group && old?.revision === row.revision)
+      continue
+    for (const parent of [old?.parent, row.parent]) {
+      if (
+        parent?.repository?.nameWithOwner.toLowerCase() === row.repo.toLowerCase() &&
+        parent.number &&
+        !touched.has(parent.number)
+      )
+        parents.add(parent.number)
+    }
+  }
+  return [...parents]
+}
+
+// A follow-up read can be newer than the delta. Only merge counts into the prior revision.
+export function parentCounts(before: Ticket[], updates: Ticket[]) {
+  const current = new Map(before.map((item) => [item.number, item]))
+  return updates.flatMap((item) => {
+    const prior = current.get(item.number)
+    return prior && prior.children !== item.children ? [{ ...prior, children: item.children }] : []
+  })
 }

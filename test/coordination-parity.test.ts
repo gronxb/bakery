@@ -154,3 +154,101 @@ test('native sub-issues stay searchable and only independent leaves can be reser
     queue.claim(rows, row.number, 'worker-' + row.number, 'id-' + row.number, row.revision, row.scope)
   assert.equal(queue.list().length, 2)
 })
+
+test('an unscoped parent with an open PR holds only files the PR changes, including later pages', async () => {
+  const pulled = await openPulls(assert.fail, repo, async (_, cursor) => {
+    const files = {
+      nodes: [{ path: cursor ? 'src/b.ts' : 'src/a.ts' }],
+      pageInfo: { hasNextPage: !cursor, endCursor: cursor ? null : 'next' },
+    }
+    const node = {
+      number: 501,
+      headRefOid: 'head',
+      baseRefOid: 'base',
+      changedFiles: 2,
+      files,
+      labels: { nodes: [] },
+      commits: { nodes: [] },
+      closingIssuesReferences: {
+        pageInfo: { hasNextPage: false },
+        nodes: [{ number: 1, repository: { nameWithOwner: repo } }],
+      },
+    }
+    return cursor
+      ? { pullRequest: node }
+      : { pullRequests: { nodes: [node], pageInfo: { hasNextPage: false } } }
+  })
+  const rows = [
+    {
+      ...issue(1, 'src'),
+      scope: undefined,
+      workflow: 'unplanned' as const,
+      group: 'Active' as const,
+      stage: 'In Progress',
+    },
+    issue(2, 'docs'),
+    issue(3, 'src/b.ts'),
+  ]
+  const board = dashboard(
+    repo,
+    authority,
+    { ...delivery, pulls: orderPulls(pulled.rows, 'main') },
+    rows,
+    [],
+    16,
+  )
+  assert.deepEqual(
+    board.ready.map((i) => i.number),
+    [2],
+  )
+  assert.deepEqual(
+    board.held.map((i) => i.reason),
+    ['PR #501', 'PR #501'],
+  )
+})
+
+test('native status prevents a stale ready label from dispatching work twice', () => {
+  const rows = ['Draft', 'Backlog', 'Todo', 'In progress', 'In review'].map((name, i) =>
+    ticket({
+      number: i + 1,
+      title: name,
+      url: 'issue/' + i,
+      repository: { nameWithOwner: repo },
+      state: 'OPEN',
+      status: { name },
+      labels: { nodes: [{ name: 'bakery:ready' }] },
+      assignees: { nodes: [] },
+      subIssues: { totalCount: 0 },
+      body: '```bakery\n' + JSON.stringify({ paths: ['file' + i] }) + '\n```',
+    }),
+  )
+  const board = dashboard(repo, authority, delivery, rows, [], 16)
+  assert.deepEqual(
+    board.ready.map((i) => i.githubStatus),
+    ['Todo'],
+  )
+  assert.deepEqual(
+    rows.map((i) => i.group),
+    ['Open', 'Open', 'Open', 'Active', 'Active'],
+  )
+})
+
+test('a file collision does not reserve every other file in an idle issue', async () => {
+  const idle = issue(1, 'a')
+  idle.scope.paths.push('b')
+  const snapshot = await pullSnapshot(false)
+  snapshot.pulls[0].files = ['a']
+  snapshot.pulls[0].issues = []
+  const board = dashboard(repo, authority, snapshot, [idle, issue(2, 'b')], [], 16)
+  assert.deepEqual(
+    board.ready.map((i) => i.number),
+    [2],
+  )
+})
+
+test('active workflow labels protect paths even if GitHub still shows Backlog', () => {
+  for (const workflow of ['running', 'review'] as const) {
+    const busy = { ...issue(1, 'src'), workflow, stage: 'Backlog', githubStatus: 'Backlog' }
+    assert.deepEqual(dashboard(repo, authority, delivery, [busy, issue(2, 'src/file')], [], 16).ready, [])
+  }
+})

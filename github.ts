@@ -39,7 +39,7 @@ export function issueNumber(n) {
   return n
 }
 
-const summary = `id number title url state updatedAt repository{nameWithOwner}
+const summary = `id number title url state stateReason status{name} updatedAt repository{nameWithOwner}
   parent{number url repository{nameWithOwner}} subIssues{totalCount}
   labels(first:100){nodes{name}} assignees(first:10){nodes{login}}`
 export async function issues(repo, account, since?: string) {
@@ -63,6 +63,16 @@ export async function issues(repo, account, since?: string) {
   if (rows.length !== count || new Set(rows.map((r) => r.id)).size !== count)
     throw Error('Issues changed during sync. Refresh.')
   return rows
+}
+
+export async function parentSummaries(repo:string, account:string, numbers:number[]) {
+  const query = repository(repo,account)
+  const result = []
+  for (let start=0;start<numbers.length;start+=40) {
+    const parents = await query(numbers.slice(start,start+40).map(n=>`p${issueNumber(n)}:issue(number:${n}){${summary}}`).join(' '))
+    result.push(...Object.values(parents).filter(Boolean))
+  }
+  return result
 }
 
 export async function detail(repo, number, account) {

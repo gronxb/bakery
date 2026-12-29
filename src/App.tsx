@@ -24,6 +24,7 @@ const Row = memo(function Row({ item, select, selected, compact }: {item: Ticket
         <text className="flex-1 min-h-0 min-w-0 font-medium" numberOfLines={1}>
           {item.title}
         </text>
+        {!!item.parent && <text className="text-xs text-muted leading-[18px]">{item.githubStatus || item.stage}</text>}
         {!!item.sync && <text className="text-[11px] text-pending">{item.sync}</text>}
         {!!item.children && (
           <view className="flex-row items-center gap-2">
@@ -54,7 +55,7 @@ function Detail({ item, select, close, save, error }) {
         <view className="flex-row items-center gap-2">
           {!!item.stage && <Icon name={item.stage} />}
           <text className="flex-1 min-h-0 min-w-0">
-            {item.workflow && item.workflow !== 'unplanned' ? item.workflow : item.stage || item.repo} · #{item.number}{item.assign ? " · " + item.assign : ""}
+            {item.githubStatus || item.stage || item.repo} · #{item.number}{item.assign ? " · " + item.assign : ""}
           </text>
           {!!item.url && <Action icon="github" label="Open issue on GitHub" on={() => openLink(item.url)} />}
           <Action icon="close" on={close} />
@@ -74,7 +75,7 @@ function Detail({ item, select, close, save, error }) {
             ↑ Parent #{item.parent.number}
           </Action>
         )}
-        {!!item.children && <text className="mt-2.5 font-semibold text-heading">Sub-issues · {item.children}</text>}
+        {!!item.children && <text className="mt-2.5 font-semibold text-heading">Sub-issues · {item.items?.length === item.children ? item.items.filter(child=>child.stage === 'Done').length + ' / ' + item.children + ' done' : item.children}</text>}
         {item.items?.map((i) => (
           <Row compact key={i.url} item={i} select={select} />
         ))}
@@ -427,7 +428,7 @@ function Board({ account, change }) {
           <view className="flex-1 min-h-0 min-w-0 flex-row">
             {group === 'Queue' ? <Queue visible={!settings && !picking} key={repo} repo={repo} account={account} select={select} tab={queueTab} switchTab={setQueueTab}/> :
             <scroll-view key={group + repo} className="flex-1 min-h-0 min-w-0">
-              {['In Progress', 'Review', 'Blocked', 'Todo', 'Backlog', 'Done'].map((stage) => {
+              {['In Progress', 'Review', 'Blocked', 'Todo', 'Backlog', 'Draft', 'Done', 'Not planned', 'Duplicate'].map((stage) => {
                 const items = visible.filter((i) => i.stage === stage)
                 if (!items.length) return null
                 return (

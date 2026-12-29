@@ -162,7 +162,9 @@ Open **Agent queue → Next** to see default-branch checks, the first PRs to ins
 
 **Plan** previews the same scheduling logic as `bakery_swarm`. Pick a slot count. One lead should assign each read-only inspection once per head and target SHA, then reconcile before the next wave. Only a designated coordinator can reserve writes. **Issues** shows owners, workflow labels and reasons for waiting. Linked PRs hold their issues and overlapping scopes during planning, claim and renewal.
 
-Any repository works without configuration. To propose work, add `bakery:ready` to an unassigned leaf issue and include one scope block in its body.
+GitHub owns each issue's status. Bakery shows native sub-issues in their parent's detail view and in search. Only leaf issues can be reserved. **Not planned** and **Duplicate** closures do not count as completed work. Unassigned legacy issues without a declared scope do not reserve the whole repository. Open PRs hold matching paths even without a closing reference.
+
+Any repository works without configuration. To propose work, set the native status to **Todo** when available, add `bakery:ready` to an unassigned leaf issue and include one scope block in its body.
 
 ````markdown
 ```bakery

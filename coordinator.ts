@@ -204,8 +204,8 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
   if (!id) throw Error('Sign in to verify pull request links before claiming.')
   const pulls = await openPulls(get, repo, repository(repo, id))
   if (pulls.truncated) throw Error('Incomplete PR links. Reconcile before claiming.')
-  const linked = pullLinks(pulls.rows)
   rows[index] = live
+  const linked = pullLinks(pulls.rows, rows)
   if ((await auth('status')).id !== id) throw Error('Account changed')
   if (!(await designated(repo, get, coordinatorLabel()))) throw Error('Coordinator changed')
   if (action === 'renew') {
@@ -247,7 +247,7 @@ export function dashboard(
   limit: number,
   records: Inspection[] = [],
 ) {
-  const pulls = delivery.pulls.map((p) => {
+  const pulls = delivery.pulls.map(({ files, ...p }) => {
     const inspection = records.find(
       (r) =>
         r.number === p.number &&
@@ -264,7 +264,7 @@ export function dashboard(
           : 'Check evidence'
     return { ...p, inspection, nextAction }
   })
-  const linked = pullLinks(delivery.pulls)
+  const linked = pullLinks(delivery.pulls, rows)
   const { ready, held: waiting } = plan(rows, claims, delivery.truncated ? 0 : limit, linked)
   if (delivery.truncated)
     for (const item of waiting) if (item.reason === 'capacity') item.reason = 'verify_pr_links'

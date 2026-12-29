@@ -302,7 +302,7 @@ test('a newly opened PR holds overlapping claims, retries and renewals while unr
   const queue = reservations(db, 'org/repo')
   const rows = [task(1, 'src/a'), task(2, 'docs'), task(3, 'src')]
   const first = queue.claim(rows, 1, 'agent', 'request', 'r1', rows[0].scope)
-  const linked = new Map([[3, [101]]])
+  const linked = new Map([[3, { direct: true, prs: [101] }]])
   assert.throws(() => queue.claim(rows, 1, 'agent', 'request', 'r1', rows[0].scope, linked), /conflicted/)
   assert.throws(() => queue.finish(1, first.fence, false, rows, linked), /conflicted/)
   queue.finish(1, first.fence, true)

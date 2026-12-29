@@ -58,6 +58,7 @@ type PullSummary = {
   target: string
   source: string | null
   labels: string[]
+  files?: string[]
   issues: number[]
   ci: string
   review: string
@@ -139,6 +140,7 @@ export async function openPulls(
       pageInfo{hasNextPage endCursor} nodes{
         number title url author{login} isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository
         labels(first:100){nodes{name}} reviewDecision
+        changedFiles files(first:100){nodes{path} pageInfo{hasNextPage endCursor}}
         closingIssuesReferences(first:50){pageInfo{hasNextPage} nodes{number repository{nameWithOwner}}}
         commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(last:30){
           nodes{... on CheckRun{name conclusion} ... on StatusContext{context state}}
@@ -147,6 +149,29 @@ export async function openPulls(
       cursor,
     )
     for (const p of pullRequests.nodes) {
+      const files: string[] = (p.files?.nodes ?? []).map((f) => f.path)
+      let page = p.files?.pageInfo
+      while (page?.hasNextPage) {
+        const next = await query(
+          `pullRequest(number:${p.number}){headRefOid baseRefOid files(first:100,after:$cursor){nodes{path} pageInfo{hasNextPage endCursor}}}`,
+          page.endCursor,
+        )
+        const pr = next.pullRequest
+        if (
+          !pr?.files ||
+          pr.headRefOid !== p.headRefOid ||
+          pr.baseRefOid !== p.baseRefOid ||
+          pr.files.pageInfo.endCursor === page.endCursor
+        )
+          throw Error('Pull request changed. Refresh before assigning work.')
+        files.push(...pr.files.nodes.map((f) => f.path))
+        page = pr.files.pageInfo
+      }
+      if (
+        typeof p.changedFiles === 'number' &&
+        (files.length !== p.changedFiles || new Set(files).size !== files.length)
+      )
+        truncated = true
       const commit = p.commits.nodes[0]?.commit
       if (p.closingIssuesReferences.pageInfo.hasNextPage) truncated = true
       pulls.set(p.number, {
@@ -155,6 +180,7 @@ export async function openPulls(
         url: p.url,
         author: p.author?.login,
         draft: p.isDraft,
+        files,
         head: p.headRefOid,
         base: p.baseRefOid,
         target: p.baseRefName,
