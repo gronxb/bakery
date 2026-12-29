@@ -3,8 +3,8 @@ export function windowsSession(clientId, vault, request = fetch) {
   const login = async () => clientId && JSON.parse(await vault.getPassword())
   const identity = ({ id, login }) => ({ id: String(id), login })
 
-  async function github(url, token, body) {
-    const headers = { Accept: 'application/json', 'User-Agent': 'Bakery' }
+  async function github(url, token, body = undefined) {
+    const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': 'Bakery' }
     if (token) headers.Authorization = 'Bearer ' + token
     if (typeof body === 'string') headers['Content-Type'] = 'application/json'
     const result = await request(url, {
@@ -14,10 +14,10 @@ export function windowsSession(clientId, vault, request = fetch) {
     return result.json()
   }
 
-  const oauth = (path, fields) => github('https://github.com/login/' + path, null,
+  const oauth = (path, fields = {}) => github('https://github.com/login/' + path, null,
     new URLSearchParams({ client_id: clientId, ...fields }))
 
-  return async ({ action, account, path, query }) => {
+  return async ({ action, account, path, query }: {action?: string; account?: string; path?: string; query?: string}) => {
     if (!clientId) {
       if (action === 'status') return { configured: false }
       throw Error('Configure a GitHub App first.')

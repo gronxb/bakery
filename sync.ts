@@ -1,4 +1,4 @@
-import { overlay, mergePatch } from './src/issues.mjs'
+import { overlay, mergePatch } from './src/issues.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
@@ -12,6 +12,7 @@ export const changes = z
   .refine((p) => Object.keys(p).length > 0, 'No changes')
 
 export class Store {
+  db: DatabaseSync
   constructor(file) {
     this.db = new DatabaseSync(file)
     this.db.exec(`
@@ -27,7 +28,7 @@ export class Store {
   }
   cached(key) {
     const row = this.db.prepare('SELECT * FROM cache WHERE key=?').get(key)
-    return row && { data: JSON.parse(row.data), synced: row.synced }
+    return row && { data: JSON.parse(String(row.data)), synced: row.synced }
   }
   remember(key, started, data) {
     this.db
@@ -74,7 +75,7 @@ export class Store {
   async deliver(key, transport) {
     const edit = this.pending(key)
     if (!edit) return
-    const patch = JSON.parse(edit.patch)
+    const patch = JSON.parse(String(edit.patch))
     const current = await transport.get(key)
     const applied = Object.entries(patch).every(([k, v]) => current[k] === v)
     if (!applied && current.revision !== edit.base) return 'conflict'

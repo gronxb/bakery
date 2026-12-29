@@ -5,14 +5,15 @@
   "packageManager": "pnpm@11.25.0",
   "type": "module",
   "scripts": {
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test test/*.test.ts",
     "build": "pnpm run build:auth && bake package desktop --target mac --viewport 1280x800 --no-sign --no-notarize",
-    "start": "node server.mjs",
-    "mcp": "node mcp.mjs",
-    "dry-run": "node migration/plan.mjs",
+    "start": "node server.ts",
+    "mcp": "node mcp.ts",
+    "dry-run": "node migration/plan.ts",
     "build:ios": "bake package ios --standalone --simulator --viewport 393x852",
     "build:auth": "mkdir -p dist && swiftc shared/GitHubSession.swift macos/Auth.swift -o dist/BakeryAuth",
-    "build:windows": "bake package desktop --target windows --viewport 1280x800 --no-sign"
+    "build:windows": "bake package desktop --target windows --viewport 1280x800 --no-sign",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@bake-native/core": "0.13.0",
@@ -27,5 +28,10 @@
   },
   "engines": {
     "node": ">=24.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "typescript": "5.9.3"
   }
 }

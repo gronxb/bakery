@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Store } from '../sync.mjs'
+import { Store } from '../sync.ts'
 
 const key = 'owner/repo#1'
 const original = {

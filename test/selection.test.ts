@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { offsetAt, textLines } from '../src/selection.mjs'
+import { offsetAt, textLines } from '../src/selection.ts'
 
 const measure = (text) => Array.from(text).length
 

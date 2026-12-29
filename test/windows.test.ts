@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { windowsSession } from '../windows/auth.mjs'
+import { windowsSession } from '../windows/auth.ts'
 
 test('Windows device login respects backoff, keeps tokens in the vault and rejects stale account reads', async (t) => {
   t.mock.timers.enable({ apis: ['Date'] })

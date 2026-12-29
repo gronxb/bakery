@@ -1,9 +1,9 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { closeAuth } from './auth.mjs'
-import { execute } from './engine.mjs'
-import { changes } from './sync.mjs'
+import { closeAuth } from './auth.ts'
+import { execute } from './engine.ts'
+import { changes } from './sync.ts'
 
 const server = new McpServer({ name: 'bakery', version: '0.1.0' })
 const repo = z.string().describe('GitHub owner/repo')
@@ -22,13 +22,13 @@ function tool(action, description, inputSchema) {
         return {
           content: [
             {
-              type: 'text',
+              type: 'text' as const,
               text: JSON.stringify(await execute(action, args, args.refresh ? 'refresh' : 'auto')),
             },
           ],
         }
       } catch (e) {
-        return { isError: true, content: [{ type: 'text', text: e.message }] }
+        return { isError: true, content: [{ type: 'text' as const, text: e.message }] }
       }
     },
   )

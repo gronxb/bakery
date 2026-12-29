@@ -1,9 +1,9 @@
-import { issues, detail, publicGet } from './github.mjs'
+import { issues, detail, publicGet } from './github.ts'
 
-import { api } from './auth.mjs'
-import { installedRepos, pull } from './src/mobileData.mjs'
-import { ticket } from './src/issues.mjs'
-export { ticket, search } from './src/issues.mjs'
+import { api } from './auth.ts'
+import { installedRepos, pull } from './src/mobileData.ts'
+import { ticket } from './src/issues.ts'
+export { ticket, search } from './src/issues.ts'
 
 export function checkRevision(row, expected) {
   if (expected && expected !== row.revision) throw Error('Conflict. Reload the issue.')

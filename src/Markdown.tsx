@@ -3,7 +3,11 @@ import { View as V, Text as T, Pressable, TextInput } from '@bake-native/react'
 import { measureText } from '@bake-native/core'
 import { openLink, copyText, ios } from './mobile'
 import { Action } from './Workspace'
-import { textLines, offsetAt } from './selection.mjs'
+import { textLines, offsetAt } from './selection.ts'
+
+type Run = { text: string; style?: string; href?: string }
+type MarkdownBlock = { kind: string; quote?: boolean; depth?: number; bullet?: string; runs?: Run[]; cells?: Run[][]; text?: string; lang?: string; header?: boolean }
+type Entry = { ref: React.RefObject<React.ComponentRef<typeof V>>; text: string; kind: string }
 
 function Selectable({ selection, text, kind, children }) {
   const ref = useRef(null)
@@ -22,7 +26,7 @@ function Selectable({ selection, text, kind, children }) {
 }
 
 function useSelection(blocks) {
-  const entries = useRef(new Set())
+  const entries = useRef(new Set<Entry>())
   const root = useRef(null)
   const drag = useRef(null)
   const [marks, highlight] = useState([])
@@ -142,7 +146,7 @@ function Runs({ runs, heading, selection }) {
     </Selectable>
   )
 }
-const Block = memo(function Block({ block: b, selection }) {
+const Block = memo(function Block({ block: b, selection }: {block: MarkdownBlock; selection: React.RefObject<Set<Entry>>}) {
   if (b.kind === 'rule') return <V className="rule" />
   const links = (b.runs || b.cells?.flat() || []).filter((r) => r.href)
   return (
@@ -178,7 +182,7 @@ const Block = memo(function Block({ block: b, selection }) {
     </V>
   )
 })
-export const Markdown = memo(function Markdown({ blocks }) {
+export const Markdown = memo(function Markdown({ blocks }: {blocks: MarkdownBlock[]}) {
   const { entries, events, marks } = useSelection(blocks)
   const [count, more] = useState(60)
   return (

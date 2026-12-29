@@ -1,8 +1,8 @@
-import { forViewer } from './markdown.mjs'
+import { forViewer } from './markdown.ts'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
-import { auth, closeAuth } from './auth.mjs'
-import { execute } from './engine.mjs'
+import { auth, closeAuth } from './auth.ts'
+import { execute } from './engine.ts'
 
 const windows = process.platform === 'win32'
 const host = '127.0.0.1:4387'
@@ -41,8 +41,8 @@ const server = createServer(async (req, res) => {
     }
     if (req.method !== 'GET' || !['repos', 'search', 'get'].includes(action))
       throw Error('Unsupported operation')
-    const args = Object.fromEntries(url.searchParams)
-    args.number = Number(args.number)
+    const params = Object.fromEntries(url.searchParams)
+    const args = { ...params, number: Number(params.number), mode: params.mode }
     const result = forViewer(await execute(action, args, args.mode))
     res.end(JSON.stringify(result && action === 'repos' ? { ...result, initial: process.argv[2] } : result))
   } catch (e) {

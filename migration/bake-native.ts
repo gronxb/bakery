@@ -1,3 +1,5 @@
+import type { GitIssue } from '../src/issues.ts'
+type Mapping = Record<string, {status: string; parents: number[]; child: number | null; conditions: string[]; matches: number[]}>
 export const repo = 'gronxb/bake-native'
 const sources = [351, 702, 738, 1158, 1159, 1160, 1161, 1162, 1163, 1164, 1165, 1166, 1167, 1168, 1170]
 const links = [
@@ -11,15 +13,15 @@ const normalize = (s) =>
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
 
-export function plan(rows, issues, previous = {}) {
+export function plan(rows, issues: GitIssue[], previous: Mapping = {}) {
   const byNumber = new Map(issues.map((i) => [i.number, i]))
   const ids = new Set(rows.map((r) => r.id))
   if (!rows.length || ids.size !== rows.length || !ids.has('F1'))
     throw Error('Invalid ledger or duplicate keys')
   const local = (i) => i?.repository.nameWithOwner === repo
   const used = new Map()
-  const mapping = {}
-  function candidate(key, parents, child, title, conditions = []) {
+  const mapping: Mapping = {}
+  function candidate(key, parents, child, title?: string, conditions = []) {
     const matches = title
       ? issues.filter((i) => normalize(i.title) === normalize(title)).map((i) => i.number)
       : []

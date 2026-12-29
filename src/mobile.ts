@@ -1,10 +1,16 @@
 import { NativeModuleRegistry, Platform } from '@bake-native/core'
 import { Linking } from '@bake-native/react'
-import { readMobile } from './mobileData.mjs'
+import { readMobile } from './mobileData.ts'
 
 export const ios = Platform.OS === 'ios'
-const storage = () => NativeModuleRegistry.get('BakeryStore')
-export const copyText = (text) => NativeModuleRegistry.get('Clipboard').writeText(text)
+const storage = () => NativeModuleRegistry.get<{
+  open(url: string): Promise<void>
+  auth(action: string): Promise<string>
+  github(path: string, account: string): Promise<string>
+  read(key: string): Promise<string>
+  write(key: string, value: string): Promise<void>
+}>('BakeryStore')
+export const copyText = (text) => NativeModuleRegistry.get<{writeText(text: string): Promise<void>}>('Clipboard').writeText(text)
 export const openLink = (url) => (ios ? storage().open(url) : Linking.openURL(url))
 
 async function get(path) {
@@ -26,7 +32,7 @@ export function mobileRequest(path, body, account) {
   return readMobile(db, account, read, path, body)
 }
 
-export async function desktopRequest(path, body) {
+export async function desktopRequest(path: string, body?: object) {
   const response = await fetch('http://127.0.0.1:4387/' + path, {
     method: body ? 'POST' : 'GET',
     headers: { 'X-Bakery': 'preview', 'Content-Type': 'application/json' },

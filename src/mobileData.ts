@@ -1,5 +1,5 @@
-import { ticket, search, overlay, mergePatch } from './issues.mjs'
-import { forViewer } from '../markdown.mjs'
+import { ticket, search, overlay, mergePatch } from './issues.ts'
+import { forViewer } from '../markdown.ts'
 
 export async function installedRepos(get) {
   const names = new Set()
@@ -73,7 +73,7 @@ export async function pull(repo, number, get, signedIn) {
   }
 }
 
-export async function readMobile(storage, account, get, path, body) {
+export async function readMobile(storage, account, get, path, body = undefined) {
   const [action, params = ''] = path.split('?')
   const args = Object.fromEntries(
     params.split('&').map((p) => {

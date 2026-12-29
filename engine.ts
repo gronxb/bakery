@@ -1,10 +1,10 @@
-import { auth } from './auth.mjs'
+import { auth } from './auth.ts'
 import { mkdirSync } from 'node:fs'
-import { dataDir } from './paths.mjs'
+import { dataDir } from './paths.ts'
 import { join } from 'node:path'
-import { Store, issueKey } from './sync.mjs'
-import { read, search, checkRevision } from './domain.mjs'
-import { repository, issueNumber } from './github.mjs'
+import { Store, issueKey } from './sync.ts'
+import { read, search, checkRevision } from './domain.ts'
+import { repository, issueNumber } from './github.ts'
 
 process.umask(0o077)
 const stores = new Map()
@@ -17,7 +17,17 @@ function database(account) {
   return stores.get(account)
 }
 const loading = new Map()
-export async function execute(action, args = {}, mode = 'auto') {
+export type RequestArgs = {
+  repo?: string
+  account?: string
+  number?: number
+  revision?: string
+  query?: string
+  group?: string
+  version?: string
+  patch?: { title?: string; priority?: string | null }
+}
+export async function execute(action: string, args: RequestArgs = {}, mode = 'auto') {
   const { id: account } = await auth('status')
   if (args.account !== undefined && args.account !== (account || 'public'))
     throw Error('Account changed. Reopen Bakery.')
@@ -27,7 +37,7 @@ export async function execute(action, args = {}, mode = 'auto') {
   const list = action === 'search'
   const detail = !list && action !== 'repos'
   if (detail) issueNumber(number)
-  const key = detail ? issueKey(args) : list ? repo.toLowerCase() + '/issues' : 'repos'
+  const key = detail ? issueKey({repo, number}) : list ? repo.toLowerCase() + '/issues' : 'repos'
   if (['update', 'set_priority', 'discard'].includes(action)) {
     const data = action === 'discard' ? store.discard(key, version) : store.edit(key, version, patch)
     return { data, local: true }

@@ -1,4 +1,18 @@
-export function ticket(i) {
+export interface GitIssue {
+  number: number
+  title: string
+  url: string
+  state: string
+  updatedAt?: string
+  body?: string
+  repository: { nameWithOwner: string }
+  labels: { nodes: { name: string }[] }
+  assignees: { nodes: { login: string }[] }
+  parent?: { url: string; number?: number; repository?: { nameWithOwner: string } }
+  subIssues: { totalCount: number }
+}
+export type Ticket = ReturnType<typeof ticket> & {sync?: string; version?: string}
+export function ticket(i: GitIssue) {
   const labels = i.labels.nodes.map((l) => l.name)
   const tags = labels.map((s) =>
     s
@@ -29,7 +43,7 @@ export function ticket(i) {
   }
 }
 
-export function search(rows, query = '', group) {
+export function search(rows: Ticket[], query = '', group?: string) {
   const term = query.trim().toLowerCase()
   return rows.filter(
     (r) =>

@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ticket, search } from '../domain.mjs'
-import { plan, repo } from '../migration/bake-native.mjs'
+import { ticket, search } from '../domain.ts'
+import { plan, repo } from '../migration/bake-native.ts'
 
 function issue(number, labels = [], state = 'OPEN') {
   return {
+    parent: undefined,
     number,
     title: 'Job ' + number,
     repository: { nameWithOwner: repo },

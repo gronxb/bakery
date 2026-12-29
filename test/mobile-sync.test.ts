@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readMobile } from '../src/mobileData.mjs'
+import { readMobile } from '../src/mobileData.ts'
 
 const repo = 'team/private'
 const issue = {
@@ -46,7 +46,7 @@ test('two devices converge on GitHub while only the original device sees its pen
     assert.match(path, /state=all/)
     return [remote, { pull_request: {} }]
   }
-  const read = (db, action, body) => readMobile(db, '42', get, action, body)
+  const read = (db, action, body = undefined) => readMobile(db, '42', get, action, body)
   const detail = 'get?repo=' + repo + '&number=7&mode=refresh'
   const list = 'search?repo=' + repo + '&mode=refresh'
   await read(first, detail)

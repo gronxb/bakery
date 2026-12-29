@@ -1,9 +1,9 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from 'node:fs'
-import { dataDir } from '../paths.mjs'
+import { dataDir } from '../paths.ts'
 import { join } from 'node:path'
-import { auth, closeAuth } from '../auth.mjs'
-import { issues } from '../github.mjs'
-import { plan, repo } from './bake-native.mjs'
+import { auth, closeAuth } from '../auth.ts'
+import { issues } from '../github.ts'
+import { plan, repo } from './bake-native.ts'
 
 if (process.argv.length !== 3) throw Error('Usage: pnpm run dry-run <ledger.json>')
 const { rows } = JSON.parse(readFileSync(process.argv[2], 'utf8'))

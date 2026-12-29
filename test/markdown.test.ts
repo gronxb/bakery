@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { markdown } from '../markdown.mjs'
+import { markdown } from '../markdown.ts'
 
 test('GitHub tasks stay on their content line and preserve nested checks, code, and table cells', () => {
   const blocks = markdown(

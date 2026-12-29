@@ -27,7 +27,7 @@ export function Editor({ item, save }) {
           <Action
             active
             on={() => {
-              const patch = {}
+              const patch: { title?: string; priority?: string | null } = {}
               if (title.trim() !== base.title) patch.title = title.trim()
               if (priority !== base.priority) patch.priority = priority
               if (!title.trim() || title.trim().length > 256) return

@@ -1,5 +1,5 @@
-import { api } from './auth.mjs'
-import { publicIssues } from './src/mobileData.mjs'
+import { api } from './auth.ts'
+import { publicIssues } from './src/mobileData.ts'
 export async function publicGet(path) {
   const res = await fetch('https://api.github.com/' + path, {
     headers: { 'User-Agent': 'Bakery' },
@@ -9,10 +9,10 @@ export async function publicGet(path) {
   return res.json()
 }
 
-export function repository(repo, account) {
+export function repository(repo: string, account?: string) {
   if (!/^[\w-]+\/[\w.-]+$/.test(repo) || /\/\.{1,2}$/.test(repo)) throw Error('Expected owner/repo')
   const [owner, name] = repo.split('/')
-  return async (fields, cursor) => {
+  return async (fields: string, cursor?: string) => {
     const query =
       'query Bakery {repository(owner:' +
       JSON.stringify(owner) +

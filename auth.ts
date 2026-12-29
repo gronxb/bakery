@@ -6,7 +6,7 @@ const local = (path) => fileURLToPath(new URL(path, import.meta.url))
 let windows
 if (process.platform === 'win32') {
   const { readFileSync, existsSync } = await import('node:fs')
-  const { windowsSession } = await import('./windows/auth.mjs')
+  const { windowsSession } = await import('./windows/auth.ts')
   const { AsyncEntry } = await import('@napi-rs/keyring')
   const config = local('./ios/App/GitHubClientID.txt')
   const id = existsSync(config) ? readFileSync(config, 'utf8').trim() : ''
@@ -44,7 +44,7 @@ function send(request) {
   })
 }
 export const auth = (action) => send({ action })
-export const api = (account, path, query) => send({ account, path, query })
+export const api = (account: string, path: string, query?: string) => send({ account, path, query })
 export function closeAuth() {
   helper?.stdin.end()
 }

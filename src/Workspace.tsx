@@ -3,9 +3,9 @@ import { View as V, Text as T, Pressable, ScrollView, ActivityIndicator } from '
 import { ios } from './mobile'
 import { Icon } from './Icon'
 
-export function Action({ icon, children, on, label, active = false }) {
+export function Action({ icon, children, on, label, active = false }: { icon?: string; children?: React.ReactNode; on: () => void; label?: string; active?: boolean }) {
   return (
-    <Pressable accessibilityLabel={label} onPress={on}>
+    <Pressable accessibilityLabel={label || (!children ? icon : undefined)} onPress={on}>
       <V className={'line action ' + (active ? 'chosen' : '')}>
         {icon && <Icon name={icon} />}
         {children && <T>{children}</T>}

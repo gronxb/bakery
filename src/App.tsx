@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, memo } from 'react'
 import { View as V, Text as T, Pressable, ScrollView, SafeAreaView, ActivityIndicator } from '@bake-native/react'
+import type { Ticket } from './issues.ts'
 import { Icon } from './Icon'
 import { Action as Button, Picker, Sidebar } from './Workspace'
 import { Editor } from './Editor'
@@ -9,7 +10,7 @@ import { Account } from './Account'
 import { ios, auth, mobileRequest, openLink, desktopRequest } from './mobile'
 import './styles.css'
 
-const Row = memo(function Row({ item, select, selected, compact }) {
+const Row = memo(function Row({ item, select, selected, compact }: {item: Ticket; select: (item: Ticket) => void; selected?: boolean; compact: boolean}) {
   return (
     <Pressable onPress={() => select(item)}>
       <V className={'line row ' + (selected ? 'selected' : '')}>
@@ -128,7 +129,7 @@ export default function App() {
   return <Board key={account.id || 'guest'} account={account} change={change} />
 }
 function Board({ account, change }) {
-  const request = useCallback((path, body) => {
+  const request = useCallback((path: string, body?: object) => {
     if (ios) return mobileRequest(path, body, account.id)
     const id = account.id || 'public'
     return body
@@ -142,7 +143,7 @@ function Board({ account, change }) {
   const [group, filter] = useState('Open')
   const [term, edit] = useState('')
   const [submitted, submit] = useState('')
-  const [rows, setRows] = useState([])
+  const [rows, setRows] = useState<Ticket[]>([])
   const [item, show] = useState(null)
   const [limit, more] = useState(50)
   const [message, status] = useState('')

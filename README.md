@@ -118,7 +118,7 @@ Build and sign in on the desktop first. Point any stdio MCP client at the checko
   "mcpServers": {
     "bakery": {
       "command": "node",
-      "args": ["/absolute/path/to/bakery/mcp.mjs"]
+      "args": ["/absolute/path/to/bakery/mcp.ts"]
     }
   }
 }
