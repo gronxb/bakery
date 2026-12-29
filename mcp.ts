@@ -190,7 +190,7 @@ tool(
 )
 tool(
   'swarm',
-  'Frame an authorized GitHub project swarm. Returns bounded, SHA-pinned inspection or claim-required briefs. No workers are launched.',
+  'Frame an authorized GitHub project swarm. Limit is total slots including active assignments. Prioritize unclaimed checks, then inspections and scoped work. No workers are launched.',
   { repo, limit: z.number().int().min(1).max(64).optional() },
   true,
 )

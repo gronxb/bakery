@@ -48,3 +48,24 @@ test('both MCP launch modes are idempotent and never replace a conflicting comma
     assert.equal(await setupMcp('claude'),'conflict')
   }
 })
+
+test('Settings installs a working user command once and preserves unrelated commands',async t=>{
+  const {cliInstall}=await import('../cli/install.ts')
+  const {mkdtempSync,rmSync,writeFileSync,readFileSync,unlinkSync}=await import('node:fs')
+  const {tmpdir}=await import('node:os')
+  const {join}=await import('node:path')
+  const home=mkdtempSync(join(tmpdir(),'bakery-cli-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  for(const windows of process.platform==='win32'?[true]:[false,true]){
+    const target=join(home,'.local','bin',windows?'bakery.cmd':'bakery')
+    assert.equal(cliInstall(false,home,windows).status,'available')
+    assert.equal(cliInstall(true,home,windows).status,'installed')
+    assert.equal(cliInstall(true,home,windows).status,'installed')
+    if(!windows) assert.equal(spawnSync(target,['--help'],{cwd:home}).status,0)
+    else assert.match(readFileSync(target,'utf8'),/main.ts" %\*/)
+    unlinkSync(target)
+    writeFileSync(target,'local tool')
+    assert.equal(cliInstall(true,home,windows).status,'conflict')
+    assert.equal(readFileSync(target,'utf8'),'local tool')
+  }
+})

@@ -300,14 +300,14 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
                   ))}
                 </view>
                 <text className="text-xs text-muted leading-[18px]">
-                  {wave.briefs.length} proposed tasks · No agents started.{' '}
+                  {data.progress.active} active · {wave.briefs.length} proposed · No agents started.{' '}
                   {data.authority !== 'local-coordinator-only'
                     ? 'Read-only. Writing requires a designated coordinator.'
                     : 'Reserve each issue before starting work.'}
                 </text>
                 {wave.briefs.map((b) => (
                   <pressable
-                    key={b.kind + ('number' in b ? b.number : '')}
+                    key={b.kind + ('number' in b ? b.number : '') + ('check' in b ? b.check : '')}
                     onPress={() =>
                       openLink(
                         'url' in b ? b.url : 'https://github.com/' + repo + '/commit/' + b.base + '/checks',
@@ -318,6 +318,7 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
                       <text className="font-medium leading-[21px]">
                         {b.kind === 'inspect_main'
                           ? 'Check ' + b.branch + ' CI'
+                          : b.kind === 'verify_pull' ? 'PR #' + b.number + ' · Verify ' + b.check
                           : b.kind === 'inspect_pull'
                             ? 'PR #' + b.number + ' · ' + b.nextAction
                             : 'Issue #' +
@@ -325,7 +326,7 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
                               (b.kind === 'candidate' ? ' · Reserve work' : ' · Define scope')}
                       </text>
                       <text className="text-xs text-muted leading-[18px]" numberOfLines={2}>
-                        {b.kind === 'inspect_pull'
+                        {b.kind === 'inspect_pull' || b.kind === 'verify_pull'
                           ? data.pulls.find((p) => p.number === b.number)?.title
                           : b.kind === 'inspect_main'
                             ? b.done

@@ -39,6 +39,12 @@ Signed-in desktop users can inspect up to 20 closing PR references, review decis
 
 ## Get started
 
+**Already have Bakery App?** Choose **Settings → Skills, MCP & CLI → Install CLI** on desktop. Add `~/.local/bin` (Windows `%USERPROFILE%\.local\bin`) to your PATH if needed. Run `bakery --help`. The installer preserves an existing command at that location.
+
+For a separate terminal installation, get the package and SHA-256 checksum from [GitHub Releases](https://github.com/gronxb/bakery/releases/latest). See [CLI setup](cli/README.md) for installation and sign-in.
+
+### Build from source
+
 Install Node.js 24 and pnpm. Apple builds require an Apple silicon Mac with Xcode and Swift. For iOS, also install XcodeGen.
 
 ```sh
@@ -121,7 +127,7 @@ After [installation](#get-started), run the following from the checkout. On macO
 pnpm mcp:setup
 ```
 
-On desktop, open **Settings → Skills & MCP**. Choose a row, then select **Codex**, **Claude Code**, **Antigravity**, or all available clients. Checkmarks indicate existing registrations.
+On desktop, open **Settings → Skills, MCP & CLI**. Choose a row, then select **Codex**, **Claude Code**, **Antigravity**, or all available clients. Checkmarks indicate existing registrations.
 
 - **Bakery MCP server → Set up** registers the local stdio server through the selected client's CLI. For another client, copy the MCP config or use the output above.
 - **Bakery skill → Add** links the bundled `bakery-swarm` skill for that client. Keep the app or checkout in place.

@@ -1,0 +1,77 @@
+name: Release Bakery CLI
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck && pnpm test
+      - run: pnpm run release:cli
+      - name: Install and test the archive outside the checkout
+        run: |
+          archive="$PWD/dist/gronxb-bakery-${GITHUB_REF_NAME#v}.tgz"
+          cd "$RUNNER_TEMP"
+          mkdir cli-smoke && cd cli-smoke
+          echo '{"private":true}' > package.json
+          pnpm add --ignore-scripts "$archive"
+          node_modules/.bin/bakery --help
+          echo '{"action":"status"}' | node_modules/@gronxb/bakery/dist/BakeryAuth absent.txt | grep configured
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli
+          path: dist/*.tgz*
+          if-no-files-found: error
+  release:
+    needs: package
+    concurrency: release-${{ github.ref }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs')
+            const tag = context.ref.slice('refs/tags/'.length)
+            const archive = 'gronxb-bakery-' + tag.slice(1) + '.tgz'
+            const repo = context.repo
+            const api = github.rest.repos
+            const releases = await github.paginate(api.listReleases, {...repo, per_page: 100})
+            const matching = releases.filter(r => r.tag_name === tag)
+            if (matching.some(r => !r.draft)) return
+            const marker = '<!-- bakery-cli:' + context.sha + ' -->'
+            if (matching.length > 1 || (matching.length && !matching[0].body?.includes(marker))) {
+              throw Error('Check existing release drafts for this tag.')
+            }
+            const data = matching[0] ?? (await api.createRelease({
+              ...repo, tag_name: tag, name: 'Bakery CLI ' + tag, draft: true,
+              body: [marker,
+                'Plan parallel GitHub work and connect your agents with `bakery mcp`.',
+                'Requires Node.js 24+. Apple silicon macOS 14+ and experimental Windows x64. The macOS helper is not notarized.',
+                'Install with `pnpm add -g https://github.com/' + repo.owner + '/' + repo.repo + '/releases/download/' + tag + '/' + archive + '`.',
+                'Run `bakery --help`. For authenticated access, see the [CLI guide](https://github.com/' + repo.owner + '/' + repo.repo + '/blob/' + tag + '/cli/README.md).'
+              ].join('\n\n')
+            })).data
+            const release_id = data.id
+            const names = [archive, archive + '.sha256']
+            if (data.assets.some(a => !names.includes(a.name))) throw Error('Unexpected draft assets.')
+            for (const name of names) {
+              const old = data.assets.find(a => a.name === name)
+              if (old) await api.deleteReleaseAsset({...repo, asset_id: old.id})
+              await github.rest.repos.uploadReleaseAsset({ ...repo, release_id, name, data: fs.readFileSync(name) })
+            }
+            await github.rest.repos.updateRelease({ ...repo, release_id, draft: false })

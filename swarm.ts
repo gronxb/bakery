@@ -5,6 +5,15 @@ import type { Ticket } from './src/issues.ts'
 type Live = Extract<Dashboard, { stale: false }>
 type Issue = Pick<Ticket, 'number' | 'url' | 'revision'>
 type Brief = { base: string; done: string } & (
+  | {
+      kind: 'verify_pull'
+      readOnly: true
+      number: number
+      url: string
+      head: string
+      check: string
+      claimRequired: true
+    }
   | { kind: 'inspect_main'; readOnly: true; branch: string; checks: Live['main']['problems'] }
   | {
       kind: 'inspect_pull'
@@ -55,6 +64,28 @@ export function frame(board: Dashboard, limit: number) {
       checks: main.problems,
       done: 'Identify the blocking check, owner and next action. No reruns.',
     })
+  const available = Math.max(0, limit - board.progress.active)
+  if (!board.truncated)
+    for (const p of pulls) {
+      if (!('handoff' in p) || p.handoff?.next !== 'Verify changes') continue
+      for (const check of p.handoff.missing ?? []) {
+        if (
+          board.team.checks.some((c) => c.number === p.number && c.outcome === 'active' && c.check === check)
+        )
+          continue
+        briefs.push({
+          kind: 'verify_pull',
+          readOnly: true,
+          claimRequired: true,
+          number: p.number,
+          url: p.url,
+          head: p.head,
+          base: p.base,
+          check,
+          done: 'Reserve via bakery_take as an independent verifier. Use only the returned assignment. Report evidence with bakery_report_check.',
+        })
+      }
+    }
   const inspections: Brief[] = []
   for (const p of pulls.filter(
     (p) =>
@@ -134,8 +165,9 @@ export function frame(board: Dashboard, limit: number) {
     handoffs: pulls.flatMap((p) =>
       'handoff' in p && p.handoff ? [{ ...p.handoff, gate: p.nextAction }] : [],
     ),
-    truncated: board.truncated || briefs.length > limit,
-    briefs: briefs.slice(0, limit),
+    capacity: { total: limit, active: board.progress.active, available },
+    truncated: board.truncated || briefs.length > available,
+    briefs: briefs.slice(0, available),
     held: held.map(({ number, reason, owner }) => ({ number, reason, owner })),
   }
 }

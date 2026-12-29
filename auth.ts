@@ -3,19 +3,19 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
 const local = (path) => fileURLToPath(new URL(path, import.meta.url))
+const config = process.env.BAKERY_CLIENT_ID_FILE || local('./ios/App/GitHubClientID.txt')
 let windows
 if (process.platform === 'win32') {
   const { readFileSync, existsSync } = await import('node:fs')
   const { windowsSession } = await import('./windows/auth.ts')
   const { AsyncEntry } = await import('@napi-rs/keyring')
-  const config = local('./ios/App/GitHubClientID.txt')
   const id = existsSync(config) ? readFileSync(config, 'utf8').trim() : ''
   windows = windowsSession(id, id && new AsyncEntry('dev.bakery.preview', id))
 }
 let helper
 const queue = []
 function start() {
-  helper = spawn(local('./dist/BakeryAuth'), [local('./ios/App/GitHubClientID.txt')], {
+  helper = spawn(local('./dist/BakeryAuth'), [config], {
     stdio: ['pipe', 'pipe', 'inherit'],
   })
   createInterface({ input: helper.stdout }).on('line', (line) => {

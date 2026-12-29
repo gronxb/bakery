@@ -131,6 +131,37 @@ function InstallMenu({
   )
 }
 
+function InstallCli({report}: {report:(message:string)=>void}) {
+  const [state,set] = useState({status:'checking',directory:''})
+  async function check(install=false){
+    if(install) set({...state,status:'checking'})
+    try {
+      set(await desktopRequest(install?'install-cli':'cli-status',install?{}:undefined))
+    } catch(error) {
+      set({...state,status:'error'})
+      report(error.message)
+    }
+  }
+  useEffect(()=>{void check()},[])
+  return (
+    <view className="flex-row items-center py-3.5 gap-3 sectionDivider">
+      <view className="flex-1 min-w-0 gap-1">
+        <text className="font-medium leading-[20px]">Bakery CLI</text>
+        <text className="text-xs text-muted leading-[18px]">
+          {state.status==='installed' ? 'Run bakery --help. Include '+state.directory+' in PATH.' :
+           state.status==='conflict' ? 'Existing command in '+state.directory+' preserved.' :
+           'Run bakery mcp and plan work from your terminal.'}
+        </text>
+      </view>
+      {state.status==='installed' ? <text className="text-xs text-muted">Installed</text> :
+       state.status==='checking' ? <text className="text-xs text-muted">Checking…</text> :
+       <view className="bg-chosen rounded-lg">
+         <Action on={()=>check(state.status==='available')}>{state.status==='available'?'Install CLI':'Recheck'}</Action>
+       </view>}
+    </view>
+  )
+}
+
 export function Settings({ account, change, close }: Props) {
   const [menu, open] = useState<Menu>()
   const [error, report] = useState('')
@@ -175,7 +206,7 @@ export function Settings({ account, change, close }: Props) {
           </view>
           {!ios && (
             <view className="gap-3">
-              <text className="text-[16px] font-semibold">Skills &amp; MCP</text>
+              <text className="text-[16px] font-semibold">Skills, MCP &amp; CLI</text>
               <view className="surface px-4">
                 {(['skill', 'mcp'] as const).map((kind) => {
                   const skill = kind === 'skill'
@@ -202,6 +233,7 @@ export function Settings({ account, change, close }: Props) {
                     </view>
                   )
                 })}
+                <InstallCli report={report} />
               </view>
             </view>
           )}

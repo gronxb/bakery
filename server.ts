@@ -1,3 +1,4 @@
+import { cliInstall } from './cli/install.ts'
 import { changeStatus, choices, statusRepo } from './src/issueStatus.ts'
 import { forViewer } from './markdown.ts'
 import { readFile } from 'node:fs/promises'
@@ -21,6 +22,7 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://' + host)
     const action = url.pathname.slice(1)
+    if (req.method === 'GET' && action === 'cli-status') return res.end(JSON.stringify(cliInstall(false)))
     if (req.method === 'GET' && action === 'skill-markdown')
       return res.end(
         JSON.stringify(await readFile(new URL('./skills/bakery-swarm/SKILL.md', import.meta.url), 'utf8')),
@@ -32,7 +34,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && action === 'mcp-config') return res.end(JSON.stringify(config))
     if (
       req.method === 'POST' &&
-      ['update', 'discard', 'auth', 'setup-mcp', 'install-skill', 'queue-priority', 'issue-status'].includes(action) &&
+      ['update', 'discard', 'auth', 'setup-mcp', 'install-cli', 'install-skill', 'queue-priority', 'issue-status'].includes(action) &&
       req.headers['content-type'] === 'application/json'
     ) {
       let body = ''
@@ -41,6 +43,7 @@ const server = createServer(async (req, res) => {
         body += chunk
         if (body.length > 4096) throw Error('Request too large')
       }
+      if (action === 'install-cli') return res.end(JSON.stringify(cliInstall(true)))
       if (action === 'issue-status') {
         const input = JSON.parse(body)
         const {account, repo, number, status} = input
