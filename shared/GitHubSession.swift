@@ -70,11 +70,12 @@ actor GitHubSession {
     String(decoding: try JSONSerialization.data(withJSONObject: values), as: UTF8.self)
   }
 
-  private func send(_ url: URL, token: String? = nil, body: Data? = nil) async throws -> Data {
+  private func send(_ url: URL, token: String? = nil, body: Data? = nil, remove: Bool = false) async throws -> Data {
     var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
     request.setValue("Bakery", forHTTPHeaderField: "User-Agent")
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+    if remove { request.httpMethod = "DELETE" }
     if let body {
       request.httpMethod = "POST"
       request.setValue(url.host == "github.com" ? "application/x-www-form-urlencoded" : "application/json", forHTTPHeaderField: "Content-Type")
@@ -83,6 +84,11 @@ actor GitHubSession {
     let (data, response) = try await session.data(for: request)
     guard let http = response as? HTTPURLResponse, http.url?.host == url.host else { throw URLError(.badServerResponse) }
     guard (200...299).contains(http.statusCode) else {
+      if http.statusCode == 403 || http.statusCode == 429 {
+        let limited = http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" || http.statusCode == 429
+        let message = limited ? "GitHub rate limit reached. Try again later." : "Check the repository access granted to Bakery on GitHub."
+        throw NSError(domain: "GitHub", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: message])
+      }
       let message = http.statusCode == 401 ? "Session expired. Sign out and sign in again." : "GitHub HTTP \(http.statusCode)"
       throw NSError(domain: "GitHub", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: message])
     }
@@ -143,20 +149,27 @@ actor GitHubSession {
     return try json(["configured": !clientID.isEmpty])
   }
 
-  func get(_ path: String, account: String, query: String? = nil, label: String? = nil) async throws -> String {
+  func get(_ path: String, account: String, query: String? = nil, label: String? = nil, removePriority: String? = nil) async throws -> String {
     guard let current = try login(), String(current.id) == account,
-          let url = URL(string: "https://api.github.com/" + path), url.host == "api.github.com" else {
+          var url = URL(string: "https://api.github.com/" + path), url.host == "api.github.com" else {
       throw URLError(.userAuthenticationRequired)
     }
     if let query {
       guard path == "graphql", query.hasPrefix("query Bakery {") else { throw URLError(.badURL) }
+    }
+    if let name = removePriority {
+      guard query == nil, label == nil,
+            path.range(of: #"^repos/[\w-]+/[\w.-]+/issues/[1-9][0-9]*/labels$"#, options: .regularExpression) != nil,
+            !path.contains("/../"), !path.contains("/./"),
+            name.range(of: #"(?i)^(priority[: -]+)?p[0-4]$"#, options: .regularExpression) != nil else { throw URLError(.badURL) }
+      url.appendPathComponent(name)
     }
     if label != nil {
       guard query == nil, path.range(of: #"^repos/[\w-]+/[\w.-]+(?:/issues/[1-9][0-9]*)?/labels$"#, options: .regularExpression) != nil,
             !path.contains("/../"), !path.contains("/./") else { throw URLError(.badURL) }
     }
     let body = try label.map { Data($0.utf8) } ?? query.map { try JSONEncoder().encode(["query": $0]) }
-    let data = try await send(url, token: current.token, body: body)
+    let data = try await send(url, token: current.token, body: body, remove: removePriority != nil)
     guard try login()?.id == current.id else { throw URLError(.cancelled) }
     return String(decoding: data, as: UTF8.self)
   }

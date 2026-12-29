@@ -1,10 +1,17 @@
 import { api } from './auth.ts'
 import { publicIssues } from './src/mobileData.ts'
-export async function publicGet(path) {
+let retryAt = 0
+export async function publicGet(path:string) {
+  if(Date.now()<retryAt) throw Error('GitHub rate limit reached. Sign in to continue.')
   const res = await fetch('https://api.github.com/' + path, {
     headers: { 'User-Agent': 'Bakery' },
     signal: AbortSignal.timeout(30000),
   })
+  if (res.status===429 || res.status===403 && res.headers.get('X-RateLimit-Remaining')==='0') {
+    retryAt = Math.max(Date.now()+60000, Number(res.headers.get('X-RateLimit-Reset'))*1000)
+    throw Error('GitHub rate limit reached. Sign in to continue.')
+  }
+  if (res.status===403) throw Error('Check repository access on GitHub.')
   if (!res.ok) throw Error('GitHub ' + res.status + ' · Check public access or rate limits')
   return res.json()
 }

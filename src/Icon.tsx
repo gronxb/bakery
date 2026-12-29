@@ -10,6 +10,7 @@ const icons = {
   close: ['#70727d', 'M6 6l12 12M18 6L6 18'],
   child: ['#888a95', 'M6 4v9q0 3 3 3h10m-5-5 5 5-5 5'],
   person: ['#999ba4', 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M5 21a7 7 0 0 1 14 0'],
+  copy: ['#666873','M9 9H20V21H9Z M15 6V3H4V15H6'],
   check: ['#777985', 'M4 13l5 5L20 6'],
   lock: ['#858791', 'M5 10h14v11H5z M8 10V7a4 4 0 1 1 8 0v3'],
   bars: ['#999ba4', 'M5 17v-2m5 2v-5m5 5V9m5 8V6'],
@@ -25,12 +26,12 @@ const icons = {
   search: ['#777884', 'M10 3a7 7 0 1 1 0 14a7 7 0 1 1 0-14 M15 15l6 6'],
   sync: ['#70727d', 'M20 10a8 8 0 0 0-14-3L4 10 M4 5v5h5 M4 14a8 8 0 0 0 14 3l2-3 M20 19v-5h-5'],
 }
-export function Icon({ name }) {
+export function Icon({ name, tone = undefined }) {
   const [color, path, fill] = icons[name]
   return (
     <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none">
       {path && <path d={path} stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />}
-      {fill && <path d={fill} fill={color} />}
+      {fill && <path d={fill} fill={tone || color} />}
     </svg>
   )
 }

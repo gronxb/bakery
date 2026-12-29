@@ -38,13 +38,15 @@ export function plan(rows: Ticket[], claims: Claim[], limit: number) {
   const ready: Ticket[] = []
   const held: { number: number; reason: string; owner?: string }[] = []
   const open = rows.filter((r) => r.group !== 'Closed')
-  open.sort((a, b) => (a.priority || 'Z').localeCompare(b.priority || 'Z') || a.number - b.number)
+  const rank = (row:Ticket) => row.priority?.slice(-2).toUpperCase() || 'Z'
+  open.sort((a,b)=>rank(a).localeCompare(rank(b)) || a.number-b.number)
   for (const row of open) {
     const { number, scope, workflow } = row
     const claim = claims.find((c) => c.number === number)
     const wait = (reason: string) =>
       held.push({ number, reason, owner: claim?.owner || row.owners.join(',') || undefined })
     if (claim) wait(claim.expires <= Date.now() ? 'confirm_worker_stopped' : 'claimed')
+    else if (row.priority?.includes(' / ')) wait('conflicting_priorities')
     else if (row.children) wait('split_into_children')
     else if (workflow !== 'ready') wait(workflow === 'unplanned' ? 'triage' : workflow)
     else if (row.stage !== 'Todo' || row.owners.length) wait('check_status_or_owner')

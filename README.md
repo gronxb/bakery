@@ -21,7 +21,7 @@ Bakery helps a team of agents decide **what can start, what must wait, and what 
 
 Imagine three issues touching `src/editor`, `src/editor/menu.ts` and `docs`. The editor and docs can run together. The menu waits for the editor. A green PR still needs review, integration and verification on the default branch.
 
-> **Preview** · Browsing and planning work with read-only GitHub access. Title and priority edits stay on the device. Bakery never starts paid workers, approves PRs or merges changes.
+> **Preview** · Browsing and planning work with read-only GitHub access. Issue editor drafts stay on the device. The desktop agent queue can publish a confirmed priority label change to one explicitly configured repository. Bakery never starts paid workers, approves PRs or merges changes.
 
 ## The workspace
 
@@ -67,7 +67,7 @@ The Windows UI bundle builds and the device login logic has mock coverage. Nativ
 
 ### Opening a repository
 
-On either desktop, enter `owner/repo` in the picker, or start directly with `pnpm start owner/repo`. Run `pnpm test` for the local suite.
+Configured desktop builds start with GitHub sign-in. Use **Copy code & open GitHub**, paste the code and approve Bakery. Subsequent launches reuse the OS credential store. On either desktop, enter `owner/repo` in the picker, or start directly with `pnpm start owner/repo`. Run `pnpm test` for the local suite.
 
 ### iPhone simulator
 
@@ -79,10 +79,12 @@ Install `dist/standalone/ios-simulator/Bakery.app` on an Apple silicon iOS Simul
 
 ## GitHub sign-in
 
+<img src="docs/images/welcome.png" width="840" alt="Bakery desktop sign-in with an illustrated bakery storefront">
+
 All three platforms use the same [GitHub App device flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#using-the-device-flow-to-generate-a-user-access-token). A build without a Client ID opens in public mode. Public mode uses GitHub Search and supports repositories with up to 1,000 issues, subject to anonymous rate limits.
 
 1. [Register a GitHub App](https://github.com/settings/apps/new). Choose a unique name and use this repository as the homepage. Enable **Device Flow** and disable webhooks. Bakery needs no callback server.
-2. Grant **read-only** repository access to **Issues** and **Metadata**. For desktop delivery checks, also grant read-only **Pull requests**, **Contents**, **Checks** and **Commit statuses**. No write permissions are needed.
+2. Grant **read-only** repository access to **Issues** and **Metadata**. For desktop delivery checks, also grant read-only **Pull requests**, **Contents**, **Checks** and **Commit statuses**. These permissions cover browsing and planning. Only enable Issues read and write for the optional label workflows below.
 3. Install the app on your account or organization and select the repositories to share. Organization policies may require an administrator to approve the installation.
 4. From the app's General page, copy the public **Client ID**. Put it on one line in the ignored file below, shared by all three builds. Never put a client secret, private key or access token in this file.
 
@@ -121,7 +123,9 @@ pnpm mcp:setup
 
 Add the printed entry to your client's stdio MCP configuration or use **Copy MCP config** in the desktop picker. Restart the client and check for `bakery_swarm`. Sign in on desktop for private repositories.
 
-Install [bakery-swarm](skills/bakery-swarm/SKILL.md) alongside [pstack swarm](https://github.com/cursor/plugins/blob/main/pstack/skills/swarm/SKILL.md). For Codex on macOS, link the skill once from the checkout.
+In the desktop picker, use **Install Codex skill** next to **Copy MCP config**. This links the bundled skill on this computer without replacing an existing installation. Keep the checkout in place.
+
+For manual setup, install [bakery-swarm](skills/bakery-swarm/SKILL.md) alongside [pstack swarm](https://github.com/cursor/plugins/blob/main/pstack/skills/swarm/SKILL.md). For Codex on macOS, link the skill once from the checkout.
 
 ```sh
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
@@ -158,6 +162,14 @@ Use literal repository-relative files or directories. Shared paths and named dev
 | `bakery:assign:verification` | Request a capability. The orchestrator chooses the worker. |
 
 Keep one workflow stage per issue. Conflicting stages, missing scopes and unresolved dependencies appear under **Needs attention**. Publishing a label never launches a worker.
+
+### Change a priority from the desktop
+
+To opt in, put a single `owner/repo` on one line in `data/priority-repo` in the checkout, restart the companion and sign in. This file stays out of Git. Restrict the GitHub App installation to the intended repository and grant Issues read and write.
+
+In **Agent queue**, drag an issue’s priority flag onto P0–P4 or None, or click the flag and then the target. Review the repository, issue and change in the system dialog. Only confirmation writes to GitHub. A missing priority label is created when needed. The planner reads the new priority on refresh. Offline snapshots cannot publish.
+
+GitHub adds and removes individual labels in separate requests. If a change stops halfway, refresh and select which of the two priorities to keep. The queue holds conflicting issues until resolved. Concurrent changes from another machine may require reconciliation. Local editor and MCP drafts remain separate.
 
 ### One coordinator per repository
 

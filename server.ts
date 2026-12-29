@@ -3,6 +3,8 @@ import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 import { auth, closeAuth } from './auth.ts'
 import { coordinate } from './coordinator.ts'
+import { publishPriority, priorityRepo } from './priority.ts'
+import { installSkill } from './skill.ts'
 import { config } from './setup.ts'
 import { execute } from './engine.ts'
 
@@ -20,7 +22,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && action === 'mcp-config') return res.end(JSON.stringify(config))
     if (
       req.method === 'POST' &&
-      ['update', 'discard', 'auth'].includes(action) &&
+      ['update', 'discard', 'auth', 'install-skill', 'queue-priority'].includes(action) &&
       req.headers['content-type'] === 'application/json'
     ) {
       let body = ''
@@ -29,6 +31,8 @@ const server = createServer(async (req, res) => {
         body += chunk
         if (body.length > 4096) throw Error('Request too large')
       }
+      if (action === 'queue-priority') return res.end(JSON.stringify(await publishPriority(JSON.parse(body))))
+      if (action === 'install-skill') return res.end(JSON.stringify(installSkill()))
       if (action === 'auth') {
         const { method } = JSON.parse(body)
         if (method === 'open') {
@@ -46,7 +50,10 @@ const server = createServer(async (req, res) => {
       const repo = url.searchParams.get('repo')
       const account = url.searchParams.get('account')
       if (!repo || !account) throw Error('Missing repository or account')
-      return res.end(JSON.stringify(await coordinate('next',{repo,account})))
+      const board = await coordinate('next', { repo, account })
+      return res.end(
+        JSON.stringify({ board, editable: account !== 'public' && repo.toLowerCase() === priorityRepo }),
+      )
     }
     if (req.method !== 'GET' || !['repos', 'search', 'get'].includes(action))
       throw Error('Unsupported operation')

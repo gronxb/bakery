@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useRef, useCallback, memo } from 'react'
-import { View as V, Text as T, Pressable, ScrollView, SafeAreaView, ActivityIndicator } from '@bake-native/react'
+import { View as V, Text as T, Pressable, ScrollView, SafeAreaView, useWindowDimensions, ActivityIndicator } from '@bake-native/react'
 import type { Ticket } from './issues.ts'
 import { Icon } from './Icon'
-import { Action as Button, Picker, Sidebar } from './Workspace'
+import { Action as Button, Picker, Sidebar, Alert } from './Workspace'
 import { Queue } from './Queue'
 import { Editor } from './Editor'
 import { Markdown } from './Markdown'
 import { AppState } from '@bake-native/core'
+import { Welcome } from './Welcome'
 import { Account } from './Account'
 import { ios, auth, mobileRequest, openLink, desktopRequest } from './mobile'
 import './styles.css'
@@ -45,8 +46,9 @@ const Row = memo(function Row({ item, select, selected, compact }: {item: Ticket
 })
 function Detail({ item, select, close, save, error }) {
   const b = item.branch
+  const {width} = useWindowDimensions()
   return (
-    <ScrollView className={ios ? 'grow' : 'detail'}>
+    <ScrollView className={ios || width < 1020 ? 'grow' : 'detail'}>
       <V className="panel">
         <V className="line">
           {!!item.stage && <Icon name={item.stage} />}
@@ -127,6 +129,7 @@ export default function App() {
         <T className="notice">{failed ? 'Unlock your device and reopen Bakery.' : 'Opening Bakery…'}</T>
       </SafeAreaView>
     )
+  if (!ios && !account.id && account.configured) return <Welcome account={account} change={change} />
   return <Board key={account.id || 'guest'} account={account} change={change} />
 }
 function Board({ account, change }) {
@@ -176,14 +179,7 @@ function Board({ account, change }) {
       done(next.data, next.initial)
     } catch (e) {
       if (id !== sequence.current) return
-      status(
-        cached
-          ? 'Showing saved data · ' +
-              new Date(cached.synced).toISOString().slice(0, 16) +
-              ' UTC · ' +
-              e.message
-          : e.message,
-      )
+      status((cached ? 'Showing saved data · ' : '') + e.message)
     }
   }, [request, sync])
   function list(next, tab, q = '') {
@@ -275,23 +271,24 @@ function Board({ account, change }) {
   }
   function changeGroup(g) {
     edit('')
-    if (group === 'Search' || message || picking) return list(repo, g)
+    if (group === 'Search' || message || picking || group === 'Queue') return list(repo, g)
     sequence.current++
     show(null)
     filter(g)
     more(50)
   }
   const visible = group === 'Search' ? rows : rows.filter((i) => i.group === group)
+  const {width} = useWindowDimensions()
+  const compact = ios || width < 760
   const Root = ios ? SafeAreaView : V
   const indicator = pending > 0 && (ios || !repo) && (
     <V className="corner">
       <ActivityIndicator size={16} color="#70727d" accessibilityLabel="Syncing" />
     </V>
   )
-  if (ios && item && !picking)
+  if ((ios || width < 1020) && item && !picking)
     return (
       <SafeAreaView className="phone">
-        {!!message && <T className="notice">{message}</T>}
         <Detail
           error={message}
           save={save}
@@ -304,12 +301,13 @@ function Board({ account, change }) {
             status('')
           }}
         />
+        <Alert message={message} dismiss={()=>status('')} />
         {indicator}
       </SafeAreaView>
     )
   return (
     <Root className={ios ? 'phone' : 'app'}>
-      {!ios && !!repo && (
+      {!compact && !!repo && (
         <Sidebar
           repo={repo}
           pick={() => {
@@ -325,7 +323,7 @@ function Board({ account, change }) {
         />
       )}
       <V className="grow">
-        {ios && !picking && (
+        {compact && !picking && (
           <>
             <V className="line phoneBar">
               <Button
@@ -340,7 +338,8 @@ function Board({ account, change }) {
                 {repo}
               </Button>
               <V className="grow" />
-              <Button icon="sync" on={() => refreshNow.current?.()} />
+              {!ios && <Button icon="stack" active={group==='Queue'} on={()=>changeGroup('Queue')}>Queue</Button>}
+              {group !== 'Queue' && <Button icon="sync" on={() => refreshNow.current?.()} />}
             </V>
             <V className="line phoneBar">
               {['Open', 'Active', 'Closed'].map((g) => (
@@ -348,9 +347,9 @@ function Board({ account, change }) {
                   {g}
                 </Button>
               ))}
-              <T className="muted">{visible.length}</T>
+               {group!=='Queue' && <T className="muted">{visible.length}</T>}
             </V>
-            <V className="line field phoneSearch">
+            {group !== 'Queue' && <V className="line field phoneSearch">
               <input
                 className="input grow"
                 placeholder="Search issues"
@@ -358,10 +357,10 @@ function Board({ account, change }) {
                 onChange={(e) => edit(e.target.value)}
               />
               <Button icon="search" on={() => list(repo, term.trim() ? 'Search' : 'Open', term.trim())} />
-            </V>
+            </V>}
           </>
         )}
-        {!ios && !picking && group !== 'Queue' && (
+        {!compact && !picking && group !== 'Queue' && (
           <V className="line bar">
             <Icon name="stack" />
             <T className="subject">Issues</T>
@@ -383,7 +382,6 @@ function Board({ account, change }) {
             <Button icon="sync" on={() => refreshNow.current?.()} />
           </V>
         )}
-        {!!message && <T className="notice">{message}</T>}
         {picking ? (
           <Picker
             account={account}
@@ -414,7 +412,7 @@ function Board({ account, change }) {
                         key={i.url}
                         item={i}
                         select={select}
-                        compact={ios}
+                        compact={compact || !!item}
                         selected={item?.url === i.url}
                       />
                     ))}
@@ -441,6 +439,7 @@ function Board({ account, change }) {
           </V>
         )}
       </V>
+      <Alert message={message} dismiss={()=>status('')} />
       {indicator}
     </Root>
   )

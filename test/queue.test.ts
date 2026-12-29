@@ -199,3 +199,17 @@ test('rejects a stale brief when the scope moves within the same GitHub timestam
   )
   db.close()
 })
+
+test('the planner ranks published priority labels regardless of prefix and holds interrupted replacements', () => {
+  const rows = [
+    { ...task(1, 'a'), priority: 'P2' },
+    { ...task(2, 'b'), priority: 'Priority: p0' },
+    { ...task(3, 'c'), priority: 'P0 / P3' },
+  ]
+  const wave = plan(rows, [], 3)
+  assert.deepEqual(
+    wave.ready.map((r) => r.number),
+    [2, 1],
+  )
+  assert.equal(wave.held[0].reason, 'conflicting_priorities')
+})

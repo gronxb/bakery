@@ -16,6 +16,14 @@ export function Action({ icon, children, on, label, active = false }: { icon?: s
 
 export function Picker({ repos, input, type, open, cancel, account, login }) {
   const [setup, setSetup] = useState('Copy MCP config')
+  const [skill, skillStatus] = useState('Install Codex skill')
+  const [failure, explain] = useState('')
+  async function install() {
+    try {
+      await desktopRequest('install-skill',{})
+      skillStatus('Skill installed')
+    } catch(error) { explain(error.message) }
+  }
   async function configure() {
     try {
       await copyText(JSON.stringify(await desktopRequest('mcp-config'), null, 2))
@@ -30,9 +38,13 @@ export function Picker({ repos, input, type, open, cancel, account, login }) {
       <V className="line">
         <Icon name="repo" />
         <T className="grow title">Open repository</T>
-        {!ios && <Action on={configure}>{setup}</Action>}
         {cancel && <Action icon="close" on={cancel} />}
       </V>
+      {!ios && <V className="line setupActions">
+        <Action on={configure}>{setup}</Action>
+        <Action on={install}>{skill}</Action>
+      </V>}
+      {skill==='Skill installed' && <T className="muted">Start a new Codex session to use bakery-swarm.</T>}
       {login}
       <V className="line field">
         <Icon name="search" />
@@ -69,6 +81,7 @@ export function Picker({ repos, input, type, open, cancel, account, login }) {
           </Pressable>
         ))}
       </ScrollView>
+      <Alert message={failure} dismiss={()=>explain('')}/>
     </V>
   )
 }
@@ -105,8 +118,16 @@ export function Sidebar({ repo, pick, group, change, rows, sync }) {
       <V className="grow" />
       <V className="line footer">
         {sync ? <ActivityIndicator size={16} color="#70727d" accessibilityLabel="Syncing" /> : <Icon name="lock" />}
-        <T className="muted">Publish off</T>
+        <T className="muted">Local drafts</T>
       </V>
     </V>
   )
+}
+
+export function Alert({message,dismiss}:{message:string;dismiss:()=>void}) {
+  if (!message) return null
+  return <V className="line errorToast">
+    <T className="grow errorText">{message}</T>
+    <Action icon="close" label="Dismiss error" on={dismiss}/>
+  </V>
 }

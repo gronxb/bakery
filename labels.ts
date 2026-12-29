@@ -15,7 +15,7 @@ export const definitions = [
 
 type Get = (path: string) => Promise<any>
 type Post = (path: string, body: object) => Promise<unknown>
-async function inventory(repo: string, get: Get) {
+export async function inventory(repo: string, get: Get) {
   const path = 'repos/' + repo + '/labels'
   const names = new Set<string>()
   for (let page = 1; ; page++) {
