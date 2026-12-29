@@ -4,9 +4,18 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { dataDir } from './paths.ts'
 
+const cli = fileURLToPath(
+  new URL(
+    import.meta.url.endsWith('/Resources/Companion/setup.ts') ? '../../Helpers/bakery' : './dist/bakery',
+    import.meta.url,
+  ),
+)
 export const config = {
   mcpServers: {
-    bakery: { command: process.execPath, args: [fileURLToPath(new URL('./mcp.ts', import.meta.url))] },
+    bakery:
+      process.platform !== 'win32' && existsSync(cli)
+        ? { command: cli, args: ['mcp'] }
+        : { command: process.execPath, args: [fileURLToPath(new URL('./mcp.ts', import.meta.url))] },
   },
 }
 const marker = join(dataDir, 'coordinator-id')

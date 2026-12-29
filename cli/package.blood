@@ -1,0 +1,6 @@
+Package {
+    name: "bakery"
+    version: "0.1.0"
+    ffi: .Some { value: Ffi { symbols: ["execve"] } }
+    entry: "bakery.main"
+}

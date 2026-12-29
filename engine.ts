@@ -4,7 +4,8 @@ import { dataDir } from './paths.ts'
 import { join } from 'node:path'
 import { Store, issueKey } from './sync.ts'
 import { read, search, checkRevision } from './domain.ts'
-import { repository, issueNumber } from './github.ts'
+import { changedSince, ticket } from './src/issues.ts'
+import { repository, issueNumber, issues } from './github.ts'
 
 process.umask(0o077)
 const stores = new Map()
@@ -44,6 +45,14 @@ export async function execute(action: string, args: RequestArgs = {}, mode = 'au
   }
   async function pull() {
     const start = Date.now()
+    if (list && account) {
+      const previous = store.cached(key)
+      const since = changedSince(previous, start)
+      const rows = (await issues(repo, account, since)).map(ticket)
+      if ((await auth('status')).id !== account) throw Error('Account changed. Reopen Bakery.')
+      store.applyIssues(key, start, rows, since ? previous.full : undefined)
+      return
+    }
     const data = await read(detail ? 'get' : action, { repo, number, account })
     if ((await auth('status')).id !== account) throw Error('Account changed. Reopen Bakery.')
     store.remember(key, start, data)

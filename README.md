@@ -109,7 +109,7 @@ Tokens stay in Apple Keychain or Windows Credential Manager. Sign out in **Setti
 | Pending edits | Local SQLite on the editing device. The desktop app and its local MCP server share a database. |
 | Sign-in | Local OS credential store. Each device authorizes separately. |
 
-Bakery reads SQLite first. Opening a view refreshes snapshots older than one minute. The selected repository refreshes on foreground and every five minutes while active. Refresh manually for a fresh list. If a remote revision changes under a pending edit, Bakery shows both versions. Discarding the draft restores the GitHub value.
+Bakery reads SQLite first. Signed-in issue lists fetch changes since the last GitHub update, overlapping one second. Desktop commits changed rows atomically. iOS merges the delta into its local snapshot. A full refresh every six hours of use reconciles deletions and transfers. Claims and PR checks always require live evidence. Opening a view refreshes snapshots older than one minute. The selected repository refreshes on foreground and every five minutes while active. Refresh manually for a fresh list. If a remote revision changes under a pending edit, Bakery shows both versions. Discarding the draft restores the GitHub value.
 
 Signed-in caches are partitioned by GitHub account ID. Signing out leaves the local cache and drafts on disk. The database has no application-level encryption. Keep devices protected, especially when working with private repositories.
 
@@ -121,9 +121,24 @@ After [installation](#get-started), run the following from the checkout. On macO
 pnpm mcp:setup
 ```
 
-Add the printed entry to your client's stdio MCP configuration or use **Copy MCP config** in desktop **Settings → Agent integrations**. Restart the client and check for `bakery_swarm`. Sign in on desktop for private repositories.
+On desktop, open **Settings → Skills & MCP**. Choose a row, then select **Codex**, **Claude Code**, **Antigravity**, or all available clients. Checkmarks indicate existing registrations.
 
-In **Settings → Agent integrations**, use **Install Codex skill** next to **Copy MCP config**. This links the bundled skill on this computer without replacing an existing installation. Keep the checkout in place.
+- **Bakery MCP server → Set up** registers the local stdio server through the selected client's CLI. For another client, copy the MCP config or use the output above.
+- **Bakery skill → Add** links the bundled `bakery-swarm` skill for that client. Keep the app or checkout in place.
+
+Start a new session and check for `bakery_swarm`. Sign in on desktop for private repositories. Registration alone grants no scheduling or GitHub write privileges.
+
+### Bakery CLI
+
+On macOS, build with [Blood](https://blood-lang.org/) 0.0.26 and Node.js 24. The CLI replaces itself with the same stdio MCP server the desktop uses. No shell or second scheduler is involved.
+
+```sh
+pnpm run build:cli
+export PATH="$PWD/dist:$PATH"
+bakery mcp
+```
+
+Run `pnpm mcp:setup` after the build for an absolute command path. Without the optional CLI, including on Windows, setup uses Node directly.
 
 For manual setup, install [bakery-swarm](skills/bakery-swarm/SKILL.md) alongside [pstack swarm](https://github.com/cursor/plugins/blob/main/pstack/skills/swarm/SKILL.md). For Codex on macOS, link the skill once from the checkout.
 
@@ -143,6 +158,10 @@ Other clients can copy the entire skill directory into their skills folder. Star
 
 ## Agent queue
 
+Open **Agent queue → Next** to see default-branch checks, the first PRs to inspect and independent issues. **Pull requests** includes drafts, unlinked work and PRs targeting other branches. Inspect the named checks on GitHub. A failed gate can mean a train is waiting, and passing checks alone never authorize merging.
+
+**Plan** previews the same scheduling logic as `bakery_swarm`. Pick a slot count. One lead should assign each read-only inspection once per head and target SHA, then reconcile before the next wave. Only a designated coordinator can reserve writes. **Issues** shows owners, workflow labels and reasons for waiting. Linked PRs hold their issues and overlapping scopes during planning, claim and renewal.
+
 Any repository works without configuration. To propose work, add `bakery:ready` to an unassigned leaf issue and include one scope block in its body.
 
 ````markdown
@@ -161,13 +180,13 @@ Use literal repository-relative files or directories. Shared paths and named dev
 | `bakery:verify` · `bakery:verified` | Awaiting or finished verification on the default branch |
 | `bakery:assign:verification` | Request a capability. The orchestrator chooses the worker. |
 
-Keep one workflow stage per issue. Conflicting stages, missing scopes and unresolved dependencies appear under **Needs attention**. Publishing a label never launches a worker.
+Keep one workflow stage per issue. Conflicting stages, missing scopes and unresolved dependencies appear under **On hold**. Publishing a label never launches a worker.
 
 ### Change a priority from the desktop
 
 To opt in, put a single `owner/repo` on one line in `data/priority-repo` in the checkout, restart the companion and sign in. This file stays out of Git. Restrict the GitHub App installation to the intended repository and grant Issues read and write.
 
-In **Agent queue**, drag an issue’s priority flag onto P0–P4 or None, or click the flag and then the target. Review the repository, issue and change in the system dialog. Only confirmation writes to GitHub. A missing priority label is created when needed. The planner reads the new priority on refresh. Offline snapshots cannot publish.
+In **Agent queue → Issues**, drag an issue’s priority flag onto P0–P4 or None, or click the flag and then the target. Review the repository, issue and change in the system dialog. Only confirmation writes to GitHub. A missing priority label is created when needed. The planner reads the new priority on refresh. Offline snapshots cannot publish.
 
 GitHub adds and removes individual labels in separate requests. If a change stops halfway, refresh and select which of the two priorities to keep. The queue holds conflicting issues until resolved. Concurrent changes from another machine may require reconciliation. Local editor and MCP drafts remain separate.
 
@@ -186,6 +205,7 @@ Planning is available everywhere. Reservations live in SQLite on one designated 
 | --- | --- |
 | `bakery_swarm` · `bakery_next` | Get a bounded set of briefs or inspect candidates, owners and waits. |
 | `bakery_gate` | Inspect reviews, checks and delivery evidence for a PR. No merge authority. |
+| `bakery_claim_pull` · `bakery_finish_pull` | Reserve one inspection on the designated coordinator. Report a blocker or inspection evidence for the exact head and target after the worker stops. This never approves a PR. |
 | `bakery_claim` | Send the issue number, repository, exact scope and revision from the brief, an owner and a new UUID requestId. Retry a lost initial response with the same inputs. |
 | `bakery_renew` · `bakery_release` | Renew before 15 minutes and keep the new fence. Release only after confirming the worker stopped. Expiry alone never frees a scope. |
 | `bakery_labels` · `bakery_assign` | Preview missing workflow labels or a capability request. |
@@ -210,4 +230,4 @@ The macOS preview is ad hoc signed. Both desktop builds need the local companion
 
 The TSX views use Tailwind CSS v4 via PostCSS. BakeNative compiles the utilities during each build. Add complete class names in `src/*.tsx` and shared tokens in [src/styles.css](src/styles.css). The native theme uses a 4 px spacing unit and skips browser Preflight. Markdown selection, animations and shared component states keep their native CSS rules.
 
-The interface uses the GitHub mark from [Simple Icons](https://simpleicons.org/?q=github). The host uses [BakeNative](https://github.com/gronxb/bake-native). The iOS starter is adapted from create-bake-app 0.13.0 under [Apache-2.0](licenses/BakeNative-Apache-2.0.txt). Preserve generated third-party notices when redistributing builds, including Geist, Geist Mono, Hermes, React and marked. The Node companion uses the official MCP SDK, Zod and @napi-rs/keyring (MIT) on Windows. Lightning CSS is a build dependency.
+The GitHub and Claude marks come from [Simple Icons](https://simpleicons.org/). Codex and Antigravity use [Lobe Icons](https://github.com/lobehub/lobe-icons) under the [MIT license](licenses/LobeHub-MIT.txt). The host uses [BakeNative](https://github.com/gronxb/bake-native). The iOS starter is adapted from create-bake-app 0.13.0 under [Apache-2.0](licenses/BakeNative-Apache-2.0.txt). Preserve generated third-party notices when redistributing builds, including Geist, Geist Mono, Hermes, React and marked. The Node companion uses the official MCP SDK, Zod and @napi-rs/keyring (MIT) on Windows. Lightning CSS is a build dependency.

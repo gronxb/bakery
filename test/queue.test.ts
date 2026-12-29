@@ -213,3 +213,121 @@ test('the planner ranks published priority labels regardless of prefix and holds
   )
   assert.equal(wave.held[0].reason, 'conflicting_priorities')
 })
+
+import { overview } from '../delivery.ts'
+
+test('an unlinked parent PR comes first and its stacked child holds linked work across pages', async () => {
+  const get = async (path: string) => {
+    if (path.endsWith('/repo')) return { default_branch: 'main' }
+    if (path.includes('/branches/')) return { commit: { sha: 'base' } }
+    if (path.includes('/check-runs'))
+      return { total_count: 1, check_runs: [{ name: 'build', conclusion: 'success' }] }
+    return { total_count: 0, statuses: [] }
+  }
+  const delivery = await overview(get, 'org/repo', async (_, cursor) => {
+    const parent = !!cursor
+    const number = parent ? 12 : 13
+    const node = {
+      number,
+      title: 'Change',
+      url: 'pr/' + number,
+      isDraft: false,
+      headRefOid: 'h' + number,
+      baseRefOid: parent ? 'base' : 'h12',
+      baseRefName: parent ? 'main' : 'feature',
+      headRefName: parent ? 'feature' : 'child',
+      labels: { nodes: [] },
+      closingIssuesReferences: {
+        pageInfo: { hasNextPage: false },
+        nodes: parent
+          ? []
+          : [
+              { number: 1, repository: { nameWithOwner: 'org/repo' } },
+              { number: 2, repository: { nameWithOwner: 'other/repo' } },
+            ],
+      },
+      commits: {
+        nodes: [
+          {
+            commit: {
+              oid: parent ? 'h12' : 'stale',
+              statusCheckRollup: {
+                state: 'FAILURE',
+                contexts: { nodes: [{ name: 'mac', conclusion: 'FAILURE' }] },
+              },
+            },
+          },
+        ],
+      },
+    }
+    return { pullRequests: { nodes: [node], pageInfo: { hasNextPage: !parent, endCursor: 'next' } } }
+  })
+  const board = dashboard(
+    'org/repo',
+    'local-coordinator-only',
+    delivery,
+    [task(1, 'src'), task(2, 'docs'), task(3, 'src/lib')],
+    [],
+    8,
+  )
+  assert.deepEqual(
+    board.pulls.map((p) => p.number),
+    [12, 13],
+  )
+  assert.deepEqual(board.pulls[0].failedChecks, ['mac'])
+  assert.deepEqual(board.pulls[1].dependsOn, [12])
+  assert.equal(board.pulls[1].ci, 'UNKNOWN')
+  assert.deepEqual(
+    board.ready.map((i) => i.number),
+    [2],
+  )
+  assert.deepEqual(
+    board.held.map((i) => i.reason),
+    ['PR #13', 'scope #1'],
+  )
+  const briefs = frame(board, 3).briefs
+  assert.deepEqual(
+    briefs.map((b) => [b.kind, b.base]),
+    [
+      ['inspect_pull', 'base'],
+      ['candidate', 'base'],
+      ['inspect_pull', 'h12'],
+    ],
+  )
+  assert.equal(board.canMerge, false)
+})
+
+test('a newly opened PR holds overlapping claims, retries and renewals while unrelated work continues', () => {
+  const db = new DatabaseSync(':memory:')
+  const queue = reservations(db, 'org/repo')
+  const rows = [task(1, 'src/a'), task(2, 'docs'), task(3, 'src')]
+  const first = queue.claim(rows, 1, 'agent', 'request', 'r1', rows[0].scope)
+  const linked = new Map([[3, [101]]])
+  assert.throws(() => queue.claim(rows, 1, 'agent', 'request', 'r1', rows[0].scope, linked), /conflicted/)
+  assert.throws(() => queue.finish(1, first.fence, false, rows, linked), /conflicted/)
+  queue.finish(1, first.fence, true)
+  assert.throws(() => queue.claim(rows, 1, 'next', 'second', 'r1', rows[0].scope, linked), /unavailable/)
+  assert.equal(queue.claim(rows, 2, 'next', 'third', 'r1', rows[1].scope, linked).number, 2)
+  db.close()
+})
+
+test('a stack target advancing during review invalidates the gate even on a stable main', async () => {
+  let target = 'a'
+  const result = await gate(
+    async (path) => {
+      if (path.endsWith('/repo')) return { default_branch: 'main' }
+      if (path.includes('/branches/')) return { commit: { sha: 'main' } }
+      if (path.includes('/reviews?')) return []
+      if (path.includes('/check-runs')) {
+        target = 'b'
+        return { total_count: 0, check_runs: [] }
+      }
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      return { head: { sha: 'h' }, base: { ref: 'feature', sha: target }, state: 'open' }
+    },
+    'org/repo',
+    10,
+  )
+  assert.equal(result.target.sha, 'a')
+  assert.equal(result.next, 'refresh')
+})

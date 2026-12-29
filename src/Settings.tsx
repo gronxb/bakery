@@ -1,5 +1,7 @@
-import React, { useEffect, useState } from 'react'
-import { useWindowDimensions } from '@bake-native/react'
+import React, { useEffect, useRef, useState } from 'react'
+import { type ViewRef, useWindowDimensions } from '@bake-native/react'
+import codex from '../assets/codex.png'
+import antigravity from '../assets/antigravity.png'
 import { Account } from './Account'
 import { Action, Alert } from './Workspace'
 import { Icon } from './Icon'
@@ -7,48 +9,153 @@ import { copyText, desktopRequest, ios } from './mobile'
 
 type Props = React.ComponentProps<typeof Account> & { close: () => void }
 
-export function Settings({ account, change, close }: Props) {
-  const [skill, setSkill] = useState<'checking' | 'available' | 'installing' | 'installed' | 'new'>(
-    'checking',
-  )
+type Kind = 'skill' | 'mcp'
+const clients = { codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity' }
+type Menu = { kind: Kind; top: number; left: number }
+
+function InstallMenu({
+  menu,
+  dismiss,
+  report,
+}: {
+  menu: Menu
+  dismiss: () => void
+  report: (message: string) => void
+}) {
+  const skill = menu.kind === 'skill'
+  const [states, set] = useState<Record<string, string>>({})
   const [copied, mark] = useState(false)
-  const [error, report] = useState('')
-  const narrow = useWindowDimensions().width < 560
+  const [busy, working] = useState(false)
+  const update = (id: string, status: string) => set((old) => ({ ...old, [id]: status }))
   useEffect(() => {
-    if (ios) return
-    desktopRequest('skill-status')
-      .then((r) => setSkill(r.installed ? 'installed' : 'available'))
-      .catch(() => setSkill('available'))
+    for (const client of Object.keys(clients)) {
+      desktopRequest(menu.kind + '-status?client=' + client)
+        .then((r) => update(client, skill ? (r.installed ? 'configured' : 'available') : r.status))
+        .catch(() => update(client, 'error'))
+    }
   }, [])
-  useEffect(() => {
-    if (!copied) return
-    const id = setTimeout(() => mark(false), 2500)
-    return () => clearTimeout(id)
-  }, [copied])
-  async function install() {
-    if (skill !== 'available') return
-    setSkill('installing')
-    report('')
-    try {
-      await desktopRequest('install-skill', {})
-      setSkill('new')
-    } catch (e) {
-      setSkill('available')
-      report(e.message)
+  async function install(ids: string[]) {
+    if (busy) return
+    working(true)
+    const errors: string[] = []
+    for (const client of ids) {
+      update(client, 'installing')
+      try {
+        const result = await desktopRequest(skill ? 'install-skill' : 'setup-mcp', { client })
+        const state = skill && result.installed ? 'configured' : result.status
+        update(client, state)
+        if (state !== 'configured')
+          errors.push(
+            clients[client] +
+              ' · ' +
+              (state === 'conflict' ? 'Existing entry preserved' : 'Check your CLI installation'),
+          )
+      } catch (e) {
+        update(client, 'error')
+        errors.push(clients[client] + ' · ' + e.message)
+      }
+    }
+    working(false)
+    if (errors.length) {
+      dismiss()
+      report(errors.join('\n'))
     }
   }
-  async function configure() {
-    report('')
+  async function copy() {
     try {
-      await copyText(JSON.stringify(await desktopRequest('mcp-config'), null, 2))
+      const text = skill
+        ? await desktopRequest('skill-markdown')
+        : JSON.stringify(await desktopRequest('mcp-config'), null, 2)
+      await copyText(text)
       mark(true)
     } catch {
-      report('Could not copy the MCP configuration. Try again.')
+      dismiss()
+      report(skill ? 'Could not copy the skill.' : 'Could not copy the MCP configuration.')
     }
   }
-  const installed = skill === 'installed' || skill === 'new'
+  const available = Object.keys(clients).filter((id) => states[id] === 'available')
   return (
-    <view className="flex-1 min-h-0 bg-white">
+    <view className="absolute inset-0">
+      <pressable className="absolute inset-0" accessibilityLabel="Close agent menu" onPress={dismiss} />
+      <view
+        className="surface bg-white w-[234px] p-1.5"
+        style={{ position: 'absolute', left: menu.left, top: menu.top }}
+      >
+        <Action icon={copied ? 'check' : 'copy'} on={copy}>
+          {copied ? 'Copied' : skill ? 'Copy Skill Markdown' : 'Copy MCP config'}
+        </Action>
+        {available.length > 0 && Object.keys(states).length === Object.keys(clients).length && (
+          <Action icon="plus" on={() => install(available)}>
+            {skill ? 'Install for all' : 'Set up for all'}
+          </Action>
+        )}
+        <view className="sectionDivider mt-1 pt-1">
+          {Object.entries(clients).map(([id, name]) => {
+            const state = states[id]
+            return (
+              <pressable
+                key={id}
+                accessibilityLabel={name}
+                onPress={() => {
+                  if (state === 'available' || state === 'error') install([id])
+                }}
+              >
+                <view className="flex-row items-center gap-2 action">
+                  {id === 'claude' ? (
+                    <Icon name="claude" />
+                  ) : (
+                    <image
+                      source={id === 'codex' ? codex : antigravity}
+                      style={{ width: 16, height: 16 }}
+                      resizeMode="contain"
+                      alt=""
+                    />
+                  )}
+                  <text className="flex-1 leading-[20px]">{name}</text>
+                  {state === 'configured' ? (
+                    <Icon name="Done" />
+                  ) : !state || state === 'installing' ? (
+                    <spinner size={14} />
+                  ) : state !== 'available' ? (
+                    <text className="text-xs text-pending">
+                      {state === 'conflict' ? 'Existing' : state === 'error' ? 'Retry' : 'No CLI'}
+                    </text>
+                  ) : null}
+                </view>
+              </pressable>
+            )
+          })}
+        </view>
+      </view>
+    </view>
+  )
+}
+
+export function Settings({ account, change, close }: Props) {
+  const [menu, open] = useState<Menu>()
+  const [error, report] = useState('')
+  const panel = useRef<ViewRef>(null)
+  const skillButton = useRef<ViewRef>(null)
+  const mcpButton = useRef<ViewRef>(null)
+  const { width, height } = useWindowDimensions()
+  useEffect(() => open(undefined), [width, height])
+  function show(kind: Kind) {
+    report('')
+    const button = kind === 'skill' ? skillButton : mcpButton
+    button.current?.measureInWindow((x, y, w, h) =>
+      panel.current?.measureInWindow((px, py, pw, ph) => {
+        const size = 196
+        const above = y - py - size
+        open({
+          kind,
+          left: Math.max(4, x + w - px - 234),
+          top: Math.max(4, above > 0 ? above : Math.min(y + h - py + 4, ph - size)),
+        })
+      }),
+    )
+  }
+  return (
+    <view ref={panel} className="flex-1 min-h-0 bg-white">
       <view className="bar flex-row items-center gap-2 shrink-0">
         <Icon name="settings" />
         <text className="font-medium flex-1">Settings</text>
@@ -69,55 +176,39 @@ export function Settings({ account, change, close }: Props) {
           </view>
           {!ios && (
             <view className="gap-3">
-              <text className="text-[16px] font-semibold">Agent integrations</text>
-              <view className="surface">
-                {['MCP server', 'Codex skill'].map((title, i) => (
-                  <view
-                    key={title}
-                    className={
-                      'gap-3 p-4 ' +
-                      (i ? 'sectionDivider ' : '') +
-                      (narrow ? 'items-start' : 'flex-row items-center')
-                    }
-                  >
-                    <view className={'flex-row gap-3 ' + (narrow ? 'w-full' : 'flex-1 min-w-0')}>
-                      <view className="settingIcon">
-                        <Icon name={i ? 'terminal' : 'plug'} />
-                      </view>
-                      <view className="gap-1 flex-1 min-w-0">
-                        <text className="font-medium text-sm">{title}</text>
+              <text className="text-[16px] font-semibold">Skills &amp; MCP</text>
+              <view className="surface px-4">
+                {(['skill', 'mcp'] as const).map((kind) => {
+                  const skill = kind === 'skill'
+                  return (
+                    <view
+                      key={kind}
+                      className={'flex-row items-center py-3.5 gap-3 ' + (skill ? '' : 'sectionDivider')}
+                    >
+                      <view className="flex-1 min-w-0 gap-1">
+                        <text className="font-medium leading-[20px]">
+                          {skill ? 'Bakery skill' : 'Bakery MCP server'}
+                        </text>
                         <text className="text-xs text-muted leading-[18px]">
-                          {!i
-                            ? 'Connect your MCP client to Bakery’s local server.'
-                            : skill === 'new'
-                              ? 'Start a new Codex session to use bakery-swarm.'
-                              : 'Plan parallel GitHub work with bakery-swarm.'}
+                          {skill
+                            ? 'Teach agents to plan parallel work and verify each handoff.'
+                            : 'Connect an agent to issues, pull requests and reservations with bakery mcp.'}
                         </text>
                       </view>
-                    </view>
-                    {!i ? (
-                      <Action icon={copied ? 'check' : 'copy'} on={configure} outlined>
-                        {copied ? 'Copied' : 'Copy MCP config'}
-                      </Action>
-                    ) : installed ? (
-                      <view className="flex-row gap-1.5 items-center px-2">
-                        <Icon name="Done" />
-                        <text className="text-xs font-medium text-success">Installed</text>
+                      <view ref={skill ? skillButton : mcpButton} className="bg-chosen rounded-lg">
+                        <Action label={skill ? 'Install skill' : 'Setup MCP'} on={() => show(kind)}>
+                          {skill ? 'Add' : 'Set up'}
+                        </Action>
                       </view>
-                    ) : skill === 'available' ? (
-                      <Action on={install} outlined>
-                        Install Codex skill
-                      </Action>
-                    ) : (
-                      <spinner size={16} />
-                    )}
-                  </view>
-                ))}
+                    </view>
+                  )
+                })}
               </view>
             </view>
           )}
         </view>
       </scroll-view>
+      {menu && <InstallMenu menu={menu} dismiss={() => open(undefined)} report={report} />}
       <Alert message={error} dismiss={() => report('')} />
     </view>
   )

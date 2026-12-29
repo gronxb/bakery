@@ -60,3 +60,21 @@ test('conflict before delivery never writes', async () => {
   assert.equal(await db.deliver(key, { get: async () => ({ ...original, revision: 'b' }) }), 'conflict')
   assert.ok(db.pending(key))
 })
+
+test('incremental sync preserves untouched rows, rejects late deltas and reconciles transfers', () => {
+  const db = new Store(':memory:')
+  const list = 'owner/repo/issues'
+  const one = { ...original, number: 1 }
+  const two = { ...one, number: 2 }
+  db.remember(list, 1, [one])
+  assert.deepEqual(db.cached(list).data, [one])
+  db.applyIssues(list, 2, [one, two])
+  const changed = { ...one, title: 'Updated' }
+  db.applyIssues(list, 4, [changed], 2)
+  db.applyIssues(list, 3, [one], 2)
+  assert.deepEqual(db.cached(list).data, [changed, two])
+  db.applyIssues(list, 5, [changed])
+  assert.throws(() => db.applyIssues(list, 6, [two], 2), /changed/)
+  assert.deepEqual(db.cached(list).data, [changed])
+  db.db.close()
+})

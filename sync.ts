@@ -21,6 +21,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS cache (
         key TEXT PRIMARY KEY, started INTEGER, synced INTEGER, data TEXT
       );
+      CREATE TABLE IF NOT EXISTS issue_rows (
+        key TEXT, number INTEGER, data TEXT, PRIMARY KEY(key,number)
+      );
       CREATE TABLE IF NOT EXISTS outbox (
         key TEXT PRIMARY KEY, base TEXT, version TEXT, patch TEXT
       );
@@ -28,7 +31,34 @@ export class Store {
   }
   cached(key) {
     const row = this.db.prepare('SELECT * FROM cache WHERE key=?').get(key)
-    return row && { data: JSON.parse(String(row.data)), synced: row.synced }
+    if (!row) return
+    const data = JSON.parse(String(row.data))
+    if (key.endsWith('/issues') && data.full) {
+      const rows = this.db.prepare('SELECT data FROM issue_rows WHERE key=? ORDER BY number').all(key)
+      return { data: rows.map((r) => JSON.parse(String(r.data))), full: data.full, synced: row.synced }
+    }
+    return { data, synced: row.synced }
+  }
+  applyIssues(key: string, started: number, rows: { number: number }[], full?: number) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const prior = this.db.prepare('SELECT started, data FROM cache WHERE key=?').get(key)
+      if (prior && Number(prior.started) >= started) {
+        this.db.exec('ROLLBACK')
+        return
+      }
+      if (full && (!prior || JSON.parse(String(prior.data)).full !== full))
+        throw Error('Issue snapshot changed. Refresh.')
+      if (!full) this.db.prepare('DELETE FROM issue_rows WHERE key=?').run(key)
+      const write = this.db.prepare(`INSERT INTO issue_rows VALUES(?,?,?)
+        ON CONFLICT(key,number) DO UPDATE SET data=excluded.data WHERE data<>excluded.data`)
+      for (const row of rows) write.run(key, row.number, JSON.stringify(row))
+      this.remember(key, started, { full: full ?? started })
+      this.db.exec('COMMIT')
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
   }
   remember(key, started, data) {
     this.db

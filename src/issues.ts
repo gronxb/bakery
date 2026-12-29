@@ -85,3 +85,10 @@ export function mergePatch(row, prior, input) {
   for (const field of Object.keys(patch)) if (patch[field] === row[field]) delete patch[field]
   return patch
 }
+
+// Re-read the boundary second. GitHub can update several issues at the same timestamp.
+export function changedSince(snapshot: { data: Ticket[]; full?: number }, now: number) {
+  if (!snapshot?.full || now < snapshot.full || now - snapshot.full >= 6 * 3600000) return
+  const latest = snapshot.data.reduce((max, row) => Math.max(max, Date.parse(row.revision)), 0)
+  if (latest > 0) return new Date(latest - 1000).toISOString()
+}

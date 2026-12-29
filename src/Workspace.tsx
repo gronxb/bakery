@@ -122,6 +122,9 @@ export function Sidebar({ repo, pick, group, change, rows, sync, settings, openS
           <Action icon="stack" active={group === 'Queue'} on={() => change('Queue')}>
             Agent queue
           </Action>
+          <Action icon="pull" active={group === 'Pull requests'} on={() => change('Pull requests')}>
+            Pull requests
+          </Action>
           <text className="caption">Issues</text>
           {['Open', 'Active', 'Closed'].map((g, index) => (
             <pressable key={g} onPress={() => change(g)}>
@@ -137,11 +140,13 @@ export function Sidebar({ repo, pick, group, change, rows, sync, settings, openS
         </>
       )}
       <view className="flex-1 min-h-0 min-w-0" />
+      <view className="h-7 pl-2 justify-center shrink-0">
+        {sync && <spinner size={15} color="#70727d" accessibilityLabel="Syncing" />}
+      </view>
       <pressable accessibilityLabel="Settings" onPress={openSettings}>
         <view className={'flex-row items-center gap-2 action ' + (settings ? 'bg-chosen' : '')}>
           <Icon name="settings" />
           <text className="flex-1 font-medium">Settings</text>
-          {sync && <spinner size={15} color="#70727d" accessibilityLabel="Syncing" />}
         </view>
       </pressable>
     </view>

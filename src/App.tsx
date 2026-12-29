@@ -10,6 +10,7 @@ import { AppState } from '@bake-native/core'
 import { Welcome } from './Welcome'
 import { Settings } from './Settings'
 import { ios, auth, mobileRequest, openLink, desktopRequest } from './mobile'
+import { readTimeout } from './readTimeout'
 import './styles.css'
 
 const Row = memo(function Row({ item, select, selected, compact }: {item: Ticket; select: (item: Ticket) => void; selected?: boolean; compact: boolean}) {
@@ -146,6 +147,7 @@ function Board({ account, change }) {
   const [repo, setRepo] = useState('')
   const [input, type] = useState('')
   const [group, filter] = useState('Open')
+  const [queueTab, setQueueTab] = useState('Next')
   const [term, edit] = useState('')
   const [submitted, submit] = useState('')
   const [rows, setRows] = useState<Ticket[]>([])
@@ -153,14 +155,21 @@ function Board({ account, change }) {
   const [limit, more] = useState(50)
   const [message, status] = useState('')
   const sequence = useRef(0)
-  const [pending, count] = useState(0)
+  const [active, setActive] = useState<number | null>(null)
+  const pending = active === sequence.current
+  const syncing = useRef<number | null>(null)
   const refreshNow = useRef(null)
   const sync = useCallback(async (url) => {
-    count((n) => n + 1)
+    const id = sequence.current
+    syncing.current = id
+    setActive(id)
     try {
-      return await request(url)
+      return await readTimeout(request(url))
     } finally {
-      count((n) => n - 1)
+      if (syncing.current === id) {
+        syncing.current = null
+        setActive(null)
+      }
     }
   }, [request])
   const load = useCallback(async (path, done, force = false) => {
@@ -169,7 +178,7 @@ function Board({ account, change }) {
     const url = path + (path.includes('?') ? '&' : '?') + 'mode='
     let cached
     try {
-      cached = await request(url + 'cache')
+      cached = await sync(url + 'cache')
       if (id !== sequence.current) return
       if (cached) done(cached.data, cached.initial)
       if (id !== sequence.current) return
@@ -182,7 +191,7 @@ function Board({ account, change }) {
       if (id !== sequence.current) return
       status((cached ? 'Showing saved data · ' : '') + e.message)
     }
-  }, [request, sync])
+  }, [sync])
   function list(next, tab, q = '') {
     submit(q)
     pick(!next)
@@ -208,11 +217,11 @@ function Board({ account, change }) {
     list('', 'Open')
   }, [])
   useEffect(() => {
-    if (!repo || picking || group === 'Queue') return
+    if (!repo || picking || settings || group === 'Queue') return
     let running = false,
       closed = false
     async function refresh() {
-      if (running || closed || AppState.currentState === 'background') return
+      if (running || closed || syncing.current === sequence.current || AppState.currentState === 'background') return
       const id = sequence.current
       running = true
       try {
@@ -235,8 +244,13 @@ function Board({ account, change }) {
       }
     }
     refreshNow.current = refresh
+    let background = AppState.currentState === 'background'
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active') refresh()
+      if (state === 'background') background = true
+      if (state === 'active' && background) {
+        background = false
+        refresh()
+      }
     })
     const timer = setInterval(refresh, 300000)
     return () => {
@@ -245,7 +259,7 @@ function Board({ account, change }) {
       subscription.remove()
       clearInterval(timer)
     }
-  }, [repo, picking, submitted, item?.url, group])
+  }, [repo, picking, settings, submitted, item?.url, group])
   const select = useCallback((i) => {
     show((current) => i.url && current?.url === i.url ? current : i)
     load('get?repo=' + encodeURIComponent(i.repo) + '&number=' + i.number, show)
@@ -273,6 +287,15 @@ function Board({ account, change }) {
   function changeGroup(g) {
     showSettings(false)
     edit('')
+    if (g === 'Queue' || g === 'Pull requests') {
+      sequence.current++
+      status('')
+      show(null)
+      pick(false)
+      filter('Queue')
+      setQueueTab(g === 'Queue' ? 'Next' : g)
+      return
+    }
     if (group === 'Search' || message || picking || group === 'Queue') return list(repo, g)
     sequence.current++
     show(null)
@@ -282,7 +305,7 @@ function Board({ account, change }) {
   const visible = group === 'Search' ? rows : rows.filter((i) => i.group === group)
   const {width} = useWindowDimensions()
   const compact = ios || width < 760
-  const indicator = pending > 0 && compact && (
+  const indicator = pending && compact && (
     <view className="absolute left-[18px] bottom-[18px]">
       <spinner size={16} color="#70727d" accessibilityLabel="Syncing" />
     </view>
@@ -320,9 +343,9 @@ function Board({ account, change }) {
             pick(true)
             if (account.id) load('repos', setRepos, true)
           }}
-          group={settings || picking ? '' : group}
+          group={settings || picking ? '' : group === 'Queue' && queueTab === 'Pull requests' ? queueTab : group}
           rows={rows}
-          sync={pending > 0}
+          sync={pending}
           change={changeGroup}
         />
       )}
@@ -393,7 +416,7 @@ function Board({ account, change }) {
             account={account}
             current={repo}
             settings={compact ? () => showSettings(true) : null}
-            loading={pending > 0}
+            loading={pending}
             input={input}
             type={type}
             repos={repos}
@@ -402,7 +425,7 @@ function Board({ account, change }) {
           />
         ) : (
           <view className="flex-1 min-h-0 min-w-0 flex-row">
-            {group === 'Queue' ? <Queue key={repo} repo={repo} account={account} select={select}/> :
+            {group === 'Queue' ? <Queue visible={!settings && !picking} key={repo} repo={repo} account={account} select={select} tab={queueTab} switchTab={setQueueTab}/> :
             <scroll-view key={group + repo} className="flex-1 min-h-0 min-w-0">
               {['In Progress', 'Review', 'Blocked', 'Todo', 'Backlog', 'Done'].map((stage) => {
                 const items = visible.filter((i) => i.stage === stage)

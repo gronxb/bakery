@@ -5,13 +5,16 @@ import { auth, api, createLabel } from './auth.ts'
 import { repository, publicGet } from './github.ts'
 import type { Ticket } from './src/issues.ts'
 import { row } from './src/mobileData.ts'
+import { inspections, type Inspection } from './inspection.ts'
 import { frame } from './swarm.ts'
 import { database } from './engine.ts'
 import { dataDir } from './paths.ts'
-import { plan, reservations } from './queue.ts'
-import { overview, gate } from './delivery.ts'
+import { plan, reservations, pullLinks, validClaim } from './queue.ts'
+import { overview, gate, openPulls } from './delivery.ts'
 import { coordinatorLabel } from './setup.ts'
 import { ensureLabels, designated } from './labels.ts'
+
+export const previewLimit = 16
 
 type Args = {
   repo: string
@@ -26,6 +29,10 @@ type Args = {
   fence?: string
   apply?: boolean
   stopped?: boolean
+  head?: string
+  base?: string
+  outcome?: 'inspected' | 'blocked' | 'released'
+  evidence?: string
 }
 let db: DatabaseSync
 function coordinator(repo: string) {
@@ -82,8 +89,9 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
       throw Error('Assignment requires sign-in and BAKERY_ASSIGN_REPO.')
     const label = await get(root + '/labels/' + encodeURIComponent(name))
     if (label.name.toLowerCase() !== name) throw Error('Create the capability label first.')
-    const result = await createLabel(id, path + '/labels', { labels: [label.name] })
-    if (!result.some((l) => l.name === label.name))
+    await createLabel(id, path + '/labels', { labels: [label.name] })
+    const current = (await get(path)).labels.filter((l) => l.name.toLowerCase().startsWith('bakery:assign:'))
+    if (current.length !== 1 || current[0].name.toLowerCase() !== name)
       throw Error('Assignment not confirmed. Refresh the issue.')
     return { intent: args.capability, number: args.number, dispatched: false }
   }
@@ -99,7 +107,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     try {
       if (configured && (await designated(repo, get, coordinatorLabel()))) local = configured
       const rows = await liveIssues(root, get)
-      const delivery = await overview(get, repo)
+      const delivery = await overview(get, repo, id ? repository(repo, id) : undefined)
       snapshot = { rows, delivery }
     } catch (error) {
       if ((await auth('status')).id !== id) throw Error('Account changed')
@@ -131,17 +139,33 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
       snapshot.rows,
       local?.list() ?? [],
       args.limit ?? 8,
+      local ? inspections(db, repo).list() : [],
     )
   }
   if (action === 'next' || action === 'swarm') {
     const board = await loadBoard()
     return action === 'next' ? board : frame(board, args.limit ?? 6)
   }
+  const releasingPull = action === 'finish_pull' && args.outcome === 'released'
   local =
-    configured && (action === 'release' || (await designated(repo, get, coordinatorLabel())))
+    configured && (action === 'release' || releasingPull || (await designated(repo, get, coordinatorLabel())))
       ? configured
       : null
   if (!local) throw Error('Use the designated BAKERY_COORDINATOR for this repository.')
+  if (action === 'claim_pull' || action === 'finish_pull') {
+    const ledger = inspections(db, repo)
+    const { number, fence, outcome, evidence, owner, requestId, head, base } = args
+    if (action === 'finish_pull' && !args.stopped) throw Error('Confirm the worker has stopped.')
+    if (releasingPull)
+      return ledger.finish({ number, fence, owner, requestId, stopped: true, outcome, evidence })
+    if (!id) throw Error('Sign in to verify the pull request.')
+    const pr = await get(root + '/pulls/' + number)
+    if (pr.state !== 'open' || pr.number !== number || (await auth('status')).id !== id)
+      throw Error('PR or account changed. Reconcile before continuing.')
+    const live = { number, head: pr.head.sha, base: pr.base.sha }
+    if (action === 'claim_pull') return ledger.claim({ number, head, base, owner, requestId }, live)
+    return ledger.finish({ number, fence, stopped: true, outcome, evidence }, live)
+  }
   if (action === 'release') {
     if (!args.stopped) throw Error('Confirm the worker has stopped.')
     return local.finish(args.number, args.fence, true)
@@ -177,6 +201,10 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     timeline.some((event) => event.source?.issue?.pull_request && event.source.issue.state !== 'closed')
   )
     throw Error('Review linked pull requests or incomplete history before claiming.')
+  if (!id) throw Error('Sign in to verify pull request links before claiming.')
+  const pulls = await openPulls(get, repo, repository(repo, id))
+  if (pulls.truncated) throw Error('Incomplete PR links. Reconcile before claiming.')
+  const linked = pullLinks(pulls.rows)
   rows[index] = live
   if ((await auth('status')).id !== id) throw Error('Account changed')
   if (!(await designated(repo, get, coordinatorLabel()))) throw Error('Coordinator changed')
@@ -184,12 +212,12 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     const own = claims.find((c) => c.number === args.number && c.fence === args.fence)
     if (!own || own.revision !== args.revision)
       throw Error('Reservation conflicted. Stop work and reconcile.')
-    return local.finish(args.number, args.fence, false, rows)
+    return local.finish(args.number, args.fence, false, rows, linked)
   }
   if (action !== 'claim') throw Error('Unknown operation')
   return {
     authority,
-    ...local.claim(rows, args.number, args.owner, args.requestId, args.revision, args.scope),
+    ...local.claim(rows, args.number, args.owner, args.requestId, args.revision, args.scope, linked),
   }
 }
 
@@ -217,8 +245,29 @@ export function dashboard(
   rows: Ticket[],
   claims: ReturnType<ReturnType<typeof reservations>['list']>,
   limit: number,
+  records: Inspection[] = [],
 ) {
-  const { ready, held: waiting } = plan(rows, claims, limit)
+  const pulls = delivery.pulls.map((p) => {
+    const inspection = records.find(
+      (r) =>
+        r.number === p.number &&
+        (r.outcome === 'active' || (r.head === p.head && r.base === p.base && r.expires > Date.now())),
+    )
+    if (!inspection) return { ...p, inspection: null }
+    const nextAction =
+      inspection.outcome === 'active'
+        ? inspection.expires <= Date.now() || p.head !== inspection.head || p.base !== inspection.base
+          ? 'Reconcile owner'
+          : 'In review'
+        : inspection.outcome === 'blocked'
+          ? 'Resolve blocker'
+          : 'Check evidence'
+    return { ...p, inspection, nextAction }
+  })
+  const linked = pullLinks(delivery.pulls)
+  const { ready, held: waiting } = plan(rows, claims, delivery.truncated ? 0 : limit, linked)
+  if (delivery.truncated)
+    for (const item of waiting) if (item.reason === 'capacity') item.reason = 'verify_pr_links'
   const byNumber = new Map(rows.map((r) => [r.number, r]))
   const held = waiting.map((wait) => ({ ...byNumber.get(wait.number), ...wait }))
 
@@ -228,7 +277,14 @@ export function dashboard(
       ? 'restore_main_ci'
       : main !== 'passed'
         ? 'inspect_main_ci'
-        : delivery.pulls.some((p) => !p.draft)
+        : pulls.some(
+              (p) =>
+                !p.inspection &&
+                (!p.draft ||
+                  p.blocker ||
+                  ['FAILURE', 'ERROR'].includes(p.ci) ||
+                  p.review === 'CHANGES_REQUESTED'),
+            )
           ? 'inspect_pull_gates'
           : ready.length
             ? 'claim_scoped_work'
@@ -242,18 +298,12 @@ export function dashboard(
     canApprove: false,
     canMerge: false,
     ...delivery,
+    pulls,
     ready,
     held,
-    reservations: claims.map(({ fence, ...c }) => ({
-      ...c,
-      conflicted: !rows.some(
-        (r) =>
-          r.number === c.number &&
-          r.revision === c.revision &&
-          r.workflow === 'ready' &&
-          r.group === 'Open' &&
-          !r.owners.length,
-      ),
-    })),
+    reservations: claims.map((claim) => {
+      const { fence, ...visible } = claim
+      return { ...visible, conflicted: delivery.truncated || !validClaim(rows, claim, claims, linked) }
+    }),
   }
 }

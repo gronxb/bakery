@@ -1,4 +1,4 @@
-import { ticket, search, overlay, mergePatch } from './issues.ts'
+import { ticket, search, overlay, mergePatch, changedSince } from './issues.ts'
 import { forViewer } from '../markdown.ts'
 
 export async function installedRepos(get) {
@@ -43,13 +43,13 @@ function graphRow(i) {
     subIssues: { totalCount: i.sub_issues_summary?.total || 0 },
   }
 }
-export async function pull(repo, number, get, signedIn) {
+export async function pull(repo, number, get, signedIn, since?:string) {
   if (!number) {
     const rows = []
     if (signedIn) {
       for (let page = 1; ; page++) {
         const entries = await get(
-          'repos/' + repo + '/issues?state=all&sort=created&direction=asc&per_page=100&page=' + page,
+          'repos/' + repo + '/issues?state=all&sort=created&direction=asc&per_page=100&page=' + page + (since ? '&since=' + encodeURIComponent(since) : ''),
         )
         rows.push(...entries.filter((i) => !i.pull_request).map(row))
         if (entries.length < 100) break
@@ -125,9 +125,17 @@ export async function readMobile(storage, account, get, path, body = undefined) 
     snapshot = JSON.parse(text)
   } else {
     const started = Date.now()
-    const data = await pull(repo, args.number, get, !!account)
-    snapshot = { data, synced: started }
-    await db.write(key, JSON.stringify(snapshot))
+    const previous = account && !args.number ? JSON.parse(await db.read(key) || 'null') : null
+    const since = changedSince(previous, started)
+    const changes = await pull(repo, args.number, get, !!account, since)
+    if (since && Array.isArray(changes)) {
+      const rows = new Map<number, ReturnType<typeof row>>(previous.data.map(i=>[i.number,i]))
+      for (const row of changes) rows.set(row.number,row)
+      snapshot = { data: [...rows.values()].sort((a,b)=>a.number-b.number), synced: started, full: previous.full }
+    } else snapshot = { data: changes, synced: started, full: started }
+    const current = JSON.parse(await db.read(key) || 'null')
+    if (current && current.synced > started) snapshot = current
+    else await db.write(key, JSON.stringify(snapshot))
     if (!account) {
       const recent = JSON.parse((await db.read('recent')) || '[]')
       await db.write('recent', JSON.stringify([repo, ...recent.filter((r) => r !== repo)]))

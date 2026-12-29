@@ -6,7 +6,19 @@ type Live = Extract<Dashboard, { stale: false }>
 type Issue = Pick<Ticket, 'number' | 'url' | 'revision'>
 type Brief = { base: string; done: string } & (
   | { kind: 'inspect_main'; readOnly: true; branch: string; checks: Live['main']['problems'] }
-  | { kind: 'inspect_pull'; readOnly: true; number: number; url: string; head: string }
+  | {
+      kind: 'inspect_pull'
+      claimRequired: boolean
+      readOnly: true
+      number: number
+      url: string
+      head: string
+      target: string
+      dependsOn: number[]
+      issues: number[]
+      nextAction: string
+      failedChecks: string[]
+    }
   | (Issue & { kind: 'triage'; readOnly: true })
   | (Issue & {
       kind: 'candidate'
@@ -37,9 +49,31 @@ export function frame(board: Dashboard, limit: number) {
       checks: main.problems,
       done: 'Identify the blocking check, owner and next action. No reruns.',
     })
+  const inspections: Brief[] = []
+  for (const p of pulls.filter(
+    (p) =>
+      !p.inspection &&
+      (!p.draft || p.blocker || p.review === 'CHANGES_REQUESTED' || ['FAILURE', 'ERROR'].includes(p.ci)),
+  ))
+    inspections.push({
+      kind: 'inspect_pull',
+      claimRequired: board.authority === 'local-coordinator-only',
+      readOnly: true,
+      number: p.number,
+      url: p.url,
+      head: p.head,
+      base: p.base,
+      target: p.target,
+      dependsOn: p.dependsOn,
+      issues: p.issues,
+      nextAction: p.nextAction,
+      failedChecks: p.failedChecks,
+      done: 'Call bakery_gate for this PR. Check the target branch and confirm both SHAs and report blockers. No approval or merge.',
+    })
+  const work: Brief[] = []
   if (board.authority === 'local-coordinator-only') {
     for (const r of ready)
-      briefs.push({
+      work.push({
         kind: 'candidate',
         number: r.number,
         url: r.url,
@@ -52,22 +86,12 @@ export function frame(board: Dashboard, limit: number) {
         done: 'Claim before any work. Verify the issue acceptance criteria and report evidence for the exact commit.',
       })
   }
-  for (const p of pulls.filter((p) => !p.draft))
-    briefs.push({
-      kind: 'inspect_pull',
-      readOnly: true,
-      number: p.number,
-      url: p.url,
-      head: p.head,
-      base: main.sha,
-      done: 'Call bakery_gate for this PR. Confirm both SHAs and report blockers. No approval or merge.',
-    })
   if (board.authority !== 'local-coordinator-only' || !ready.length) {
     for (const r of [
       ...ready,
       ...held.filter((h) => h.reason === 'triage' || h.reason === 'declare_scope'),
     ]) {
-      briefs.push({
+      work.push({
         kind: 'triage',
         readOnly: true,
         number: r.number,
@@ -77,6 +101,10 @@ export function frame(board: Dashboard, limit: number) {
         done: 'Inspect the GitHub issue and propose independent scope, dependencies and acceptance evidence. Do not edit.',
       })
     }
+  }
+  for (let i = 0; i < Math.max(inspections.length, work.length); i++) {
+    if (inspections[i]) briefs.push(inspections[i])
+    if (work[i]) briefs.push(work[i])
   }
   return {
     ...common,

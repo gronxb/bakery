@@ -102,3 +102,32 @@ test('a slow sub-issue response does not delay the comment request or expose par
   assert.equal(data.items[0].number, 8)
   assert.equal(data.comments.length, 1)
 })
+
+test('a visible list refresh includes boundary edits and keeps unchanged issues offline', async () => {
+  const db = device()
+  const url = 'search?repo=' + repo + '&mode=refresh'
+  const updated_at = '2026-12-20T01:00:00Z'
+  await readMobile(
+    db,
+    '42',
+    async () => [
+      { ...issue, updated_at },
+      { ...issue, updated_at, number: 8 },
+    ],
+    url,
+  )
+  const result = await readMobile(
+    db,
+    '42',
+    async (path) => {
+      assert.match(decodeURIComponent(path), /since=2026-12-20T00:59:59/)
+      return [{ ...issue, updated_at, title: 'Same second' }]
+    },
+    url,
+  )
+  assert.deepEqual(
+    result.data.map((i) => i.title),
+    ['Same second', issue.title],
+  )
+  assert.equal((await readMobile(db, '42', null, url.replace('refresh', 'cache'))).data.length, 2)
+})

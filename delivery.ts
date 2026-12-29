@@ -8,7 +8,7 @@ type Pull = {
   html_url: string
   merged: boolean
   state: string
-  head: { sha: string }
+  head: { sha: string; ref: string; repo?: { full_name: string } }
   base: { ref: string; sha: string }
   merge_commit_sha: string
   labels: { name: string }[]
@@ -47,28 +47,153 @@ export async function checks(get: Get, root: string, sha: string) {
   return { sha, state, problems, count: items.length }
 }
 
-export async function overview(get: Get, repo: string) {
+type PullSummary = {
+  number: number
+  title: string
+  url: string
+  author: string
+  draft: boolean
+  head: string
+  base: string
+  target: string
+  source: string | null
+  labels: string[]
+  issues: number[]
+  ci: string
+  review: string
+  failedChecks: string[]
+}
+
+export function orderPulls(pulls: PullSummary[], branch: string) {
+  const parents = new Set(pulls.map((p) => p.target).filter((b) => b !== branch))
+  const ranked = pulls.map((p) => {
+    const dependsOn =
+      p.target === branch
+        ? []
+        : pulls.filter((q) => q.source === p.target && q.number !== p.number).map((q) => q.number)
+    const blocker = parents.has(p.source)
+    const failed = ['FAILURE', 'ERROR'].includes(p.ci)
+    const changes = p.review === 'CHANGES_REQUESTED'
+    const nextAction = failed
+      ? 'Inspect checks'
+      : changes
+        ? 'Address feedback'
+        : p.draft
+          ? 'Finish draft'
+          : dependsOn.length
+            ? 'Check parent #' + dependsOn.join(', #')
+            : p.target !== branch
+              ? 'Verify target'
+              : p.ci === 'PENDING' || p.ci === 'EXPECTED'
+                ? 'Track checks'
+                : p.ci !== 'SUCCESS'
+                  ? 'Check CI evidence'
+                  : p.review === 'APPROVED'
+                    ? 'Verify integration'
+                    : 'Review changes'
+    return {
+      ...p,
+      dependsOn,
+      blocker,
+      nextAction,
+      rank: blocker ? 0 : p.draft || dependsOn.length ? 3 : failed || changes ? 1 : 2,
+    }
+  })
+  return ranked.sort((a, b) => a.rank - b.rank || b.number - a.number).map(({ rank, ...p }) => p)
+}
+
+export async function openPulls(
+  get: Get,
+  repo: string,
+  query?: (fields: string, cursor?: string) => Promise<any>,
+) {
+  const pulls = new Map<number, PullSummary>()
+  let cursor: string | undefined
+  let truncated = false
+  for (let page = 1; ; page++) {
+    if (!query) {
+      const batch: Pull[] = await get('repos/' + repo + '/pulls?state=open&per_page=100&page=' + page)
+      if (batch.length) truncated = true
+      for (const p of batch)
+        pulls.set(p.number, {
+          number: p.number,
+          title: p.title,
+          url: p.html_url,
+          author: p.user?.login,
+          draft: p.draft,
+          head: p.head.sha,
+          base: p.base.sha,
+          target: p.base.ref,
+          source: p.head.repo?.full_name.toLowerCase() === repo.toLowerCase() ? p.head.ref : null,
+          labels: p.labels.map((l) => l.name),
+          issues: [],
+          failedChecks: [],
+          ci: 'UNKNOWN',
+          review: 'UNKNOWN',
+        })
+      if (batch.length < 100) break
+      continue
+    }
+    const { pullRequests } = await query(
+      `pullRequests(first:50,states:OPEN${cursor ? ',after:$cursor' : ''}){
+      pageInfo{hasNextPage endCursor} nodes{
+        number title url author{login} isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository
+        labels(first:100){nodes{name}} reviewDecision
+        closingIssuesReferences(first:50){pageInfo{hasNextPage} nodes{number repository{nameWithOwner}}}
+        commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(last:30){
+          nodes{... on CheckRun{name conclusion} ... on StatusContext{context state}}
+        }}}}}
+      }}`,
+      cursor,
+    )
+    for (const p of pullRequests.nodes) {
+      const commit = p.commits.nodes[0]?.commit
+      if (p.closingIssuesReferences.pageInfo.hasNextPage) truncated = true
+      pulls.set(p.number, {
+        number: p.number,
+        title: p.title,
+        url: p.url,
+        author: p.author?.login,
+        draft: p.isDraft,
+        head: p.headRefOid,
+        base: p.baseRefOid,
+        target: p.baseRefName,
+        source: p.isCrossRepository ? null : p.headRefName,
+        labels: p.labels.nodes.map((l) => l.name),
+        issues: p.closingIssuesReferences.nodes
+          .filter((i) => i.repository.nameWithOwner.toLowerCase() === repo.toLowerCase())
+          .map((i) => i.number),
+        ci: commit?.oid === p.headRefOid ? (commit?.statusCheckRollup?.state ?? 'UNKNOWN') : 'UNKNOWN',
+        failedChecks:
+          commit?.oid === p.headRefOid
+            ? (commit?.statusCheckRollup?.contexts.nodes
+                .filter((c) =>
+                  ['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(
+                    c.conclusion ?? c.state,
+                  ),
+                )
+                .map((c) => c.name ?? c.context) ?? [])
+            : [],
+        review: p.reviewDecision ?? 'UNKNOWN',
+      })
+    }
+    if (!pullRequests.pageInfo.hasNextPage) break
+    if (!pullRequests.pageInfo.endCursor || cursor === pullRequests.pageInfo.endCursor)
+      throw Error('Refresh pull requests.')
+    cursor = pullRequests.pageInfo.endCursor
+  }
+  return { rows: [...pulls.values()], truncated }
+}
+
+export async function overview(get: Get, repo: string, query?: Parameters<typeof openPulls>[2]) {
   const root = 'repos/' + repo
   const { default_branch: branch } = await get(root)
   const [base, pulls] = await Promise.all([
     get(root + '/branches/' + encodeURIComponent(branch)),
-    get(root + '/pulls?state=open&base=' + encodeURIComponent(branch) + '&per_page=100'),
+    openPulls(get, repo, query),
   ])
   const main = await checks(get, root, base.commit.sha)
-  return {
-    branch,
-    main,
-    truncated: pulls.length === 100,
-    pulls: (pulls as Pull[]).map((p) => ({
-      number: p.number,
-      title: p.title,
-      url: p.html_url,
-      author: p.user.login,
-      draft: p.draft,
-      head: p.head.sha,
-      labels: p.labels.map((l) => l.name),
-    })),
-  }
+  return { branch, main, truncated: pulls.truncated, pulls: orderPulls(pulls.rows, branch) }
 }
 
 export async function gate(get: Get, repo: string, number: number) {
@@ -77,6 +202,7 @@ export async function gate(get: Get, repo: string, number: number) {
   const [meta, pr]: [{ default_branch: string }, Pull] = await Promise.all([get(root), get(path)])
   const ref = root + '/branches/' + encodeURIComponent(meta.default_branch)
   const base = (await get(ref)).commit.sha
+  const target = { branch: pr.base.ref, sha: pr.base.sha }
   const [main, head, reviews] = await Promise.all([
     checks(get, root, base),
     checks(get, root, pr.head.sha),
@@ -111,6 +237,8 @@ export async function gate(get: Get, repo: string, number: number) {
     now.head.sha !== head.sha ||
     branch.commit.sha !== base ||
     now.base.ref !== pr.base.ref ||
+    now.base.sha !== target.sha ||
+    (target.branch === meta.default_branch && !!target.sha && target.sha !== base) ||
     now.state !== pr.state ||
     now.draft !== pr.draft ||
     now.merged !== pr.merged
@@ -141,6 +269,7 @@ export async function gate(get: Get, repo: string, number: number) {
                     : 'verify_integration_on_current_base'
   return {
     number,
+    target,
     main,
     head,
     review,

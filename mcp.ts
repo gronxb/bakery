@@ -27,9 +27,17 @@ function tool(action, description, inputSchema, workflow = false) {
       description,
       inputSchema,
       annotations: {
-        readOnlyHint: !['update', 'set_priority', 'claim', 'renew', 'release', 'labels', 'assign'].includes(
-          action,
-        ),
+        readOnlyHint: ![
+          'claim_pull',
+          'finish_pull',
+          'update',
+          'set_priority',
+          'claim',
+          'renew',
+          'release',
+          'labels',
+          'assign',
+        ].includes(action),
       },
     },
     async (args) => {
@@ -113,6 +121,34 @@ tool(
       .regex(/^[a-z][a-z0-9-]{0,29}$/)
       .default('verification'),
     apply: z.boolean().default(false),
+  },
+  true,
+)
+tool(
+  'claim_pull',
+  'Reserve one read-only PR inspection on the designated coordinator. Match live head and target SHAs. Retry with the same requestId.',
+  {
+    repo,
+    number,
+    head: z.string().min(1),
+    base: z.string().min(1),
+    owner: z.string().trim().min(1).max(100),
+    requestId: z.string().uuid(),
+  },
+  true,
+)
+tool(
+  'finish_pull',
+  'After stopping an inspector, record local evidence against the reserved SHAs or release without a verdict. Only for a lost claim response, release using original owner + requestId instead of fence. Never approves or merges.',
+  {
+    repo,
+    number,
+    fence: fence.optional(),
+    owner: z.string().trim().min(1).max(100).optional(),
+    requestId: z.string().uuid().optional(),
+    stopped: z.literal(true),
+    outcome: z.enum(['inspected', 'blocked', 'released']),
+    evidence: z.string().trim().min(1).max(1000).optional(),
   },
   true,
 )

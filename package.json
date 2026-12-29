@@ -8,6 +8,7 @@
     "test": "node --test test/*.test.ts",
     "build": "pnpm run build:auth && bake package desktop --target mac --viewport 1280x800 --no-sign --no-notarize",
     "start": "node server.ts",
+    "build:cli": "mkdir -p dist && cd cli && blood build -o ../dist/bakery",
     "mcp": "node mcp.ts",
     "dry-run": "node migration/plan.ts",
     "build:ios": "bake package ios --standalone --simulator --viewport 393x852",

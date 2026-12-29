@@ -26,26 +26,37 @@ function overlaps(a: Scope, b: Scope) {
   )
 }
 
-export function plan(rows: Ticket[], claims: Claim[], limit: number) {
+export function pullLinks(pulls: { number: number; issues: number[] }[]) {
+  const linked = new Map<number, number[]>()
+  for (const pull of pulls)
+    for (const n of pull.issues) linked.set(n, [...(linked.get(n) ?? []), pull.number])
+  return linked
+}
+
+export function plan(rows: Ticket[], claims: Claim[], limit: number, linked = new Map<number, number[]>()) {
   const issues = new Map(rows.map((row) => [row.number, row]))
   if (issues.size !== rows.length) throw Error('Duplicate issues. Refresh the snapshot.')
   const busy = rows.filter(
     (r) =>
       r.group !== 'Closed' &&
-      ((r.group === 'Active' && r.stage !== 'Blocked') || r.workflow === 'conflict' || r.owners.length > 0),
+      (linked.has(r.number) ||
+        (r.group === 'Active' && r.stage !== 'Blocked') ||
+        r.workflow === 'conflict' ||
+        r.owners.length > 0),
   )
   const locks = [...busy, ...claims]
   const ready: Ticket[] = []
   const held: { number: number; reason: string; owner?: string }[] = []
   const open = rows.filter((r) => r.group !== 'Closed')
-  const rank = (row:Ticket) => row.priority?.slice(-2).toUpperCase() || 'Z'
-  open.sort((a,b)=>rank(a).localeCompare(rank(b)) || a.number-b.number)
+  const rank = (row: Ticket) => row.priority?.slice(-2).toUpperCase() || 'Z'
+  open.sort((a, b) => rank(a).localeCompare(rank(b)) || a.number - b.number)
   for (const row of open) {
     const { number, scope, workflow } = row
     const claim = claims.find((c) => c.number === number)
     const wait = (reason: string) =>
       held.push({ number, reason, owner: claim?.owner || row.owners.join(',') || undefined })
     if (claim) wait(claim.expires <= Date.now() ? 'confirm_worker_stopped' : 'claimed')
+    else if (linked.has(number)) wait('PR #' + linked.get(number).join(', #'))
     else if (row.priority?.includes(' / ')) wait('conflicting_priorities')
     else if (row.children) wait('split_into_children')
     else if (workflow !== 'ready') wait(workflow === 'unplanned' ? 'triage' : workflow)
@@ -68,6 +79,12 @@ export function plan(rows: Ticket[], claims: Claim[], limit: number) {
   return { ready, held }
 }
 
+export function validClaim(rows: Ticket[], own: Claim, claims: Claim[], linked: Map<number, number[]>) {
+  const other = claims.filter((c) => c.fence !== own.fence)
+  const row = plan(rows, other, rows.length, linked).ready.find((r) => r.number === own.number)
+  return !!row && row.revision === own.revision && isDeepStrictEqual(row.scope, own.scope)
+}
+
 // One coordinator database. Expiration requires reconciliation, never silent reassignment.
 export function reservations(db: DatabaseSync, repository: string) {
   const repo = repository.toLowerCase()
@@ -79,10 +96,8 @@ export function reservations(db: DatabaseSync, repository: string) {
       .prepare('SELECT payload FROM reservations WHERE repo=? AND released=0')
       .all(repo)
       .map((r) => JSON.parse(String(r.payload)))
-  function validate(rows: Ticket[], own: Claim) {
-    const other = list().filter((c) => c.fence !== own.fence)
-    const row = plan(rows, other, rows.length).ready.find((r) => r.number === own.number)
-    if (!row || row.revision !== own.revision || !isDeepStrictEqual(row.scope, own.scope))
+  function validate(rows: Ticket[], own: Claim, linked: Map<number, number[]>) {
+    if (!validClaim(rows, own, list(), linked))
       throw Error('Reservation conflicted. Stop the worker and reconcile.')
   }
   function claim(
@@ -92,6 +107,7 @@ export function reservations(db: DatabaseSync, repository: string) {
     request: string,
     revision: string,
     scope: Scope,
+    linked = new Map<number, number[]>(),
   ) {
     db.exec('BEGIN IMMEDIATE')
     try {
@@ -109,9 +125,9 @@ export function reservations(db: DatabaseSync, repository: string) {
           value.expires <= Date.now()
         )
           throw Error('Spent or mismatched request. Reconcile the previous worker.')
-        validate(rows, value)
+        validate(rows, value, linked)
       } else {
-        const row = plan(rows, list(), rows.length).ready.find((r) => r.number === number)
+        const row = plan(rows, list(), rows.length, linked).ready.find((r) => r.number === number)
         if (!row || row.revision !== revision || !isDeepStrictEqual(row.scope, scope))
           throw Error('Work is stale or unavailable. Run bakery_next again.')
         value = {
@@ -137,12 +153,18 @@ export function reservations(db: DatabaseSync, repository: string) {
       throw error
     }
   }
-  function finish(number: number, fence: string, stopped: boolean, rows?: Ticket[]) {
+  function finish(
+    number: number,
+    fence: string,
+    stopped: boolean,
+    rows?: Ticket[],
+    linked = new Map<number, number[]>(),
+  ) {
     const current = list().find((c) => c.number === number && c.fence === fence)
     if (!current || (!stopped && current.expires <= Date.now())) throw Error('Stale reservation')
     if (!stopped) {
       if (!rows) throw Error('Refresh required')
-      validate(rows, current)
+      validate(rows, current, linked)
     }
     const next = {
       ...current,

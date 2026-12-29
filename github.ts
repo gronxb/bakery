@@ -42,15 +42,16 @@ export function issueNumber(n) {
 const summary = `id number title url state updatedAt repository{nameWithOwner}
   parent{number url repository{nameWithOwner}} subIssues{totalCount}
   labels(first:100){nodes{name}} assignees(first:10){nodes{login}}`
-export async function issues(repo, account) {
+export async function issues(repo, account, since?: string) {
   if (!account) return publicIssues(repo, publicGet)
   const query = repository(repo, account)
   const rows = []
   let cursor, count
   do {
+    const filter = since ? 'filterBy:{states:[OPEN,CLOSED],since:' + JSON.stringify(since) + '}' : 'states:[OPEN,CLOSED]'
     const page = (
       await query(
-        `issues(first:100,states:[OPEN,CLOSED]${cursor ? ',after:$cursor' : ''}){
+        `issues(first:100,${filter}${cursor ? ',after:$cursor' : ''}){
       totalCount pageInfo{hasNextPage endCursor} nodes{${summary}}}`,
         cursor,
       )
