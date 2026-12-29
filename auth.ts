@@ -6,11 +6,14 @@ const local = (path) => fileURLToPath(new URL(path, import.meta.url))
 const config = process.env.BAKERY_CLIENT_ID_FILE || local('./ios/App/GitHubClientID.txt')
 let windows
 if (process.platform === 'win32') {
-  const { readFileSync, existsSync } = await import('node:fs')
+  const { dataDir } = await import('./paths.ts')
+  const { join } = await import('node:path')
+  const { readFileSync, existsSync, mkdirSync } = await import('node:fs')
   const { windowsSession } = await import('./windows/auth.ts')
   const { AsyncEntry } = await import('@napi-rs/keyring')
   const id = existsSync(config) ? readFileSync(config, 'utf8').trim() : ''
-  windows = windowsSession(id, id && new AsyncEntry('dev.bakery.preview', id))
+  mkdirSync(dataDir, { recursive: true })
+  windows = windowsSession(id, id && new AsyncEntry('dev.bakery.preview', id), fetch, join(dataDir, 'github.lock.sqlite'))
 }
 let helper
 const queue = []

@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 @main
 struct Auth {
@@ -14,6 +15,8 @@ struct Auth {
   }
 
   static func main() async {
+    // This process also serves unattended MCP clients. Never block on SecurityAgent.
+    guard SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else { return }
     let session = GitHubSession.shared
     while let line = readLine() {
       do {

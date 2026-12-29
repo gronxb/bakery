@@ -104,7 +104,7 @@ On Windows, save the same file as plain UTF-8 text in your editor.
 
 5. Restart the desktop companion or reinstall the iOS build. Choose **Sign in with GitHub** on each device. Enter the displayed code at [github.com/login/device](https://github.com/login/device), approve access and return to Bakery. The picker lists repositories accessible to both the user and the app installation.
 
-Tokens stay in Apple Keychain or Windows Credential Manager. Sign out in **Settings** to remove the local credential. Sign in again when a session expires. To revoke the app, use [GitHub settings](https://github.com/settings/apps/authorizations).
+Tokens stay in Apple Keychain or Windows Credential Manager. Sign out in **Settings** to remove the local credential. After a GitHub API 401, Bakery refreshes the device-flow grant under a shared lock and retries the request once. Network failures and rate limits never trigger a write replay. If you signed in with an older build that discarded the refresh token, sign in again once. Revoked grants or expired refresh tokens require a new sign-in. To revoke the app, use [GitHub settings](https://github.com/settings/apps/authorizations).
 
 ## What syncs
 
