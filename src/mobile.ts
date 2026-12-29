@@ -1,3 +1,4 @@
+import { changeStatus } from './issueStatus.ts'
 import { NativeModuleRegistry, Platform } from '@bake-native/core'
 import { Linking } from '@bake-native/react'
 import { readMobile } from './mobileData.ts'
@@ -6,6 +7,7 @@ export const ios = Platform.OS === 'ios'
 const storage = () => NativeModuleRegistry.get<{
   open(url: string): Promise<void>
   auth(action: string): Promise<string>
+  issueStatus(path: string, account: string, status: string): Promise<string>
   github(path: string, account: string): Promise<string>
   read(key: string): Promise<string>
   write(key: string, value: string): Promise<void>
@@ -29,6 +31,8 @@ export async function auth(action) {
 export function mobileRequest(path, body, account) {
   const db = storage()
   const read = account ? async (route) => JSON.parse(await db.github(route, account)) : get
+  if (path === 'issue-status' && account)
+    return changeStatus(body, read, (route, status) => db.issueStatus(route, account, status))
   return readMobile(db, account, read, path, body)
 }
 

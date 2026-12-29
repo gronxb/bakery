@@ -1,10 +1,11 @@
+import { changeStatus, choices, statusRepo } from './src/issueStatus.ts'
 import { forViewer } from './markdown.ts'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
-import { auth, closeAuth } from './auth.ts'
+import { auth, closeAuth, api, patchStatus } from './auth.ts'
 import { coordinate, previewLimit } from './coordinator.ts'
-import { publishPriority, priorityRepo } from './priority.ts'
+import { confirm, publishPriority, priorityRepo } from './priority.ts'
 import { config } from './setup.ts'
 import { client, mcpStatus, setupMcp, skillStatus, setupSkill } from './integrations.ts'
 import { execute } from './engine.ts'
@@ -31,7 +32,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && action === 'mcp-config') return res.end(JSON.stringify(config))
     if (
       req.method === 'POST' &&
-      ['update', 'discard', 'auth', 'setup-mcp', 'install-skill', 'queue-priority'].includes(action) &&
+      ['update', 'discard', 'auth', 'setup-mcp', 'install-skill', 'queue-priority', 'issue-status'].includes(action) &&
       req.headers['content-type'] === 'application/json'
     ) {
       let body = ''
@@ -39,6 +40,15 @@ const server = createServer(async (req, res) => {
       for await (const chunk of req) {
         body += chunk
         if (body.length > 4096) throw Error('Request too large')
+      }
+      if (action === 'issue-status') {
+        const input = JSON.parse(body)
+        const {account, repo, number, status} = input
+        if (!account || (await auth('status')).id !== account || repo !== statusRepo ||
+          !Number.isSafeInteger(number) || !choices.includes(status)) throw Error('Invalid status request.')
+        if (!await confirm(status === 'Done' ? `Close GitHub sub-issue ${repo} #${number} as completed?` : `Change GitHub sub-issue ${repo} #${number} to ${status}?`)) throw Error('Change cancelled.')
+        const issue = await changeStatus(input, path => api(account,path), (path,value) => patchStatus(account,path,value))
+        return res.end(JSON.stringify(issue))
       }
       if (action === 'queue-priority') return res.end(JSON.stringify(await publishPriority(JSON.parse(body))))
       if (action === 'setup-mcp')

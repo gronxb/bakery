@@ -1,3 +1,5 @@
+import { StatusButton, StatusLayer, statusName } from './StatusMenu'
+import { row as issueFromGitHub } from './mobileData.ts'
 import React, { useState, useEffect, useRef, useCallback, memo } from 'react'
 import { SafeAreaView, useWindowDimensions } from '@bake-native/react'
 import { issueTree, type Ticket } from './issues.ts'
@@ -24,48 +26,98 @@ type RowProps = {
 }
 
 const Row = memo(function Row({ item, select, selected, compact, toggle, expanded, depth = 0 }: RowProps) {
+  const indent = Math.min(depth, 3) * (compact ? 16 : 24)
   return (
-    <view className={'flex-row items-center shrink-0 sectionDivider ' + (selected ? 'bg-selected' : depth ? 'bg-card' : '')}
-      style={{ paddingLeft: depth ? Math.min(depth, 3) * 20 + (compact ? 0 : 24) : 0 }}>
-      {toggle && (
-        <pressable accessibilityLabel={(expanded ? 'Collapse' : 'Expand')+' sub-issues of #'+item.number} onPress={toggle}>
-          <view className="w-[32px] h-[38px] items-center justify-center action">
-            <Icon name={expanded?'down':'right'}/>
-          </view>
-        </pressable>
-      )}
+    <view className={'flex-row items-center shrink-0 sectionDivider ' + (selected ? 'bg-selected' : 'repoRow')}
+      style={{ paddingLeft: indent }}>
+      <view className="w-8 items-center justify-center shrink-0">
+        {toggle ? (
+          <pressable accessibilityLabel={(expanded ? 'Collapse' : 'Expand') + ' sub-issues of #' + item.number} onPress={toggle}>
+            <view className="w-8 h-[38px] items-center justify-center">
+              <Icon name={expanded ? 'down' : 'right'} />
+            </view>
+          </pressable>
+        ) : item.parent ? <Icon name="branch" /> : null}
+      </view>
       <pressable className="flex-1 min-w-0" onPress={() => select(item)}>
-        <view className={'flex-row items-center h-[38px] gap-2 pr-4 hover:bg-card ' + (toggle ? '' : 'pl-8')}>
-          {!compact && !depth && (item.priority ? <text className="text-xs text-muted">{item.priority}</text> : <Icon name="bars" />)}
-          <text className="w-[52px] font-mono text-xs text-muted">#{item.number}</text>
+        <view className="flex-row items-center h-[38px] gap-2 pr-2">
+          {!compact && (
+            <view className="w-5 items-center shrink-0">
+              {item.priority ? <text className="text-xs text-muted" numberOfLines={1}>{item.priority}</text> : <Icon name="bars" />}
+            </view>
+          )}
+          <text className="w-12 font-mono text-xs text-muted">#{item.number}</text>
           <Icon name={item.stage} />
-          {!!item.parent && !depth && <Icon name="child" />}
-          <text className="flex-1 min-h-0 min-w-0 font-medium" numberOfLines={1}>
-            {item.title}
-          </text>
-          {!!item.parent && <text className="text-xs text-muted leading-[18px]">{item.group === 'Closed' ? item.stage : item.githubStatus || item.stage}</text>}
+          <text className="flex-1 min-w-0 font-medium" numberOfLines={1}>{item.title}</text>
           {!!item.sync && <text className="text-[11px] text-pending">{item.sync}</text>}
           {!!item.children && (
-            <view className="flex-row items-center gap-2">
+            <view className="flex-row items-center gap-1">
               <Icon name="child" />
               <text className="text-xs text-muted">{item.children}</text>
             </view>
           )}
-          {!compact && !depth && (
-            <>
-              <text className="text-xs text-[#858690]">{item.revision.slice(0, 10)}</text>
-              {item.owners.length ? (
-                <text className="rounded-[9px] bg-[#ebeafc] text-[#5652ac] px-[5px] py-0.5 text-[11px]">{item.owners[0][0].toUpperCase()}</text>
-              ) : (
-                <Icon name="person" />
-              )}
-            </>
-          )}
+
         </view>
       </pressable>
+      <view className="flex-row items-center gap-2 pr-4">
+        {!!item.parent && <StatusButton item={item} />}
+          {!compact && (
+            <>
+              <text className="w-20 text-right text-xs text-[#858690]">{item.revision.slice(0, 10)}</text>
+              <view className="w-5 items-center justify-center">
+                {item.owners.length ? (
+                  <text className="rounded-[9px] bg-[#ebeafc] text-[#5652ac] px-[5px] py-0.5 text-[11px]">{item.owners[0][0].toUpperCase()}</text>
+                ) : <Icon name="person" />}
+              </view>
+            </>
+          )}
+      </view>
     </view>
   )
 })
+
+function SubIssues({ item, select }: { item: Ticket & { items: Ticket[] }; select: RowProps['select'] }) {
+  const done = item.items.filter(child => child.stage === 'Done').length
+  const complete = item.items.length === item.children
+  return (
+    <view className="mt-2 gap-2">
+      <view className="flex-row items-center gap-2 h-6">
+        <text className="font-semibold text-heading">Sub-issues</text>
+        <text className="flex-1 text-xs text-muted">{item.children}</text>
+        {complete && (
+          <>
+            <view className="w-16 h-1 rounded-md bg-[#e8e9ef]">
+              <view className="h-1 rounded-md bg-[#6864ce]" style={{ width: 64 * done / item.children }} />
+            </view>
+            <text className="text-xs text-muted">{done} of {item.children} done</text>
+          </>
+        )}
+      </view>
+      <view className="rounded-xl border border-divider overflow-hidden">
+        {item.items.map((child, index) => (
+          <view key={child.url} className={'flex-row items-center px-3 gap-2 repoRow ' + (index ? 'sectionDivider' : '')}>
+            <pressable className="flex-1 min-w-0" onPress={() => select(child)}>
+              <view className="flex-row items-center py-2.5 gap-2.5">
+              <Icon name={child.stage} />
+              <view className="flex-1 min-w-0 gap-1">
+                <text className="font-medium leading-5" numberOfLines={2}>{child.title}</text>
+                <view className="flex-row items-center gap-2">
+                  <text className="font-mono text-xs text-muted">{child.repo !== item.repo ? child.repo : ''}#{child.number}</text>
+
+                  {!!child.priority && <text className="text-xs text-muted">{child.priority}</text>}
+                  {!!child.sync && <text className="text-xs text-pending">{child.sync}</text>}
+                </view>
+              </view>
+              </view>
+            </pressable>
+            <StatusButton item={child} />
+          </view>
+        ))}
+        {!complete && <text className="px-3 py-2 text-xs text-muted">Showing {item.items.length} of {item.children} sub-issues</text>}
+      </view>
+    </view>
+  )
+}
 
 function Branch({item, tree, expanded, toggle, select, current, compact, depth=0}: {
   item: Ticket
@@ -99,12 +151,13 @@ function Detail({ item, select, close, save, error }) {
   const {width} = useWindowDimensions()
   return (
     <scroll-view className={ios || width < 1020 ? 'flex-1 min-h-0 min-w-0' : 'detail'}>
-      <view className="p-3.5 gap-2.5">
+      <view className="p-4 gap-3">
         <view className="flex-row items-center gap-2">
           {!!item.stage && <Icon name={item.stage} />}
           <text className="flex-1 min-h-0 min-w-0">
-            {item.group === 'Closed' ? item.stage : item.githubStatus || item.stage || item.repo} · #{item.number}{item.assign ? " · " + item.assign : ""}
+            {item.parent ? '' : (statusName(item) || item.repo) + ' · '}#{item.number}{item.assign ? " · " + item.assign : ""}
           </text>
+          {!!item.parent && <StatusButton item={item} />}
           {!!item.url && <Action icon="github" label="Open issue on GitHub" on={() => openLink(item.url)} />}
           <Action icon="close" on={close} />
         </view>
@@ -123,10 +176,7 @@ function Detail({ item, select, close, save, error }) {
             ↑ Parent #{item.parent.number}
           </Action>
         )}
-        {!!item.children && <text className="mt-2.5 font-semibold text-heading">Sub-issues · {item.items?.length === item.children ? item.items.filter(child=>child.stage === 'Done').length + ' / ' + item.children + ' done' : item.children}</text>}
-        {item.items?.map((i) => (
-          <Row compact key={i.url} item={i} select={select} />
-        ))}
+        {!!item.children && !!item.items && <SubIssues item={item} select={select} />}
         {!!item.pulls && (
           <>
             <text className="mt-2.5 font-semibold text-heading">Delivery · {item.pullCount} linked PRs</text>
@@ -153,8 +203,13 @@ function Detail({ item, select, close, save, error }) {
             <spinner size={20} color="#777985" accessibilityLabel="Loading issue" />
           </view>
         )}
-        {!!item.body && <text className="mt-2.5 font-semibold text-heading">Description</text>}
-        {!!item.body && <Markdown blocks={item.body} />}
+        {!!item.items && <text className="mt-2.5 font-semibold text-heading">Description</text>}
+        {item.body?.length ? <Markdown blocks={item.body} /> : item.items ? (
+          <view className="flex-row items-center gap-2">
+            <text className="text-muted flex-1">{item.body == null ? 'Description unavailable' : 'No description provided'}</text>
+            <Action icon="sync" on={() => select(item, true)}>Reload</Action>
+          </view>
+        ) : null}
         {!!item.comments?.length && <text className="mt-2.5 font-semibold text-heading">Recent comments</text>}
         {item.comments?.map((c) => (
           <view className="comment" key={c.url}>
@@ -320,10 +375,28 @@ function Board({ account, change }) {
       clearInterval(timer)
     }
   }, [repo, picking, settings, submitted, item?.url, group])
-  const select = useCallback((i) => {
+  const select = useCallback((i, force = false) => {
     show((current) => i.url && current?.url === i.url ? current : i)
-    load('get?repo=' + encodeURIComponent(i.repo) + '&number=' + i.number, show)
+    load('get?repo=' + encodeURIComponent(i.repo) + '&number=' + i.number, show, force)
   }, [load])
+  async function setIssueStatus(child: Ticket, next) {
+    try {
+      const result = await request('issue-status', {
+        number: child.number, repo: child.repo.toLowerCase(), revision: child.revision,
+        previous: child.githubStatus, status: next, parent: child.parent.url,
+      })
+      const updated = issueFromGitHub(result)
+      const replace = i => i.url === child.url ? { ...i, ...updated } : i
+      setRows(rows => rows.map(replace))
+      show(i => i && replace({ ...i, items: i.items?.map(replace) }))
+      refreshNow.current?.()
+      const parent = child.parent
+      await Promise.all([child, {repo: parent.repository.nameWithOwner, number: parent.number}].map(({repo, number}) =>
+        request('get?mode=refresh&repo=' + encodeURIComponent(repo) + '&number=' + number)))
+    } catch (error) {
+      status('#' + child.number + ' · ' + error.message)
+    }
+  }
   async function save(i, patch) {
     const id = ++sequence.current
     try {
@@ -373,6 +446,7 @@ function Board({ account, change }) {
   if ((ios || width < 1020) && item && !picking && !settings)
     return (
       <SafeAreaView className="phone">
+        <StatusLayer enabled={!!account.id} save={setIssueStatus}>
         <Detail
           error={message}
           save={save}
@@ -387,10 +461,11 @@ function Board({ account, change }) {
         />
         <Alert message={message} dismiss={()=>status('')} />
         {indicator}
+        </StatusLayer>
       </SafeAreaView>
     )
   const workspace = (
-    <>
+    <StatusLayer enabled={!!account.id} save={setIssueStatus}>
       {!compact && (
         <Sidebar
           repo={repo}
@@ -492,7 +567,7 @@ function Board({ account, change }) {
                 if (!items.length) return null
                 return (
                   <view key={stage}>
-                    <view className="flex-row items-center gap-2 section">
+                    <view className="flex-row items-center gap-2 section" style={{paddingLeft:8}}>
                       <Icon name="down" />
                       <Icon name={stage} />
                       <text className="font-medium">{stage}</text>
@@ -529,7 +604,7 @@ function Board({ account, change }) {
       </view>
       {!settings && <Alert message={message} dismiss={()=>status('')} />}
       {indicator}
-    </>
+    </StatusLayer>
   )
   return ios ? <SafeAreaView className="phone">{workspace}</SafeAreaView> : <view className="app">{workspace}</view>
 }

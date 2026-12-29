@@ -70,14 +70,14 @@ actor GitHubSession {
     String(decoding: try JSONSerialization.data(withJSONObject: values), as: UTF8.self)
   }
 
-  private func send(_ url: URL, token: String? = nil, body: Data? = nil, remove: Bool = false) async throws -> Data {
+  private func send(_ url: URL, token: String? = nil, body: Data? = nil, remove: Bool = false, patch: Bool = false) async throws -> Data {
     var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
     request.setValue("Bakery", forHTTPHeaderField: "User-Agent")
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
     if remove { request.httpMethod = "DELETE" }
     if let body {
-      request.httpMethod = "POST"
+      request.httpMethod = patch ? "PATCH" : "POST"
       request.setValue(url.host == "github.com" ? "application/x-www-form-urlencoded" : "application/json", forHTTPHeaderField: "Content-Type")
       request.httpBody = body
     }
@@ -149,10 +149,21 @@ actor GitHubSession {
     return try json(["configured": !clientID.isEmpty])
   }
 
-  func get(_ path: String, account: String, query: String? = nil, label: String? = nil, removePriority: String? = nil) async throws -> String {
+  func get(_ path: String, account: String, query: String? = nil, label: String? = nil, removePriority: String? = nil, issueStatus: String? = nil) async throws -> String {
     guard let current = try login(), String(current.id) == account,
           var url = URL(string: "https://api.github.com/" + path), url.host == "api.github.com" else {
       throw URLError(.userAuthenticationRequired)
+    }
+    if let status = issueStatus {
+      guard query == nil, label == nil, removePriority == nil,
+            path.range(of: #"^repos/gronxb/bake-native/issues/[1-9][0-9]*$"#, options: .regularExpression) != nil,
+            ["Draft", "Backlog", "Todo", "In progress", "In review", "Done"].contains(status) else {
+        throw URLError(.badURL)
+      }
+      let fields = status == "Done" ? ["state": "closed", "state_reason": "completed"] : ["status": status]
+      let data = try await send(url, token: current.token, body: JSONEncoder().encode(fields), patch: true)
+      guard try login()?.id == current.id else { throw URLError(.cancelled) }
+      return String(decoding: data, as: UTF8.self)
     }
     if let query {
       guard path == "graphql", query.hasPrefix("query Bakery {") else { throw URLError(.badURL) }

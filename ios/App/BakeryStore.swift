@@ -8,6 +8,9 @@ final class BakeryStore: NativeModule {
     Name("BakeryStore")
     AsyncFunction("auth") { (action: String) in try await GitHubSession.shared.auth(action) }
     AsyncFunction("github") { (path: String, account: String) in try await GitHubSession.shared.get(path, account: account) }
+    AsyncFunction("issueStatus") { (path: String, account: String, status: String) in
+      try await GitHubSession.shared.get(path, account: account, issueStatus: status)
+    }
     AsyncFunction("read") { (key: String) in try Self.access(key, nil) }
     AsyncFunction("write") { (key: String, value: String) in
       _ = try Self.access(key, value)

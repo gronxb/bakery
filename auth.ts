@@ -57,3 +57,7 @@ export function removePriority(account:string,path:string,name:string) {
   if(!/^repos\/[\w-]+\/[\w.-]+\/issues\/[1-9][0-9]*\/labels$/.test(path) || !/^(priority[: -]+)?p[0-4]$/i.test(name)) throw Error('Invalid priority')
   return send({account,path,removePriority:name})
 }
+
+export function patchStatus(account: string, path: string, issueStatus: string) {
+  return send({ account, path, issueStatus })
+}

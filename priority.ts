@@ -37,7 +37,7 @@ type Client = {
   remove: (path: string, name: string) => Promise<unknown>
   confirm: (message: string) => Promise<boolean>
 }
-async function confirm(message: string) {
+export async function confirm(message: string) {
   const run = promisify(execFile)
   if (process.platform === 'darwin') {
     const { stdout } = await run('/usr/bin/osascript', [

@@ -1,14 +1,15 @@
+import { payload, type Choice } from '../src/issueStatus.ts'
 export function windowsSession(clientId, vault, request = fetch) {
   let challenge
   const login = async () => clientId && JSON.parse(await vault.getPassword())
   const identity = ({ id, login }) => ({ id: String(id), login })
 
-  async function github(url, token, body = undefined, remove = false) {
+  async function github(url, token, body = undefined, remove = false, patch = false) {
     const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': 'Bakery' }
     if (token) headers.Authorization = 'Bearer ' + token
     if (typeof body === 'string') headers['Content-Type'] = 'application/json'
     const result = await request(url, {
-      headers, body, method: remove ? 'DELETE' : body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(30000),
+      headers, body, method: patch ? 'PATCH' : remove ? 'DELETE' : body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(30000),
     })
     if (result.status===403 || result.status===429) throw Error(result.headers.get('X-RateLimit-Remaining')==='0' || result.status===429 ? 'GitHub rate limit reached. Try again later.' : 'Check the repository access granted to Bakery on GitHub.')
     if (!result.ok) throw Error('GitHub ' + result.status + '. Check access or sign in again.')
@@ -18,7 +19,7 @@ export function windowsSession(clientId, vault, request = fetch) {
   const oauth = (path, fields = {}) => github('https://github.com/login/' + path, null,
     new URLSearchParams({ client_id: clientId, ...fields }))
 
-  return async ({ action, account, path, query, label, removePriority }: {removePriority?: string; label?: string; action?: string; account?: string; path?: string; query?: string}) => {
+  return async ({ action, account, path, query, label, removePriority, issueStatus }: {issueStatus?: Choice; removePriority?: string; label?: string; action?: string; account?: string; path?: string; query?: string}) => {
     if (!clientId) {
       if (action === 'status') return { configured: false }
       throw Error('Configure a GitHub App first.')
@@ -56,6 +57,7 @@ export function windowsSession(clientId, vault, request = fetch) {
     const current = await login()
     if (action) return current ? identity(current) : { configured: true }
     if (!current || current.id !== account) throw Error('Account changed. Reopen Bakery.')
+    if (issueStatus && (query || label || removePriority || !/^repos\/gronxb\/bake-native\/issues\/[1-9][0-9]*$/.test(path))) throw Error('Invalid issue path')
     if (query && (path !== 'graphql' || !query.startsWith('query Bakery {'))) throw Error('Invalid query')
     if (label && (query || !/^repos\/[\w-]+\/[\w.-]+(?:\/issues\/[1-9][0-9]*)?\/labels$/.test(path) || /\/\.{1,2}\//.test(path))) throw Error('Invalid label path')
     if (removePriority) {
@@ -63,7 +65,7 @@ export function windowsSession(clientId, vault, request = fetch) {
       path += '/' + encodeURIComponent(removePriority)
     }
     const result = await github('https://api.github.com/' + path, current.token,
-      query ? JSON.stringify({ query }) : label, !!removePriority)
+      issueStatus ? JSON.stringify(payload(issueStatus)) : query ? JSON.stringify({ query }) : label, !!removePriority, !!issueStatus)
     if ((await login())?.id !== account) throw Error('Account changed. Reopen Bakery.')
     return result
   }

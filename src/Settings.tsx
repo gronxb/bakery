@@ -11,7 +11,7 @@ type Props = React.ComponentProps<typeof Account> & { close: () => void }
 
 type Kind = 'skill' | 'mcp'
 const clients = { codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity' }
-type Menu = { kind: Kind; top: number; left: number }
+type Menu = { kind: Kind; top?: number; bottom?: number; right: number }
 
 function InstallMenu({
   menu,
@@ -79,7 +79,7 @@ function InstallMenu({
       <pressable className="absolute inset-0" accessibilityLabel="Close agent menu" onPress={dismiss} />
       <view
         className="surface bg-white w-[234px] p-1.5"
-        style={{ position: 'absolute', left: menu.left, top: menu.top }}
+        style={{ position: 'absolute', right: menu.right, top: menu.top, bottom: menu.bottom }}
       >
         <Action icon={copied ? 'check' : 'copy'} on={copy}>
           {copied ? 'Copied' : skill ? 'Copy Skill Markdown' : 'Copy MCP config'}
@@ -142,15 +142,14 @@ export function Settings({ account, change, close }: Props) {
   function show(kind: Kind) {
     report('')
     const button = kind === 'skill' ? skillButton : mcpButton
-    button.current?.measureInWindow((x, y, w, h) =>
-      panel.current?.measureInWindow((px, py, pw, ph) => {
-        const size = 196
-        const above = y - py - size
-        open({
-          kind,
-          left: Math.max(4, x + w - px - 234),
-          top: Math.max(4, above > 0 ? above : Math.min(y + h - py + 4, ph - size)),
-        })
+    button.current?.measureInWindow((_, y, _w, h) =>
+      panel.current?.measureInWindow((_px, py, pw, ph) => {
+        const below = y - py + h + 4
+        // Match the centered content column, its padding and the card inset.
+        const right = Math.max(0, (pw - 660) / 2) + 20 + 17
+        open(below + 196 <= ph || y - py < 200
+          ? { kind, right, top: below }
+          : { kind, right, bottom: ph - (y - py) + 4 })
       }),
     )
   }
