@@ -44,6 +44,9 @@ export function inspections(db: DatabaseSync, repository: string) {
     const { number, head, base, owner, requestId } = input
     db.exec('BEGIN IMMEDIATE')
     try {
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reports'").get() &&
+          db.prepare("SELECT 1 FROM reports WHERE repo=? AND json_extract(payload,'$.number')=?").get(repo,number))
+        throw Error('Use the verification slices for this handoff.')
       const prior = latest.get(repo, number)
       if (prior) {
         const item: Inspection = JSON.parse(String(prior.payload))

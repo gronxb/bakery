@@ -15,6 +15,16 @@ Use this as the GitHub work source for the installed `swarm` skill. Keep its fou
 - Give each PR inspection to one worker per repository, PR number, head SHA and target SHA. Check the target returned by `bakery_gate`, including stacked branches. A CI failure can be a policy gate. Inspect the evidence and never infer a product failure or a pass from a label. Skip repeated inspections already assigned by this lead.
 - Partition by scope. For an explicitly requested race, choose first pass, rank all or best-of before launch. Race only isolated, read-only attempts under one lead. Keep one writer per issue and exclusive resource.
 
+## One lead, registered workers
+
+Use this loop when the user has authorized execution and the workers have individual `bakery agent NAME` configurations on the same coordinator. The manual claim flow below is an alternative. Never apply both to the same assignment.
+
+1. The lead calls `bakery_team` and `bakery_swarm`. Report open issues including children, PRs, active assignments and landings awaiting proof. Prioritize failed main, outstanding landings, stale or blocked PRs and independent verification. Give spare slots to scoped work. Refill on completion within the authorized budget. Avoid spinning on unchanged waits.
+2. Each worker calls `bakery_register` with role `implement` or `verify` and its capabilities. Call `bakery_take` with a fresh UUID requestId. Keep requestId and fence private to the worker. Retry lost take responses with the same UUID. A wait or error grants no assignment.
+3. Implementers call `bakery_start` with issue number and fence at actual start. For eligible BakeNative children this changes Todo to In progress. Use the returned revision for `bakery_renew` before expiry. After authorized publication and a confirmed stop, call `bakery_submit` with number, pull, live head and base, current fence, stopped=true and evidence. This can set In review. After a head change, stop old checks and have the original owner call `bakery_refresh_handoff` with previousHead and the new exact pair.
+4. Verifiers work read-only on their assigned slice. Call `bakery_report_check` with PR number, fence, stopped=true, evidence and verdict pass, blocked or released. A changed base requires fresh verification. Release stale checks after stopping. For a lost fence use `bakery_recover` with kind issue or check and the original take requestId only after confirming stop.
+5. Escalate actual approval and integration to the authorized operator. An independent verifier calls `bakery_verify_main` on eligible BakeNative children with issue number, pull, exact head, tested base, main and current issue revision after validating delivery. This can close an issue. Have an authorized maintainer replace bakery:ready with bakery:verified for dependencies. Never infer completion from a closed PR or an empty wave. Stop on a live coordinator's complete signal or report remaining blockers.
+
 ## Fan out
 
 - For an `inspect_pull` brief with `claimRequired`, call `bakery_claim_pull` with repo, number, head, base, owner and a fresh UUID requestId. Reuse the same ID on a lost response. On refusal, skip and replan. Keep the returned fence with the lead. Without a coordinator, inspection suggestions have no exclusive ownership.

@@ -6,7 +6,7 @@
 
 **Agent-first project management for GitHub.**
 
-Run independent work in parallel. Land changes in order.
+Coordinate many agents from one thread. Finish open PRs and run independent issues in parallel.
 
 [Get started](#get-started) · [Run a swarm](#run-a-swarm) · [Agent queue](#agent-queue) · [MCP](#mcp) · [Sync](#what-syncs)
 
@@ -208,11 +208,30 @@ Planning is available everywhere. Reservations live in SQLite on one designated 
 3. Set `BAKERY_COORDINATOR=owner/repo` in that MCP server's environment and restart it. Confirm `bakery_next` reports `local-coordinator-only`. Missing, mismatched or multiple markers disable new claims.
 4. Before changing coordinators, stop workers and reconcile outstanding claims. Never clone a coordinator database or identity to run a second writer.
 
+### Run a team from one thread
+
+The lead tracks `bakery_swarm` and `bakery_team`. Refill a slot when a worker finishes. Resolve failed checks and outstanding deliveries before opening more work. Each worker needs its own persistent identity. Generate a client configuration on the worker machine, then use the printed JSON in that worker's MCP client.
+
+```sh
+bakery agent builder
+bakery agent reviewer --via my-coordinator
+```
+
+The first example runs on the coordinator. The second uses a preconfigured SSH alias on another trusted computer. SSH must already work non-interactively and find `bakery` and Node on the coordinator. All clients use the same coordinator database and signed-in GitHub account. Agent IDs identify assignments. SSH and host access control who can act. Keep credentials and the coordinator database on the host.
+
+Register each worker with `bakery_register`. Give implementers the capabilities and device names their tasks require. Verifiers can advertise `acceptance`, `regression`, `apple`, `android` or `cross-platform`. A request to take work reserves one matching assignment for 15 minutes. The host orchestrator supplies execution, budget and permissions. Adding workers only helps while independent work remains.
+
+A live coordinator returns `next: complete` when GitHub has zero open issues (including children) and PRs, the default branch passes, and no reservations or outstanding handoffs remain. An empty list of candidates can still mean blocked work. Inspect the [operations guide](docs/operations.md) before deploying a team.
+
 ## MCP
 
 | Tool | Use |
 | --- | --- |
 | `bakery_swarm` · `bakery_next` | Get a bounded set of briefs or inspect candidates, owners and waits. |
+| `bakery_team` · `bakery_register` · `bakery_take` | Inspect the roster, register a worker, or reserve one matching assignment. |
+| `bakery_start` · `bakery_submit` · `bakery_refresh_handoff` | Start an issue, hand off an explicitly linked PR, or refresh a changed head as the original owner. |
+| `bakery_report_check` · `bakery_verify_main` | Report one independent check or reconcile verified delivery. On eligible BakeNative sub-issues these lifecycle calls can update GitHub status through completion. |
+| `bakery_recover` | Recover a stopped assignment after a lost response with its original request ID and worker identity. |
 | `bakery_gate` | Inspect reviews, checks and delivery evidence for a PR. No merge authority. |
 | `bakery_claim_pull` · `bakery_finish_pull` | Reserve one inspection on the designated coordinator. Report a blocker or inspection evidence for the exact head and target after the worker stops. This never approves a PR. |
 | `bakery_claim` | Send the issue number, repository, exact scope and revision from the brief, an owner and a new UUID requestId. Retry a lost initial response with the same inputs. |

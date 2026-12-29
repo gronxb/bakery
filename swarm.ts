@@ -14,10 +14,12 @@ type Brief = { base: string; done: string } & (
       url: string
       head: string
       target: string
+      overlaps: number[]
+      waitingHours: number | null
       dependsOn: number[]
       issues: number[]
       nextAction: string
-      slices: {key:string; check:string}[]
+      slices: { key: string; check: string }[]
       profile?: Live['pulls'][number]['profile']
       train?: Live['pulls'][number]['train']
       failedChecks: string[]
@@ -56,7 +58,9 @@ export function frame(board: Dashboard, limit: number) {
   const inspections: Brief[] = []
   for (const p of pulls.filter(
     (p) =>
-      !p.inspection && p.nextAction !== 'Parked' &&
+      !('handoff' in p && p.handoff) &&
+      !p.inspection &&
+      p.nextAction !== 'Parked' &&
       (!p.draft || p.blocker || p.review === 'CHANGES_REQUESTED' || ['FAILURE', 'ERROR'].includes(p.ci)),
   ))
     inspections.push({
@@ -68,10 +72,12 @@ export function frame(board: Dashboard, limit: number) {
       head: p.head,
       base: p.base,
       target: p.target,
+      overlaps: p.overlaps,
+      waitingHours: p.waitingHours,
       dependsOn: p.dependsOn,
       issues: p.issues,
       nextAction: p.nextAction,
-      slices: (p.profile?.slices ?? ['inspect']).map(check => ({
+      slices: (p.profile?.slices ?? ['inspect']).map((check) => ({
         key: [board.repo, p.number, p.head, p.base, check].join(':'),
         check,
       })),
@@ -123,6 +129,11 @@ export function frame(board: Dashboard, limit: number) {
     stale: false,
     branch,
     main,
+    progress: board.progress,
+    awaitingMain: board.team?.awaitingMain ?? [],
+    handoffs: pulls.flatMap((p) =>
+      'handoff' in p && p.handoff ? [{ ...p.handoff, gate: p.nextAction }] : [],
+    ),
     truncated: board.truncated || briefs.length > limit,
     briefs: briefs.slice(0, limit),
     held: held.map(({ number, reason, owner }) => ({ number, reason, owner })),

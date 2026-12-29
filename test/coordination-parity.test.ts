@@ -252,3 +252,38 @@ test('active workflow labels protect paths even if GitHub still shows Backlog', 
     assert.deepEqual(dashboard(repo, authority, delivery, [busy, issue(2, 'src/file')], [], 16).ready, [])
   }
 })
+
+test('zero open items requires complete live evidence, healthy main and no coordinator work',()=>{
+  const team={roster:[],checks:[],work:[],awaitingMain:[],canMerge:false,canApprove:false}
+  const board=dashboard(repo,authority,delivery,[],[],4,[],team)
+  assert.equal(frame(board,4).next,'complete')
+  assert.notEqual(dashboard(repo,'recommendation-only',delivery,[],[],4).next,'complete')
+  assert.notEqual(dashboard(repo,authority,{...delivery,truncated:true},[],[],4,[],team).next,'complete')
+  assert.notEqual(dashboard(repo,authority,{...delivery,main:{...delivery.main,state:'failed'}},[],[],4,[],team).next,'complete')
+  const blocked=dashboard(repo,authority,delivery,[{...issue(1,'src'),workflow:'blocked'}],[],4,[],team)
+  assert.equal(blocked.progress.ready,0)
+  assert.equal(blocked.progress.issues,1)
+  assert.notEqual(blocked.next,'complete')
+  const db=new DatabaseSync(':memory:')
+  const item=issue(1,'src')
+  const job=reservations(db,repo).claim([item],1,'one','id','r1',item.scope)
+  assert.equal(dashboard(repo,authority,delivery,[],[job],4,[],team).next,'monitor_workers')
+  db.close()
+})
+
+test('a follow-up opened between the issue scan and last PR closing prevents a false empty snapshot',async()=>{
+  const {confirmEmpty}=await import('../coordinator.ts')
+  const counts={issues:{totalCount:1},pullRequests:{totalCount:0},defaultBranchRef:{target:{oid:'old'}}}
+  const query=async(fields:string)=>{
+    assert.match(fields,/issues\(states:OPEN/)
+    assert.match(fields,/pullRequests\(states:OPEN/)
+    return counts
+  }
+  await assert.rejects(confirmEmpty(query,'old'),/Repository changed/)
+  counts.issues.totalCount=0
+  await assert.rejects(confirmEmpty(query,'new'),/Repository changed/)
+  counts.pullRequests.totalCount=1
+  await assert.rejects(confirmEmpty(query,'old'),/Repository changed/)
+  counts.pullRequests.totalCount=0
+  await confirmEmpty(query,'old')
+})

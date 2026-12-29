@@ -32,3 +32,11 @@ if (import.meta.main) {
     console.log(coordinatorLabel())
   } else console.log(JSON.stringify(config, null, 2))
 }
+
+export function configuredFor(repo: string, account?: string) {
+  if(!account) return false
+  const setting=process.env.BAKERY_COORDINATOR
+  if(setting!==undefined)return setting.toLowerCase()===repo
+  const path=join(dataDir,'coordinator-repo')
+  return existsSync(path) && readFileSync(path,'utf8').trim()===account+':'+repo
+}

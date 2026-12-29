@@ -105,3 +105,21 @@ test('a deferred annotation cannot conceal a failing, missing or pending REST ch
     assert.equal(r.next,result==='success'?'request_independent_queue_approval':'check_ci_evidence')
   }
 })
+
+test('intentional deferred CI cannot request approval before independent verification',async()=>{
+  const {dashboard}=await import('../coordinator.ts')
+  const {orderPulls}=await import('../delivery.ts')
+  const p={...pull(5),labels:[],draft:false}
+  const delivery={branch:'main',main:{...base,count:1,problems:[]},truncated:false,pulls:orderPulls([p],'main')}
+  assert.equal(delivery.pulls[0].nextAction,'Request independent queue approval')
+  const handoff={number:5,agent:'worker',issue:3,evidence:'built',at:1,base:p.base,head:p.head,
+    next:'Return to owner',missing:['acceptance']}
+  const roster={roster:[],checks:[],work:[handoff],awaitingMain:[],canMerge:false,canApprove:false}
+  const next=()=>dashboard('o/r','local-coordinator-only',delivery,[],[],8,[],roster).pulls[0].nextAction
+  assert.equal(next(),'Return to owner')
+  handoff.next='Verify changes'
+  assert.equal(next(),'Verify changes')
+  handoff.missing=[]
+  handoff.next='Check independent approval'
+  assert.equal(next(),'Request independent queue approval')
+})

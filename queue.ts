@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from 'node:crypto'
 
 export type Claim = {
+  started?: boolean
   generation: number
   number: number
   owner: string
@@ -99,7 +100,9 @@ export function plan(rows: Ticket[], claims: Claim[], limit: number, linked: Lin
 
 export function validClaim(rows: Ticket[], own: Claim, claims: Claim[], linked: Links) {
   const other = claims.filter((c) => c.fence !== own.fence)
-  const row = plan(rows, other, rows.length, linked).ready.find((r) => r.number === own.number)
+  const candidates = own.started ? rows.map(r=>r.number===own.number && r.stage==='In Progress' && r.workflow==='ready'
+    ? {...r,stage:'Todo',group:'Open'} : r) : rows
+  const row = plan(candidates, other, rows.length, linked).ready.find((r) => r.number === own.number)
   return !!row && row.revision === own.revision && isDeepStrictEqual(row.scope, own.scope)
 }
 
@@ -145,6 +148,7 @@ export function reservations(db: DatabaseSync, repository: string) {
           throw Error('Spent or mismatched request. Reconcile the previous worker.')
         validate(rows, value, linked)
       } else {
+        if (owner.includes('@') && list().some(c=>c.owner===owner)) throw Error('Finish the current assignment first.')
         const row = plan(rows, list(), rows.length, linked).ready.find((r) => r.number === number)
         if (!row || row.revision !== revision || !isDeepStrictEqual(row.scope, scope))
           throw Error('Work is stale or unavailable. Run bakery_next again.')
@@ -198,5 +202,12 @@ export function reservations(db: DatabaseSync, repository: string) {
     if (!changed.changes) throw Error('Reservation changed')
     return stopped ? { released: true } : next
   }
-  return { list, claim, finish }
+  function started(own:Claim,revision:string) {
+    const next={...own,started:true,revision}
+    const result=db.prepare('UPDATE reservations SET payload=? WHERE repo=? AND number=? AND payload=? AND released=0')
+      .run(JSON.stringify(next),repo,own.number,JSON.stringify(own))
+    if(!result.changes || own.expires<=Date.now())throw Error('Worker changed. Reconcile before starting.')
+    return next
+  }
+  return { list, claim, finish, started }
 }

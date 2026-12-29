@@ -27,3 +27,13 @@ Run `pnpm test` for local Git compare-and-swap, process interruption, conflictin
 ## Measure the result
 
 Compare equivalent work over two seven-day periods. Count unique issues with verified default-branch delivery per day. Exclude duplicate requests, verification-only PRs and train wrappers. Track p50 and p90 from verification to approval, approval to integration, and integration to green main. Report oldest unfinished work, blocked approval time, duplicate compute minutes, regressions and reopens. Compare by size, risk and platform. Do not infer wasted capacity from partially filled batches.
+
+## Coordinating several machines
+
+A worker identity belongs to a named slot on one device. Run `bakery agent NAME --via HOST` on a trusted peer to generate its SSH stdio configuration. Use the local form without `--via` on the designated host. The host needs a signed-in desktop companion, exactly one matching repository marker and the account/repository binding or explicit coordinator environment setting. Registering a slot creates no compute job. The roster shows recorded identities, including idle and disconnected workers.
+
+Keep one lead thread. On each handoff, review `bakery_team` and the current `bakery_swarm` snapshot. Refresh the oldest overlapping PRs first. Age is measured from the last commit, not from approval. Start independent verification as soon as an author hands off. Preserve one integration writer. Never wait to fill a train. Track the exact tested target and head. Reject stale evidence when either changes. A stopped worker can recover a lost fence by its original take request ID. Expiry alone never proves a worker stopped.
+
+For BakeNative, lifecycle updates run on explicit MCP events. A verified delivery requires the current default branch, matching parent and exact PR or train evidence, independent checks and required successful CI. A closed PR with missing evidence stays visible for reconciliation. A maintainer controls the verified workflow label. If main has moved beyond the landing or GitHub evidence is incomplete, request manual reconciliation. Do not infer verification from a later green run.
+
+Measure completed verified deliveries per hour, oldest open PR age, rechecks after base changes and blocked slots together. More builders help only when verification and integration keep up. A local fixture drains 16 equal independent tickets in 16, 8, 4 and 2 scheduling rounds with 1, 2, 4 and 8 slots respectively. This measures scheduling capacity only. No paid workers run in this test.

@@ -52,6 +52,7 @@ export async function checks(get: Get, root: string, sha: string) {
 export type PullSummary = {
   profile?: ReturnType<typeof profile>
   updatedAt?: string
+  headAt?: string
   train?: Signal
   mergeable?: string
   number: number
@@ -71,7 +72,16 @@ export type PullSummary = {
   failedChecks: string[]
 }
 
-export function orderPulls(pulls: PullSummary[], branch: string) {
+export function orderPulls(pulls: PullSummary[], branch: string, main?: string) {
+  const touched = new Map<string, number[]>()
+  for (const p of pulls) {
+    if (p.labels.includes('queue: waiting')) continue
+    for (const file of p.files ?? []) {
+      const others = touched.get(file) ?? []
+      others.push(p.number)
+      touched.set(file, others)
+    }
+  }
   const parents = new Set(pulls.map((p) => p.target).filter((b) => b !== branch))
   const ranked = pulls.map((p) => {
     const dependsOn =
@@ -103,23 +113,28 @@ export function orderPulls(pulls: PullSummary[], branch: string) {
                   : p.review === 'APPROVED'
                     ? 'Verify integration'
                     : 'Review changes'
-    const nextAction = action === 'Request independent queue approval' && p.profile?.risk === 'Sensitive'
+    const overlaps = [...new Set((p.files ?? []).flatMap(file => touched.get(file) ?? []))].filter(n => n !== p.number)
+    const moved = !!main && p.target === branch && p.base !== main
+    const nextAction = action === 'Parked' ? action : moved ? 'Refresh target' : action === 'Request independent queue approval' && p.profile?.risk === 'Sensitive'
       ? 'Verify impact before approval' : action
-    const age = Date.parse(p.updatedAt)
+    const age = Date.parse(p.headAt ?? p.updatedAt)
+    const waitingHours = Number.isFinite(age) ? Math.max(0, Math.floor((Date.now()-age)/3600000)) : null
     const rank = !p.train ? (blocker ? 0 : p.draft || dependsOn.length ? 3 : failed || changes ? 1 : 2)
-      : action === 'Parked' ? 9 : blocker ? 0 : action === 'Verify approval on head' ? 1
+      : action === 'Parked' ? 9 : moved || blocker || (overlaps.length && p.mergeable === 'CONFLICTING') ? 0 : action === 'Verify approval on head' ? 1
       : action === 'Request independent queue approval' ? 2 : action === 'Track checks' ? 5 : 3
     return {
       ...p,
       dependsOn,
+      overlaps,
+      waitingHours,
       blocker,
       nextAction,
       rank,
-      weight: !p.train ? 0 : Date.now() - age >= 12 * 3600_000 ? -1 :
+      weight: !p.train ? 0 : waitingHours >= 12 ? -1 :
         p.profile?.size === 'S' && p.profile.risk === 'Low risk' ? 0 : 1,
     }
   })
-  return ranked.sort((a, b) => a.rank - b.rank || a.weight - b.weight ||
+  return ranked.sort((a, b) => a.rank - b.rank || a.weight - b.weight || (a.train && b.train && a.weight === -1 ? b.waitingHours - a.waitingHours : 0) ||
     (a.train && b.train ? a.number - b.number : b.number - a.number)).map(({ rank, weight, ...p }) => p)
 }
 
@@ -163,7 +178,7 @@ export async function openPulls(
         labels(first:100){nodes{name}} reviewDecision ${native ? 'mergeable baseRef{target{oid}}' : ''}
         additions deletions updatedAt changedFiles files(first:100){nodes{path} pageInfo{hasNextPage endCursor}}
         closingIssuesReferences(first:50){pageInfo{hasNextPage} nodes{number repository{nameWithOwner}}}
-        commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(last:50){
+        commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(last:50){
           pageInfo{hasPreviousPage}
           nodes{... on CheckRun{name conclusion ${native ? checkFields : ''}} ... on StatusContext{context state ${native ? 'description' : ''}}}
         }}}}}
@@ -204,6 +219,7 @@ export async function openPulls(
         title: p.title,
         url: p.url,
         updatedAt: p.updatedAt,
+        headAt: commit?.committedDate,
         profile: files.length === p.changedFiles && Number.isSafeInteger(p.additions + p.deletions)
           ? profile(files, p.additions + p.deletions) : undefined,
         ...(train ? { train, mergeable: p.mergeable } : {}),
@@ -248,7 +264,11 @@ export async function overview(get: Get, repo: string, query?: Parameters<typeof
     openPulls(get, repo, query),
   ])
   const main = await checks(get, root, base.commit.sha)
-  return { branch, main, truncated: pulls.truncated, pulls: orderPulls(pulls.rows, branch) }
+  if (query && repo.toLowerCase() === bakeNative) {
+    const current = await get(root + '/branches/' + encodeURIComponent(branch))
+    if (current.commit.sha !== main.sha) throw Error('Default branch moved during sync. Refresh before assigning work.')
+  }
+  return { branch, main, truncated: pulls.truncated, pulls: orderPulls(pulls.rows, branch, repo.toLowerCase() === bakeNative ? main.sha : undefined) }
 }
 
 export async function gate(get: Get, repo: string, number: number, query?: Parameters<typeof openPulls>[2]) {

@@ -1,10 +1,13 @@
+import { advance, completeDelivery } from './lifecycle.ts'
+import { verificationSlices } from './triage.ts'
+import { team, type Member } from './team.ts'
 import { issueTrack } from './triage.ts'
 import { bakeNative } from './bakeNative.ts'
 import { planTrains } from './train.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { auth, api, createLabel } from './auth.ts'
+import { auth, api, createLabel, patchStatus } from './auth.ts'
 import { repository, publicGet } from './github.ts'
 import type { Ticket } from './src/issues.ts'
 import { row } from './src/mobileData.ts'
@@ -14,13 +17,20 @@ import { database } from './engine.ts'
 import { dataDir } from './paths.ts'
 import { plan, reservations, pullLinks, validClaim } from './queue.ts'
 import { overview, gate, openPulls } from './delivery.ts'
-import { coordinatorLabel } from './setup.ts'
+import { coordinatorLabel, configuredFor } from './setup.ts'
 import { ensureLabels, designated } from './labels.ts'
 
 export const previewLimit = 16
 
 type Args = {
   repo: string
+  role?: Member['role']
+  capabilities?: string[]
+  verdict?: 'pass' | 'blocked' | 'released'
+  kind?: 'issue' | 'check'
+  previousHead?: string
+  main?: string
+  pull?: number
   ifApproved?: readonly number[]
   account?: string
   capability?: string
@@ -39,8 +49,8 @@ type Args = {
   evidence?: string
 }
 let db: DatabaseSync
-function coordinator(repo: string) {
-  if (process.env.BAKERY_COORDINATOR?.toLowerCase() !== repo) return null
+function coordinator(repo: string, account: string) {
+  if (!configuredFor(repo, account)) return null
   if (!db) {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 })
     db = new DatabaseSync(join(dataDir, 'coordination.sqlite'))
@@ -64,6 +74,17 @@ export async function liveIssues(root: string, get: (path: string) => Promise<an
     if (!issue.pull_request) rows.push(row(issue))
   }
   return rows
+}
+
+export async function confirmEmpty(query: ReturnType<typeof repository>, sha: string) {
+  const result = await query(`issues(states:OPEN,first:1){totalCount}
+    pullRequests(states:OPEN,first:1){totalCount} defaultBranchRef{target{oid}}`)
+  if (
+    result.issues?.totalCount !== 0 ||
+    result.pullRequests?.totalCount !== 0 ||
+    result.defaultBranchRef?.target?.oid !== sha
+  )
+    throw Error('Repository changed. Refresh before declaring completion.')
 }
 
 export async function coordinate(action: string, args: Args): Promise<unknown> {
@@ -104,11 +125,11 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     const snapshot = await overview(get, repo, repository(repo, id))
     if (snapshot.truncated || (await auth('status')).id !== id) throw Error('Refresh the train snapshot.')
     const { branch, main, pulls } = snapshot
-    if (args.ifApproved?.some(n => !pulls.some(p => p.number === n))) throw Error('Refresh open PRs.')
+    if (args.ifApproved?.some((n) => !pulls.some((p) => p.number === n))) throw Error('Refresh open PRs.')
     return planTrains(pulls, { branch, sha: main.sha, state: main.state }, [], args.ifApproved)
   }
   if (action === 'gate') return gate(get, repo, args.number, id ? repository(repo, id) : undefined)
-  const configured = coordinator(repo)
+  const configured = coordinator(repo, id)
   let local: ReturnType<typeof coordinator> = null
   // Never select work from a local draft or a stale search result.
   async function loadBoard(): Promise<Dashboard> {
@@ -117,9 +138,19 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     const started = Date.now()
     let snapshot: { rows: Ticket[]; delivery: Awaited<ReturnType<typeof overview>> }
     try {
-      if (configured && (await designated(repo, get, coordinatorLabel()))) local = configured
+      local = configured && (await designated(repo, get, coordinatorLabel())) ? configured : null
       const rows = await liveIssues(root, get)
       const delivery = await overview(get, repo, id ? repository(repo, id) : undefined)
+      if (
+        local &&
+        !rows.length &&
+        !delivery.pulls.length &&
+        !delivery.truncated &&
+        delivery.main.state === 'passed'
+      ) {
+        if (!(await designated(repo, get, coordinatorLabel()))) throw Error('Refresh the coordinator.')
+        await confirmEmpty(repository(repo, id), delivery.main.sha)
+      }
       snapshot = { rows, delivery }
     } catch (error) {
       if ((await auth('status')).id !== id) throw Error('Account changed')
@@ -150,20 +181,193 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
       snapshot.delivery,
       snapshot.rows,
       local?.list() ?? [],
-      args.limit ?? 8,
+      action === 'take' ? snapshot.rows.length : (args.limit ?? 8),
       local ? inspections(db, repo).list() : [],
+      local ? team(db, repo).summary(snapshot.delivery.pulls) : null,
     )
   }
   if (action === 'next' || action === 'swarm') {
     const board = await loadBoard()
     return action === 'next' ? board : frame(board, args.limit ?? 6)
   }
+  const stopping = action === 'recover' || (action === 'report_check' && args.verdict === 'released')
   const releasingPull = action === 'finish_pull' && args.outcome === 'released'
   local =
-    configured && (action === 'release' || releasingPull || (await designated(repo, get, coordinatorLabel())))
+    configured &&
+    (stopping || action === 'release' || releasingPull || (await designated(repo, get, coordinatorLabel())))
       ? configured
       : null
   if (!local) throw Error('Use the designated BAKERY_COORDINATOR for this repository.')
+  if (
+    [
+      'recover',
+      'refresh_handoff',
+      'register',
+      'team',
+      'take',
+      'start',
+      'submit',
+      'report_check',
+      'verify_main',
+    ].includes(action)
+  ) {
+    const members = team(db, repo)
+    const agent = process.env.BAKERY_AGENT
+    if (action === 'team') {
+      const board = await loadBoard()
+      if (board.stale === true || board.truncated || !board.team)
+        throw Error('Refresh the designated coordinator.')
+      return {
+        ...board.team,
+        progress: board.progress,
+        next: board.next,
+        reservations: board.reservations,
+        main: board.main,
+        work: board.team.work.map((w) => ({
+          ...w,
+          gate: board.pulls.find((p) => p.number === w.number)?.nextAction,
+        })),
+      }
+    }
+    if (!agent || !id) throw Error('Use bakery agent NAME and sign in on the coordinator.')
+    if (action === 'register')
+      return members.register({ agent, role: args.role, capabilities: args.capabilities })
+    const worker = members.member(agent)
+    if (action === 'recover' && args.stopped) return members.recover(agent, args.requestId, args.kind)
+    const owned = () =>
+      local
+        .list()
+        .find(
+          (c) =>
+            c.owner === agent && c.number === args.number && c.fence === args.fence && c.expires > Date.now(),
+        )
+    const patch = async (path, status) => {
+      if (repo !== bakeNative || !(await designated(repo, get, coordinatorLabel())) || !owned())
+        throw Error('Worker changed.')
+      return patchStatus(id, path, status)
+    }
+    if (action === 'start') {
+      const claim = owned()
+      if (!claim || worker.role !== 'implement') throw Error('Active worker reservation required.')
+      await coordinate('validate_start', {
+        repo,
+        account: id,
+        number: claim.number,
+        revision: claim.revision,
+        fence: claim.fence,
+      })
+      if (repo !== bakeNative) return claim
+      const updated = await advance(claim, 'In progress', get, patch)
+      return updated ? local.started(claim, updated.updated_at) : claim
+    }
+    if (action === 'verify_main') {
+      if (repo !== bakeNative || worker.role !== 'verify')
+        throw Error('Independent BakeNative verifier required.')
+      const { number: issue, pull: number, head, base, main, revision } = args
+      const query = repository(repo, id)
+      const refs =
+        await query(`issue(number:${issue}){closedByPullRequestsReferences(first:2,includeClosedPrs:true){
+        totalCount nodes{number headRefOid repository{nameWithOwner}}}}
+        pullRequest(number:${number}){headRefOid files(first:100){nodes{path} pageInfo{hasNextPage}}}`)
+      const linked = refs.issue?.closedByPullRequestsReferences
+      const pr = refs.pullRequest
+      if (
+        linked?.totalCount !== 1 ||
+        linked.nodes[0]?.number !== number ||
+        linked.nodes[0].headRefOid !== head ||
+        linked.nodes[0].repository.nameWithOwner !== repo ||
+        pr?.headRefOid !== head ||
+        pr.files.pageInfo.hasNextPage ||
+        !members.verified(
+          agent,
+          issue,
+          number,
+          head,
+          base,
+          verificationSlices(pr.files.nodes.map((f) => f.path)),
+        )
+      )
+        throw Error('Check all closing links and independent verification results.')
+      const updated = await completeDelivery(
+        { issue, number, head, base, main, revision },
+        get,
+        async (path, value) => {
+          if (
+            !(await designated(repo, get, coordinatorLabel())) ||
+            (await get(root + '/branches/main')).commit.sha !== main
+          )
+            throw Error('Coordinator or main changed.')
+          return patchStatus(id, path, value)
+        },
+      )
+      members.completed(issue, number, head, main)
+      return {
+        issue,
+        number,
+        main,
+        head,
+        state: updated.state,
+        reason: updated.state_reason,
+        next: 'Have a maintainer replace bakery:ready with bakery:verified before dependents can start.',
+      }
+    }
+    if (action === 'report_check' && args.verdict === 'released')
+      return members.finish(agent, args.fence, 'released', args.evidence)
+    if (action === 'take' && worker.role === 'implement') {
+      const board = await loadBoard()
+      if (board.stale === true || board.truncated || !board.team) throw Error('Refresh before taking work.')
+      const current = local.list().find((r) => r.owner === agent)
+      const candidates = current
+        ? board.held.filter((r) => r.number === current.number)
+        : board.ready.filter(
+            (r) =>
+              (!r.assign || worker.capabilities.includes(r.assign)) &&
+              r.scope.devices.every((d) => worker.capabilities.includes(d)),
+          )
+      for (const issue of candidates) {
+        if (!current && local.list().some((c) => c.number === issue.number)) continue
+        try {
+          const claim = await coordinate('claim', {
+            repo,
+            account: id,
+            number: issue.number,
+            revision: issue.revision,
+            scope: issue.scope,
+            owner: agent,
+            requestId: args.requestId,
+          })
+          return { next: 'implement', issue, claim, base: board.main.sha }
+        } catch (error) {
+          if (current || !local.list().some((c) => c.number === issue.number && c.owner !== agent))
+            throw error
+        }
+      }
+      return { next: 'wait', reason: 'No independent issue matches this worker.' }
+    }
+    const snapshot = await overview(get, repo, repository(repo, id))
+    if (
+      snapshot.truncated ||
+      (await auth('status')).id !== id ||
+      !(await designated(repo, get, coordinatorLabel()))
+    )
+      throw Error('Refresh the coordinator and PR evidence.')
+    if (action === 'take') {
+      const check = members.take(agent, args.requestId, snapshot.pulls)
+      return check ? { next: 'verify', readOnly: true, check } : { next: 'wait' }
+    }
+    if (!args.stopped) throw Error('Confirm the worker stopped.')
+    const pull = snapshot.pulls.find((p) => p.number === (args.pull ?? args.number))
+    if (!pull) throw Error('Refresh the linked PR.')
+    if (action === 'report_check') return members.finish(agent, args.fence, args.verdict, args.evidence, pull)
+    if (pull.head !== args.head || pull.base !== args.base)
+      throw Error('PR changed. Refresh before handing off.')
+    if (action === 'refresh_handoff')
+      return members.refresh(agent, args.number, args.previousHead, pull, args.evidence)
+    const claim = owned()
+    if (claim && repo === bakeNative && claim.started && pull.issues.includes(args.number))
+      await advance(claim, 'In review', get, patch)
+    return members.submit(agent, args.number, args.fence, pull, args.evidence)
+  }
   if (action === 'claim_pull' || action === 'finish_pull') {
     const ledger = inspections(db, repo)
     const { number, fence, outcome, evidence, owner, requestId, head, base } = args
@@ -192,14 +396,16 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     get(path + '/dependencies/blocked_by?per_page=100'),
   ])
   const live = row(issue)
+  const continuing =
+    (action === 'renew' || action === 'validate_start') &&
+    claims.some((c) => c.started && c.fence === args.fence && c.number === args.number)
   const index = rows.findIndex((r) => r.number === args.number)
   if (
     index < 0 ||
     issue.pull_request ||
     live.repo.toLowerCase() !== repo ||
     live.revision !== args.revision ||
-    live.group !== 'Open' ||
-    live.stage !== 'Todo' ||
+    (continuing ? live.stage !== 'In Progress' : live.group !== 'Open' || live.stage !== 'Todo') ||
     live.workflow !== 'ready' ||
     live.children ||
     live.owners.length ||
@@ -220,6 +426,13 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
   const linked = pullLinks(pulls.rows, rows)
   if ((await auth('status')).id !== id) throw Error('Account changed')
   if (!(await designated(repo, get, coordinatorLabel()))) throw Error('Coordinator changed')
+  if (action === 'validate_start') {
+    const current = local.list()
+    const claim = current.find((c) => c.number === args.number && c.fence === args.fence)
+    if (!claim || claim.expires <= Date.now() || !validClaim(rows, claim, current, linked))
+      throw Error('Reservation changed before start.')
+    return claim
+  }
   if (action === 'renew') {
     const own = claims.find((c) => c.number === args.number && c.fence === args.fence)
     if (!own || own.revision !== args.revision)
@@ -258,6 +471,7 @@ export function dashboard(
   claims: ReturnType<ReturnType<typeof reservations>['list']>,
   limit: number,
   records: Inspection[] = [],
+  roster: ReturnType<ReturnType<typeof team>['summary']> | null = null,
 ) {
   const pulls = delivery.pulls.map(({ files, ...p }) => {
     const inspection = records.find(
@@ -265,6 +479,23 @@ export function dashboard(
         r.number === p.number &&
         (r.outcome === 'active' || (r.head === p.head && r.base === p.base && r.expires > Date.now())),
     )
+    const handoff = roster?.work.find((w) => w.number === p.number)
+    if (handoff) {
+      const pending = handoff.next !== 'Check independent approval'
+      const approval = [
+        'Request independent queue approval',
+        'Verify approval on head',
+        'Verify impact before approval',
+        'Review changes',
+        'Verify integration',
+      ].includes(p.nextAction)
+      return {
+        ...p,
+        inspection: inspection ?? null,
+        handoff,
+        nextAction: pending && approval ? handoff.next : p.nextAction,
+      }
+    }
     if (!inspection) return { ...p, inspection: null }
     const nextAction =
       inspection.outcome === 'active'
@@ -281,31 +512,58 @@ export function dashboard(
   if (delivery.truncated)
     for (const item of waiting) if (item.reason === 'capacity') item.reason = 'verify_pr_links'
   const byNumber = new Map(rows.map((r) => [r.number, r]))
-  const ready = candidates.map(i => ({ ...i, track: issueTrack(i) }))
-  const held = waiting.map(wait => {
+  const ready = candidates.map((i) => ({ ...i, track: issueTrack(i) }))
+  const held = waiting.map((wait) => {
     const issue = byNumber.get(wait.number)
     return { ...issue, ...wait, track: issueTrack(issue, wait.reason) }
   })
 
   const main = delivery.main.state
-  const next =
-    main === 'failed' || main === 'cancelled'
+  const progress = {
+    issues: ready.length + held.length,
+    pulls: pulls.length,
+    awaitingMain: roster?.awaitingMain.length ?? 0,
+    active:
+      claims.length +
+      records.filter((r) => r.outcome === 'active').length +
+      (roster?.checks.filter((c) => c.outcome === 'active').length ?? 0),
+    ready: ready.length + held.filter((h) => h.reason === 'capacity').length,
+  }
+  const clear = !progress.issues && !progress.pulls && !progress.awaitingMain && !progress.active
+  const next = delivery.truncated
+    ? 'refresh_required'
+    : main === 'failed' || main === 'cancelled'
       ? 'restore_main_ci'
       : main !== 'passed'
         ? 'inspect_main_ci'
-        : pulls.some(
-              (p) =>
-                !p.inspection && p.nextAction !== 'Parked' &&
-                (!p.draft ||
-                  p.blocker ||
-                  ['FAILURE', 'ERROR'].includes(p.ci) ||
-                  p.review === 'CHANGES_REQUESTED'),
-            )
-          ? 'inspect_pull_gates'
-          : ready.length
-            ? 'claim_scoped_work'
-            : 'triage'
+        : progress.awaitingMain
+          ? 'verify_landing'
+          : clear
+            ? roster
+              ? 'complete'
+              : 'confirm_with_coordinator'
+            : roster?.work.length
+              ? 'follow_handoff'
+              : pulls.some(
+                    (p) =>
+                      !('handoff' in p && p.handoff) &&
+                      !p.inspection &&
+                      p.nextAction !== 'Parked' &&
+                      (!p.draft ||
+                        p.blocker ||
+                        ['FAILURE', 'ERROR'].includes(p.ci) ||
+                        p.review === 'CHANGES_REQUESTED'),
+                  )
+                ? 'inspect_pull_gates'
+                : ready.length
+                  ? 'claim_scoped_work'
+                  : progress.active
+                    ? 'monitor_workers'
+                    : pulls.length
+                      ? 'reconcile_pulls'
+                      : 'triage'
   return {
+    progress,
     repo,
     authority,
     next,
@@ -314,6 +572,7 @@ export function dashboard(
     canApprove: false,
     canMerge: false,
     ...delivery,
+    team: roster,
     pulls,
     ready,
     held,

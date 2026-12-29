@@ -1,0 +1,322 @@
+import { randomUUID } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
+import { reservations, type Claim } from './queue.ts'
+import { inspections } from './inspection.ts'
+import type { PullSummary } from './delivery.ts'
+
+export type Member = { agent: string; role: 'implement' | 'verify'; capabilities: string[] }
+type Work = { number: number; head: string; base: string }
+type Check = Work & {
+  agent: string
+  check: string
+  requestId: string
+  fence: string
+  expires: number
+  outcome: 'active' | 'pass' | 'blocked' | 'released'
+  evidence?: string
+}
+type Report = Work & { agent: string; issue: number; evidence: string; at: number }
+type LivePull = Pick<PullSummary, 'number' | 'head' | 'base' | 'profile' | 'issues' | 'labels'>
+
+export function team(db: DatabaseSync, repo: string) {
+  const jobs = reservations(db, repo)
+  const reviews = inspections(db, repo)
+  db.exec(`CREATE TABLE IF NOT EXISTS agents(repo TEXT, agent TEXT, payload TEXT, seen INTEGER, PRIMARY KEY(repo,agent));
+    CREATE TABLE IF NOT EXISTS landings(repo TEXT, issue INTEGER, number INTEGER, head TEXT, sha TEXT, PRIMARY KEY(repo,issue));
+    CREATE TABLE IF NOT EXISTS reports(repo TEXT, fence TEXT, payload TEXT, PRIMARY KEY(repo,fence));
+    CREATE TABLE IF NOT EXISTS slices(repo TEXT, request TEXT, payload TEXT, PRIMARY KEY(repo,request));`)
+  function atomic<T>(run: () => T) {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = run()
+      db.exec('COMMIT')
+      return result
+    } catch (e) {
+      db.exec('ROLLBACK')
+      throw e
+    }
+  }
+  function register(member: Member) {
+    if (
+      jobs.list().some((j) => j.owner === member.agent) ||
+      checks().some((c) => c.agent === member.agent && c.outcome === 'active')
+    ) {
+      const existing = db
+        .prepare('SELECT payload FROM agents WHERE repo=? AND agent=?')
+        .get(repo, member.agent)
+      if (existing?.payload !== JSON.stringify(member)) throw Error('Stop active work before changing roles.')
+    }
+    db.prepare('INSERT OR REPLACE INTO agents VALUES(?,?,?,?)').run(
+      repo,
+      member.agent,
+      JSON.stringify(member),
+      Date.now(),
+    )
+    return member
+  }
+  function member(agent: string) {
+    const row = db.prepare('SELECT payload FROM agents WHERE repo=? AND agent=?').get(repo, agent)
+    if (!row) throw Error('Register this agent first.')
+    db.prepare('UPDATE agents SET seen=? WHERE repo=? AND agent=?').run(Date.now(), repo, agent)
+    return JSON.parse(String(row.payload)) as Member
+  }
+  const checks = (): Check[] =>
+    db
+      .prepare('SELECT payload FROM slices WHERE repo=? ORDER BY rowid')
+      .all(repo)
+      .map((r) => JSON.parse(String(r.payload)))
+  const reports = (): Report[] =>
+    db
+      .prepare('SELECT payload FROM reports WHERE repo=? ORDER BY rowid DESC')
+      .all(repo)
+      .map((r) => JSON.parse(String(r.payload)))
+  function latest() {
+    const seen = new Set<number>()
+    return reports().filter((r) => !seen.has(r.issue) && seen.add(r.issue))
+  }
+  function recover(agent: string, requestId: string, kind: 'issue' | 'check') {
+    return atomic(() => {
+      if (kind === 'issue') {
+        const row = db
+          .prepare('SELECT payload,released FROM reservations WHERE repo=? AND request=?')
+          .get(repo, requestId)
+        const claim: Claim = row && JSON.parse(String(row.payload))
+        if (!claim || claim.owner !== agent) throw Error('Unknown reservation.')
+        if (!row.released) jobs.finish(claim.number, claim.fence, true)
+      } else {
+        const job = checks().find((c) => c.agent === agent && c.requestId === requestId)
+        if (!job || !['active', 'released'].includes(job.outcome)) throw Error('Unknown or completed check.')
+        if (job.outcome === 'active')
+          db.prepare('UPDATE slices SET payload=? WHERE repo=? AND request=?').run(
+            JSON.stringify({ ...job, outcome: 'released' }),
+            repo,
+            requestId,
+          )
+      }
+      return { released: true }
+    })
+  }
+  function refresh(agent: string, issue: number, previousHead: string, pull: LivePull, evidence: string) {
+    return atomic(() => {
+      const old = reports().find((r) => r.issue === issue)
+      if (
+        !old ||
+        old.agent !== agent ||
+        old.number !== pull.number ||
+        !pull.issues.includes(issue) ||
+        !evidence.trim()
+      )
+        throw Error('Original owner and linked PR required.')
+      if (same(old, pull) && old.evidence === evidence) return old
+      if (
+        old.head !== previousHead ||
+        checks().some((c) => c.number === pull.number && c.outcome === 'active')
+      )
+        throw Error('Refresh the handoff and confirm all checks stopped.')
+      const report = { ...old, head: pull.head, base: pull.base, evidence, at: Date.now() }
+      db.prepare('INSERT INTO reports VALUES(?,?,?)').run(repo, randomUUID(), JSON.stringify(report))
+      return report
+    })
+  }
+  function submit(agent: string, issue: number, fence: string, pull: LivePull, evidence: string) {
+    return atomic(() => {
+      const old = db.prepare('SELECT payload FROM reports WHERE repo=? AND fence=?').get(repo, fence)
+      const report = { agent, issue, number: pull.number, head: pull.head, base: pull.base, evidence }
+      if (old) {
+        const { at, ...saved } = JSON.parse(String(old.payload))
+        if (JSON.stringify(saved) !== JSON.stringify(report))
+          throw Error('Report changed. Reconcile the original submission.')
+        return { ...saved, at } as Report
+      }
+      const claim = jobs.list().find((j) => j.number === issue && j.owner === agent && j.fence === fence)
+      if (!claim || claim.expires <= Date.now() || !pull.issues.includes(issue) || !evidence.trim())
+        throw Error('An active reservation and an explicitly linked PR are required.')
+      const saved = { ...report, at: Date.now() }
+      jobs.finish(issue, fence, true)
+      db.prepare('INSERT INTO reports VALUES(?,?,?)').run(repo, fence, JSON.stringify(saved))
+      return saved
+    })
+  }
+  const same = (p: Work, q: Work) => p.number === q.number && p.head === q.head && p.base === q.base
+  function take(agent: string, requestId: string, pulls: LivePull[]) {
+    return atomic(() => {
+      const worker = member(agent)
+      if (worker.role !== 'verify') throw Error('Register for verification first.')
+      const list = checks()
+      const retry = list.find((c) => c.requestId === requestId)
+      if (retry) {
+        if (
+          retry.agent !== agent ||
+          retry.outcome !== 'active' ||
+          retry.expires <= Date.now() ||
+          !pulls.some((p) => same(p, retry) && !p.labels.includes('queue: waiting'))
+        )
+          throw Error('Reconcile the previous check.')
+        return retry
+      }
+      if (
+        list.some((c) => c.agent === agent && c.outcome === 'active') ||
+        jobs.list().some((j) => j.owner === agent)
+      )
+        throw Error('Finish the current assignment first.')
+      const submitted = latest()
+      const reserved = reviews.list()
+      for (const p of pulls) {
+        if (
+          !p.head ||
+          !p.base ||
+          p.labels.includes('queue: waiting') ||
+          !submitted.some((r) => r.number === p.number && r.head === p.head && p.issues.includes(r.issue)) ||
+          submitted.some((r) => r.number === p.number && r.agent === agent) ||
+          reserved.some((r) => r.number === p.number && r.outcome === 'active')
+        )
+          continue
+        const prior = list.filter((c) => c.number === p.number && c.outcome !== 'released')
+        if (
+          prior.some(
+            (c) => (c.outcome === 'active' && !same(c, p)) || (c.outcome === 'blocked' && same(c, p)),
+          )
+        )
+          continue
+        for (const check of p.profile?.slices ?? []) {
+          if (!worker.capabilities.includes(check) || prior.some((c) => same(c, p) && c.check === check))
+            continue
+          const job: Check = {
+            number: p.number,
+            head: p.head,
+            base: p.base,
+            check,
+            agent,
+            requestId,
+            fence: randomUUID(),
+            expires: Date.now() + 900000,
+            outcome: 'active',
+          }
+          db.prepare('INSERT INTO slices VALUES(?,?,?)').run(repo, requestId, JSON.stringify(job))
+          return job
+        }
+      }
+      return null
+    })
+  }
+  function finish(
+    agent: string,
+    fence: string,
+    outcome: Exclude<Check['outcome'], 'active'>,
+    evidence: string,
+    live?: LivePull,
+  ) {
+    return atomic(() => {
+      const job = checks().find((c) => c.fence === fence && c.agent === agent)
+      if (!job) throw Error('Unknown verification assignment.')
+      if (job.outcome === outcome && job.evidence === evidence) return job
+      if (
+        job.outcome !== 'active' ||
+        (outcome !== 'released' &&
+          (!live ||
+            !same(job, live) ||
+            job.expires <= Date.now() ||
+            live.labels.includes('queue: waiting') ||
+            !evidence.trim()))
+      )
+        throw Error('Stale assignment. Confirm stop and release the check.')
+      const saved = { ...job, outcome, evidence }
+      db.prepare('UPDATE slices SET payload=? WHERE repo=? AND request=?').run(
+        JSON.stringify(saved),
+        repo,
+        job.requestId,
+      )
+      return saved
+    })
+  }
+  function completed(issue: number, number: number, head: string, main: string) {
+    db.prepare('INSERT OR REPLACE INTO landings VALUES(?,?,?,?,?)').run(repo, issue, number, head, main)
+  }
+  function summary(pulls: LivePull[]) {
+    const all = checks()
+    const roster = db
+      .prepare('SELECT payload,seen FROM agents WHERE repo=?')
+      .all(repo)
+      .map((r) => ({ ...(JSON.parse(String(r.payload)) as Member), seen: Number(r.seen) }))
+    const submissions = latest()
+    const landed = db.prepare('SELECT * FROM landings WHERE repo=?').all(repo)
+    const awaitingMain = submissions
+      .filter(
+        (r) =>
+          !pulls.some((p) => p.number === r.number) &&
+          !landed.some((l) => l.issue === r.issue && l.number === r.number && l.head === r.head),
+      )
+      .map((r) => ({ ...r, next: 'Check closure and main evidence' }))
+    const reserved = reviews.list()
+    const work = pulls.flatMap((p) => {
+      const report = submissions.find((r) => r.number === p.number)
+      if (!report) return []
+      const relevant = all.filter((c) => same(c, p) && c.outcome !== 'released')
+      const missing = p.profile?.slices.filter(
+        (check) => !relevant.some((c) => c.check === check && c.outcome === 'pass'),
+      )
+      const next =
+        report.head !== p.head || !p.issues.includes(report.issue)
+          ? 'Refresh handoff'
+          : p.labels.includes('queue: waiting')
+            ? 'Parked'
+            : reserved.some((r) => r.number === p.number && r.outcome === 'active')
+              ? 'Finish existing inspection'
+              : all.some(
+                    (c) =>
+                      c.number === p.number &&
+                      c.outcome === 'active' &&
+                      (c.expires <= Date.now() || !same(c, p)),
+                  )
+                ? 'Confirm worker stopped'
+                : relevant.some((c) => c.outcome === 'blocked')
+                  ? 'Return to owner'
+                  : !missing || missing.length
+                    ? 'Verify changes'
+                    : 'Check independent approval'
+      return [{ ...report, base: p.base, missing, next }]
+    })
+    return {
+      roster,
+      work,
+      awaitingMain,
+      checks: all.map(({ fence, requestId, ...c }) => c),
+      canMerge: false,
+      canApprove: false,
+    }
+  }
+  function verified(
+    agent: string,
+    issue: number,
+    number: number,
+    head: string,
+    base: string,
+    required: string[],
+  ) {
+    const report = reports().find((r) => r.issue === issue)
+    if (
+      !report ||
+      report.agent === agent ||
+      report.number !== number ||
+      report.head !== head ||
+      !required.length
+    )
+      return false
+    const results = checks().filter(
+      (c) => same(c, { number, head, base }) && c.outcome === 'pass' && c.agent !== report.agent,
+    )
+    return required.every((check) => results.some((c) => c.check === check))
+  }
+  return {
+    register: (m: Member) => atomic(() => register(m)),
+    member,
+    completed,
+    recover,
+    refresh,
+    submit,
+    take,
+    finish,
+    summary,
+    verified,
+  }
+}

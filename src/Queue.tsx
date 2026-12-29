@@ -74,7 +74,7 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
       if (AppState.currentState !== 'background' && Date.now() - (data?.synced ?? 0) >= 60000)
         refresh((n) => n + 1)
     }
-    const timer = setInterval(check, 300000)
+    const timer = setInterval(check, 60000)
     let background = AppState.currentState === 'background'
     const subscription = AppState.addEventListener('change', (state) => {
       if (state === 'background') background = true
@@ -245,15 +245,48 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
                   {data.branch} CI · {data.main.state}
                 </text>
                 <text className="flex-1 min-w-0 text-xs text-muted" numberOfLines={1}>
-                  {data.main.state === 'passed'
-                    ? 'Review open work before starting more'
-                    : 'Hold merges until checks pass'}
+                  {data.truncated ? 'Incomplete snapshot · Refresh' :
+                    data.main.state !== 'passed' ? 'Hold merges until checks pass' :
+                    data.next === 'complete' ? 'All work verified · 0 issues · 0 PRs' :
+                    data.next === 'confirm_with_coordinator' ? 'Check reservations on the coordinator' :
+                    data.progress.issues + ' issues · ' + data.progress.pulls + ' PRs · ' +
+                    data.progress.ready + ' ready · ' + data.progress.active + ' assigned'}
                 </text>
                 {width >= 650 && (
                   <text className="text-xs text-muted">
                     {data.authority === 'local-coordinator-only' ? 'Coordinator' : 'Recommendations only'}
                   </text>
                 )}
+              </view>
+            )}
+            {data.stale === false && tab === 'Next' && !!data.team?.roster.length && (
+              <view className="shrink-0">
+                <view className="flex-row section items-center gap-2">
+                  <Icon name="person" />
+                  <text className="font-medium">Team · {data.team.roster.length}</text>
+                </view>
+                {data.team.roster.map(member => {
+                  const claim = data.reservations.find(c=>c.owner===member.agent)
+                  const check = data.team.checks.find(c=>c.agent===member.agent && c.outcome==='active')
+                  const active = claim ?? check
+                  return (
+                    <view key={member.agent} className="flex-row items-center row">
+                      <Icon name={active ? 'In Progress' : 'Todo'} />
+                      <text className="font-medium" numberOfLines={1}>{member.agent.split('@')[0]}</text>
+                      <text className="text-xs text-muted flex-1 min-w-0" numberOfLines={1}>
+                        {member.role} · {member.agent.split('@')[1]?.slice(0,6)}
+                      </text>
+                      <text className="text-xs text-heading">{active?.expires <= Date.now() ? 'Confirm stop' :
+                        claim ? 'Issue #' + claim.number : check ? check.check + ' · PR #' + check.number : 'No assignment'}</text>
+                    </view>
+                  )
+                })}
+                {data.team.awaitingMain.map(item => (
+                  <view key={item.issue} className="flex-row items-center row">
+                    <text className="text-xs">PR #{item.number} · #{item.issue}</text>
+                    <text className="text-xs text-muted">{item.next}</text>
+                  </view>
+                ))}
               </view>
             )}
             {wave && data.stale === false && (
@@ -337,6 +370,10 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
                         </view>
                         <text className="text-xs text-muted leading-[18px]" numberOfLines={narrow ? 2 : 1}>
                           {[
+                            'handoff' in p && p.handoff && p.handoff.agent.split('@')[0],
+                            p.waitingHours >= 12 && p.waitingHours + 'h since commit',
+                            !!p.overlaps?.length && 'Shared files with #' + p.overlaps.join(', #'),
+                            'handoff' in p && p.handoff && p.handoff.next !== p.nextAction && p.handoff.next,
                             p.inspection && p.inspection.owner + ' · ' + p.inspection.outcome,
                             p.profile && p.profile.size + ' · ' + p.profile.risk,
                             p.draft ? 'Draft' : 'Open',
