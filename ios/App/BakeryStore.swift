@@ -12,6 +12,9 @@ final class BakeryStore: NativeModule {
     AsyncFunction("write") { (key: String, value: String) in
       _ = try Self.access(key, value)
     }
+    AsyncFunction("copyText") { (text: String) in
+      await MainActor.run { UIPasteboard.general.string = text }
+    }
     AsyncFunction("open") { (link: String) in
       guard let url = URL(string: link), ["https", "http"].contains(url.scheme?.lowercased()) else { return }
       _ = await UIApplication.shared.open(url)

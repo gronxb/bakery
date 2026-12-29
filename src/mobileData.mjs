@@ -61,10 +61,10 @@ export async function pull(repo, number, get, signedIn) {
   const path = 'repos/' + repo + '/issues/' + number
   const i = await get(path)
   const item = row(i)
-  const children = item.children ? await get(path + '/sub_issues?per_page=100') : []
-  const comments = i.comments
-    ? await get(path + '/comments?per_page=100&page=' + Math.ceil(i.comments / 100))
-    : []
+  const [children, comments] = await Promise.all([
+    item.children ? get(path + '/sub_issues?per_page=100') : [],
+    i.comments ? get(path + '/comments?per_page=100&page=' + Math.ceil(i.comments / 100)) : [],
+  ])
   return {
     ...item,
     body: i.body || '',

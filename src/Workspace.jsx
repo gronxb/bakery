@@ -1,11 +1,11 @@
 import React from 'react'
-import { View as V, Text as T, Pressable, ScrollView } from '@bake-native/react'
+import { View as V, Text as T, Pressable, ScrollView, ActivityIndicator } from '@bake-native/react'
 import { ios } from './mobile'
 import { Icon } from './Icon'
 
-export function Action({ icon, children, on, active = false }) {
+export function Action({ icon, children, on, label, active = false }) {
   return (
-    <Pressable onPress={on}>
+    <Pressable accessibilityLabel={label || icon} onPress={on}>
       <V className={'line action ' + (active ? 'chosen' : '')}>
         {icon && <Icon name={icon} />}
         {children && <T>{children}</T>}
@@ -92,8 +92,8 @@ export function Sidebar({ repo, pick, group, change, rows, sync }) {
       )}
       <V className="grow" />
       <V className="line footer">
-        <Icon name="lock" />
-        <T className="muted">{sync || 'Local'} · Publish off</T>
+        {sync ? <ActivityIndicator size={16} color="#70727d" accessibilityLabel="Syncing" /> : <Icon name="lock" />}
+        <T className="muted">Publish off</T>
       </V>
     </V>
   )

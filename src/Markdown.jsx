@@ -1,7 +1,31 @@
-import React, { memo, useState } from 'react'
+import React, { memo, useState, useEffect } from 'react'
 import { View as V, Text as T, Pressable } from '@bake-native/react'
-import { openLink } from './mobile'
+import { openLink, copyText } from './mobile'
 import { Action } from './Workspace'
+
+export function Copy({ source }) {
+  const [result, set] = useState('')
+  useEffect(() => {
+    if (!result) return
+    const timer = setTimeout(() => set(''), 1500)
+    return () => clearTimeout(timer)
+  }, [result])
+  if (!source) return null
+  return (
+    <Action
+      label="Copy Markdown"
+      icon={result || 'copy'}
+      on={async () => {
+        try {
+          await copyText(source)
+          set('check')
+        } catch {
+          set('close')
+        }
+      }}
+    />
+  )
+}
 
 function Runs({ runs, heading }) {
   return (

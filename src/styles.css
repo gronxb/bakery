@@ -43,7 +43,6 @@ body {
   max-width: 54%;
   width: 510px;
   border-left: 1px solid #e8e8ee;
-  animation: enter 180ms ease-out both;
 }
 .panel {
   padding: 14px;
@@ -275,4 +274,12 @@ body {
 }
 .phoneSearch {
   margin: 3px 12px 9px;
+}
+.metadata {
+  min-height: 30px;
+}
+.corner {
+  position: absolute;
+  left: 18px;
+  bottom: 18px;
 }

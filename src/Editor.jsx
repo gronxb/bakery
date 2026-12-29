@@ -43,11 +43,11 @@ export function Editor({ item, save }) {
   return (
     <V className="editor">
       <T className="title">{item.title}</T>
-      <V className="line">
+      <V className="line metadata">
         <T className="grow muted">
           {item.owners.join(', ') || 'Unassigned'}　·　{item.priority || 'No priority'}
         </T>
-        {item.sync !== 'conflict' && (
+        {!!item.items && item.sync !== 'conflict' && (
           <Action
             on={() => {
               start(item)
@@ -66,7 +66,7 @@ export function Editor({ item, save }) {
           <T className="muted">
             GitHub · {item.remoteTitle} · {item.remotePriority || 'No priority'}
           </T>
-          <Action on={() => save(item, null)}>Discard local changes</Action>
+          {!!item.items && <Action on={() => save(item, null)}>Discard local changes</Action>}
         </V>
       )}
     </V>

@@ -82,3 +82,23 @@ test('two devices converge on GitHub while only the original device sees its pen
     remote.title,
   )
 })
+
+test('a slow sub-issue response does not delay the comment request or expose partial details', async () => {
+  const children = Promise.withResolvers()
+  const seen = []
+  const db = device()
+  const get = async (path) => {
+    seen.push(path)
+    if (path.endsWith('/issues/7')) return { ...issue, comments: 1, sub_issues_summary: { total: 1 } }
+    if (path.includes('/sub_issues')) return children.promise
+    return [{ body: 'Update', html_url: 'https://github.com/team/private/issues/7#comment' }]
+  }
+  const path = 'get?repo=team/private&number=7&mode='
+  const loading = readMobile(db, '42', get, path + 'refresh')
+  assert.equal(await readMobile(db, '42', get, path + 'cache'), null)
+  assert.ok(seen.some((url) => url.includes('/comments?')))
+  children.resolve([{ ...issue, number: 8 }])
+  const { data } = await loading
+  assert.equal(data.items[0].number, 8)
+  assert.equal(data.comments.length, 1)
+})

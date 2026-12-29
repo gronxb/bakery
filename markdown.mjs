@@ -70,8 +70,9 @@ export function forViewer(result) {
     ...result,
     data: {
       ...issue,
-      body: markdown(issue.body),
-      comments: issue.comments.map((c) => ({ ...c, body: markdown(c.body) })),
+      source: issue.body || '',
+      body: markdown(issue.body || ''),
+      comments: issue.comments.map((c) => ({ ...c, source: c.body || '', body: markdown(c.body || '') })),
     },
   }
 }

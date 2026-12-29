@@ -1,15 +1,15 @@
-import React, { useState, useEffect, useRef } from 'react'
-import { View as V, Text as T, Pressable, ScrollView, SafeAreaView } from '@bake-native/react'
+import React, { useState, useEffect, useRef, useCallback, memo } from 'react'
+import { View as V, Text as T, Pressable, ScrollView, SafeAreaView, ActivityIndicator } from '@bake-native/react'
 import { Icon } from './Icon'
 import { Action as Button, Picker, Sidebar } from './Workspace'
 import { Editor } from './Editor'
-import { Markdown } from './Markdown'
+import { Markdown, Copy } from './Markdown'
 import { AppState } from '@bake-native/core'
 import { Account } from './Account'
 import { ios, auth, mobileRequest, openLink, desktopRequest } from './mobile'
 import './styles.css'
 
-function Row({ item, select, selected, compact }) {
+const Row = memo(function Row({ item, select, selected, compact }) {
   return (
     <Pressable onPress={() => select(item)}>
       <V className={'line row ' + (selected ? 'selected' : '')}>
@@ -40,31 +40,38 @@ function Row({ item, select, selected, compact }) {
       </V>
     </Pressable>
   )
-}
+})
 function Detail({ item, select, close, save }) {
   const b = item.branch
   return (
     <ScrollView className={ios ? 'grow' : 'detail'}>
       <V className="panel">
         <V className="line">
-          <Icon name={item.stage} />
+          {!!item.stage && <Icon name={item.stage} />}
           <T className="grow">
-            {item.stage} · #{item.number}
+            {item.stage || item.repo} · #{item.number}
           </T>
-          <Button on={() => openLink(item.url)}>GitHub ↗</Button>
+          <Copy source={item.source} />
+          {!!item.url && <Button on={() => openLink(item.url)}>GitHub ↗</Button>}
           <Button icon="close" on={close} />
         </V>
-        <Editor item={item} save={save} />
-        {!!item.labels.length && <T>{item.labels.join('  ')}</T>}
+        {!!item.title && <Editor item={item} save={save} />}
+        {!!item.labels?.length && <T>{item.labels.join('  ')}</T>}
         {item.parent && (
           <Button
-            on={() => select({ repo: item.parent.repository.nameWithOwner, number: item.parent.number })}
+            on={() =>
+              select({
+                repo: item.parent.repository.nameWithOwner,
+                number: item.parent.number,
+                url: item.parent.url,
+              })
+            }
           >
             ↑ Parent #{item.parent.number}
           </Button>
         )}
         {!!item.children && <T className="heading">Sub-issues · {item.children}</T>}
-        {item.items.map((i) => (
+        {item.items?.map((i) => (
           <Row compact key={i.url} item={i} select={select} />
         ))}
         {!!item.pulls && (
@@ -88,11 +95,15 @@ function Detail({ item, select, close, save }) {
             ))}
           </>
         )}
-        <T className="heading">Description</T>
-        <Markdown blocks={item.body} />
-        {!!item.comments.length && <T className="heading">Recent comments</T>}
-        {item.comments.map((c) => (
+        {!!item.body && <T className="heading">Description</T>}
+        {!!item.body && <Markdown blocks={item.body} />}
+        {!!item.comments?.length && <T className="heading">Recent comments</T>}
+        {item.comments?.map((c) => (
           <V className="comment" key={c.url}>
+            <V className="line">
+              <V className="grow" />
+              <Copy source={c.source} />
+            </V>
             <Markdown blocks={c.body} />
           </V>
         ))}
@@ -117,13 +128,13 @@ export default function App() {
   return <Board key={account.id || 'guest'} account={account} change={change} />
 }
 function Board({ account, change }) {
-  const request = (path, body) => {
+  const request = useCallback((path, body) => {
     if (ios) return mobileRequest(path, body, account.id)
     const id = account.id || 'public'
     return body
       ? desktopRequest(path, { ...body, account: id })
       : desktopRequest(path + (path.includes('?') ? '&' : '?') + 'account=' + id)
-  }
+  }, [account.id])
   const [picking, pick] = useState(true)
   const [repos, setRepos] = useState([])
   const [repo, setRepo] = useState('')
@@ -136,8 +147,17 @@ function Board({ account, change }) {
   const [limit, more] = useState(50)
   const [message, status] = useState('')
   const sequence = useRef(0)
-  const [sync, setSync] = useState('')
-  async function load(path, done, force = false) {
+  const [pending, count] = useState(0)
+  const refreshNow = useRef(null)
+  const sync = useCallback(async (url) => {
+    count((n) => n + 1)
+    try {
+      return await request(url)
+    } finally {
+      count((n) => n - 1)
+    }
+  }, [request])
+  const load = useCallback(async (path, done, force = false) => {
     const id = ++sequence.current
     status('')
     const url = path + (path.includes('?') ? '&' : '?') + 'mode='
@@ -147,20 +167,13 @@ function Board({ account, change }) {
       if (id !== sequence.current) return
       if (cached) done(cached.data, cached.initial)
       if (id !== sequence.current) return
-      if (cached && !force && Date.now() - cached.synced < 60000) {
-        setSync('Local')
-        return
-      }
-      setSync('Syncing…')
-      if (!cached) status('Syncing…')
-      const next = await request(url + 'refresh')
+      if (cached && !force && Date.now() - cached.synced < 60000) return
+      const next = await sync(url + 'refresh')
       if (id !== sequence.current) return
       status('')
-      setSync('Synced')
       done(next.data, next.initial)
     } catch (e) {
       if (id !== sequence.current) return
-      setSync('Sync failed')
       status(
         cached
           ? 'Showing saved data · ' +
@@ -170,8 +183,8 @@ function Board({ account, change }) {
           : e.message,
       )
     }
-  }
-  function list(next, tab, q = '', force = false) {
+  }, [request, sync])
+  function list(next, tab, q = '') {
     submit(q)
     pick(!next)
     setRepo(next)
@@ -190,7 +203,6 @@ function Board({ account, change }) {
         setRows(data)
         if (ios && !account.id) setRepos((old) => [next, ...old.filter((r) => r !== next)])
       },
-      force,
     )
   }
   useEffect(() => {
@@ -205,37 +217,40 @@ function Board({ account, change }) {
       const id = sequence.current
       running = true
       try {
-        const result = await request(
+        const result = await sync(
           'search?mode=refresh&repo=' + encodeURIComponent(repo) + '&query=' + encodeURIComponent(submitted),
         )
         if (closed || id !== sequence.current) return
         setRows(result.data)
-        setSync('Synced')
+        status('')
         if (item) {
-          const detail = await request(
+          const detail = await sync(
             'get?mode=refresh&repo=' + encodeURIComponent(item.repo) + '&number=' + item.number,
           )
           if (!closed && id === sequence.current) show(detail.data)
         }
-      } catch {
-        if (!closed && id === sequence.current) setSync('Sync failed')
+      } catch (e) {
+        if (!closed && id === sequence.current) status(e.message)
       } finally {
         running = false
       }
     }
+    refreshNow.current = refresh
     const subscription = AppState.addEventListener('change', (state) => {
       if (state === 'active') refresh()
     })
     const timer = setInterval(refresh, 300000)
     return () => {
+      refreshNow.current = null
       closed = true
       subscription.remove()
       clearInterval(timer)
     }
   }, [repo, picking, submitted, item?.url])
-  function select(i) {
+  const select = useCallback((i) => {
+    show((current) => i.url && current?.url === i.url ? current : i)
     load('get?repo=' + encodeURIComponent(i.repo) + '&number=' + i.number, show)
-  }
+  }, [load])
   async function save(i, patch) {
     const id = ++sequence.current
     try {
@@ -248,7 +263,6 @@ function Board({ account, change }) {
       if (id !== sequence.current) return
       show(data)
       status('')
-      setSync('Local')
       const cached = await request(
         'search?mode=cache&repo=' + encodeURIComponent(repo) + '&query=' + encodeURIComponent(submitted),
       )
@@ -257,8 +271,21 @@ function Board({ account, change }) {
       if (id === sequence.current) status(e.message)
     }
   }
+  function changeGroup(g) {
+    edit('')
+    if (group === 'Search' || message || picking) return list(repo, g)
+    sequence.current++
+    show(null)
+    filter(g)
+    more(50)
+  }
   const visible = group === 'Search' ? rows : rows.filter((i) => i.group === group)
   const Root = ios ? SafeAreaView : V
+  const indicator = pending > 0 && (ios || !repo) && (
+    <V className="corner">
+      <ActivityIndicator size={16} color="#70727d" accessibilityLabel="Syncing" />
+    </V>
+  )
   if (ios && item && !picking)
     return (
       <SafeAreaView className="phone">
@@ -274,6 +301,7 @@ function Board({ account, change }) {
             status('')
           }}
         />
+        {indicator}
       </SafeAreaView>
     )
   return (
@@ -289,17 +317,8 @@ function Board({ account, change }) {
           }}
           group={group}
           rows={rows}
-          sync={sync}
-          change={(g) => {
-            edit('')
-            if (group !== 'Search' && !message) {
-              sequence.current++
-              pick(false)
-              show(null)
-              filter(g)
-              more(50)
-            } else list(repo, g)
-          }}
+          sync={pending > 0}
+          change={changeGroup}
         />
       )}
       <V className="grow">
@@ -318,18 +337,11 @@ function Board({ account, change }) {
                 {repo}
               </Button>
               <V className="grow" />
-              <Button icon="sync" on={() => list(repo, group, submitted, true)} />
+              <Button icon="sync" on={() => refreshNow.current?.()} />
             </V>
             <V className="line phoneBar">
               {['Open', 'Active', 'Closed'].map((g) => (
-                <Button
-                  key={g}
-                  active={group === g}
-                  on={() => {
-                    edit('')
-                    list(repo, g)
-                  }}
-                >
+                <Button key={g} active={group === g} on={() => changeGroup(g)}>
                   {g}
                 </Button>
               ))}
@@ -365,7 +377,7 @@ function Board({ account, change }) {
               />
               <Button icon="search" on={() => list(repo, term.trim() ? 'Search' : 'Open', term.trim())} />
             </V>
-            <Button icon="sync" on={() => list(repo, group, submitted, true)} />
+            <Button icon="sync" on={() => refreshNow.current?.()} />
           </V>
         )}
         {!!message && <T className="notice">{message}</T>}
@@ -398,7 +410,7 @@ function Board({ account, change }) {
                         key={i.url}
                         item={i}
                         select={select}
-                        compact={ios || !!item}
+                        compact={ios}
                         selected={item?.url === i.url}
                       />
                     ))}
@@ -406,7 +418,7 @@ function Board({ account, change }) {
                   </V>
                 )
               })}
-              {!message && !visible.length && <T className="notice">No matching issues</T>}
+              {!pending && !message && !visible.length && <T className="notice">No matching issues</T>}
             </ScrollView>
             {item && (
               <Detail
@@ -424,6 +436,7 @@ function Board({ account, change }) {
           </V>
         )}
       </V>
+      {indicator}
     </Root>
   )
 }
