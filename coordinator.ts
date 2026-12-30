@@ -7,15 +7,17 @@ import { issueTrack } from './triage.ts'
 import { bakeNative } from './bakeNative.ts'
 import { planTrains } from './train.ts'
 import { DatabaseSync } from 'node:sqlite'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { moveStage, type StageIO } from './stage.ts'
 import { auth, api, createLabel, patchStatus, removeStage } from './auth.ts'
 import { repository, publicGet } from './github.ts'
 import type { Ticket } from './src/issues.ts'
+import { overlayFromLiveState, type LiveIssueOverlay } from './src/issues.ts'
 import { row } from './src/mobileData.ts'
 import { inspections, type Inspection } from './inspection.ts'
 import { frame } from './swarm.ts'
+import { runtimeStatus, type RuntimeInfo } from './runtime.ts'
 import { database } from './engine.ts'
 import { dataDir } from './paths.ts'
 import { plan, reservations, pullLinks, validClaim, matchesTask, type Claim } from './queue.ts'
@@ -23,12 +25,95 @@ import { branchTip, checks, overview, gate, openPulls } from './delivery.ts'
 import { coordinatorLabel, configuredFor } from './setup.ts'
 import { ensureLabels, designated } from './labels.ts'
 
+export function liveIssueOverlay(
+  repository: string,
+  now = Date.now(),
+  dbPath = join(dataDir, 'coordination.sqlite'),
+): LiveIssueOverlay {
+  if (!existsSync(dbPath)) return {}
+  const repo = repository.toLowerCase()
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    db.exec('PRAGMA busy_timeout=5000')
+    const tables = new Set(
+      (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((r) => r.name),
+    )
+    const activeReservations = tables.has('reservations')
+      ? (
+          db.prepare('SELECT payload FROM reservations WHERE repo=? AND released=0').all(repo) as { payload: string }[]
+        ).map((r) => JSON.parse(String(r.payload)))
+      : []
+    const allBatches = tables.has('candidate_batches')
+      ? (
+          db.prepare('SELECT payload FROM candidate_batches WHERE repo=? ORDER BY rowid').all(repo) as {
+            payload: string
+          }[]
+        ).map((r) => JSON.parse(String(r.payload)))
+      : []
+    const checksList = tables.has('candidate_checks')
+      ? (
+          db.prepare('SELECT payload FROM candidate_checks WHERE repo=? ORDER BY rowid').all(repo) as {
+            payload: string
+          }[]
+        ).map((r) => JSON.parse(String(r.payload)))
+      : []
+    const activeBatches = allBatches
+      .filter((b) => b.state === 'checking' || b.state === 'publishing')
+      .map((b) => ({
+        ...b,
+        checks: checksList.filter((c) => c.id === b.id && c.head === b.head && c.outcome !== 'released'),
+      }))
+    const activeCandidates = tables.has('candidates')
+      ? (
+          db.prepare('SELECT payload FROM candidates WHERE repo=? ORDER BY rowid').all(repo) as { payload: string }[]
+        )
+          .map((r) => JSON.parse(String(r.payload)))
+          .filter((c) => c.state !== 'withdrawn' && Number.isInteger(c.claim?.number))
+          .map((c) => ({ number: c.claim.number as number, state: c.state as string, batchId: c.batchId as string | undefined }))
+      : []
+    const landedIssues = tables.has('landings')
+      ? new Set(
+          (db.prepare('SELECT issue FROM landings WHERE repo=?').all(repo) as { issue: number }[]).map((r) =>
+            Number(r.issue),
+          ),
+        )
+      : new Set<number>()
+    const openReports = tables.has('reports')
+      ? (
+          db.prepare('SELECT payload FROM reports WHERE repo=? ORDER BY rowid').all(repo) as { payload: string }[]
+        )
+          .map((r) => JSON.parse(String(r.payload)))
+          .filter((r) => Number.isInteger(r.issue) && !landedIssues.has(r.issue))
+          .map((r) => ({ issue: r.issue as number, number: r.number as number }))
+      : []
+    return overlayFromLiveState(
+      {
+        reservations: activeReservations,
+        direct: { batches: activeBatches, candidates: activeCandidates },
+        team: { work: openReports },
+      },
+      now,
+    )
+  } catch {
+    return {}
+  } finally {
+    db.close()
+  }
+}
+
 export const previewLimit = 16
+
+export function isRepairLabels(labels: readonly string[]): boolean {
+  return labels.some((l) => /^(?:bakery:repair|queue:\s*repair)$/i.test(l.trim()))
+}
 
 type Args = {
   repo: string
   issueDigest?: string
   revalidate?: boolean
+  repair?: boolean
+  repairOnly?: boolean
+  gates?: ('review' | 'linux' | 'macos' | 'windows')[]
   landed?: string
   candidate?: string
   count?: number
@@ -251,6 +336,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         error: error.message,
         canMerge: false,
         canApprove: false,
+        runtime: runtimeStatus(),
         ready: [],
         held: rows.filter((r) => r.group !== 'Closed').map((r) => ({ ...r, reason: 'refresh_required' })),
         pulls: [],
@@ -316,7 +402,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         .list(config)
         .filter((s) => !s.revoked)
         .map((s) => s.roles)
-      return { ...queue.status(), metrics: queue.metrics(activeCaps) }
+      return { ...queue.status(), metrics: queue.metrics(activeCaps), runtime: runtimeStatus() }
     }
     if (action === 'integrate') {
       if (process.env.BAKERY_WRITER_REPO?.toLowerCase() !== repo) throw Error('Dedicated writer required.')
@@ -360,10 +446,32 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if (!agent || (!slot && process.env.BAKERY_AGENT !== agent) || resolved?.status !== 'active')
       throw Error('Use an operator-pinned worker connection.')
     const allowed = resolved.roles
+    const effectiveGates = args.gates?.length
+      ? allowed.filter((r) => r !== 'build' && args.gates!.includes(r as 'review' | 'linux' | 'macos' | 'windows'))
+      : allowed
+    const mainBatchFilter = async () => {
+      if (repo !== bakeNative || config.target !== 'main') return undefined
+      if (!queue.batches().some((b) => b.state === 'checking' && !b.blockReason)) return undefined
+      const tip = await branchTip(get, root, config.target)
+      const tipChecks = await checks(get, root, tip)
+      if (tipChecks.sha !== tip || tipChecks.state === 'unknown') {
+        return () => false
+      }
+      if (tipChecks.state === 'failed' || tipChecks.state === 'cancelled') {
+        return (b: { repair?: boolean; repairBase?: string; parent: string }) =>
+          Boolean(b.repair && b.repairBase === tip && b.parent === tip)
+      }
+      if (tipChecks.state === 'pending') {
+        return (b: { repair?: boolean }, unclaimed: readonly string[]) => !b.repair && unclaimed.length > 1
+      }
+      // passed: allow normal batches, hold obsolete repairs until integrate retires them.
+      return (b: { repair?: boolean }) => !b.repair
+    }
     if (action === 'work') {
       const maxPending =
         config.maxPendingCandidates ?? (config.pipelineDepth ?? 3) * (config.maxBatchSize ?? 3) * 2
       const members = team(db, repo)
+      const batchFilter = await mainBatchFilter()
       return takeWork({
         queue,
         agent,
@@ -375,9 +483,16 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           members.register({ agent, role, capabilities: allowed })
         },
         takeBuild: () => coordinate('take_build', { repo, account: id, requestId: args.requestId }, agent),
+        takeRepair: () =>
+          coordinate('take_build', { repo, account: id, requestId: args.requestId, repairOnly: true }, agent),
+        batchFilter,
+        requestedGates: args.gates,
       })
     }
-    if (action === 'candidate_take') return takeCandidate(queue, agent, args.requestId, allowed)
+    if (action === 'candidate_take') {
+      const batchFilter = await mainBatchFilter()
+      return takeCandidate(queue, agent, args.requestId, effectiveGates, batchFilter)
+    }
     if (!args.stopped) throw Error('Confirm the worker stopped.')
     if (action === 'candidate_acceptance') {
       if (!slot || repo !== bakeNative || config.target !== 'main') throw Error('Use an authenticated BakeNative verifier.')
@@ -412,14 +527,36 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       readerEnv = await installationReaderGitEnv(process.env.BAKERY_INSTALLATION_FILE, repo)
     }
     const git = landingGit(config, readerEnv)
+    let tip = ''
     await git.exclusive(async () => {
       git.inspect(args.head, claim, args.base)
-      const tip = git.tip()
+      tip = git.tip()
       git.fetchCommit(tip)
       git.isAncestor(args.base, tip)
     })
-    const core = isCoreScope(claim.scope.paths, claim.scope.devices, config.corePaths)
-    return { id: queue.submit(claim, args.head, args.base, { core }), state: 'queued', core }
+    const liveIssue = row(await get(root + '/issues/' + args.number))
+    const repairLabel = isRepairLabels(liveIssue.labels)
+    if (args.repair && !repairLabel)
+      throw Error('Repair submissions require a queue: repair or bakery:repair issue.')
+    let repair = false
+    let repairBase: string | undefined
+    if (args.repair || repairLabel) {
+      const tipChecks = await checks(get, root, tip)
+      if (tipChecks.sha === tip && (tipChecks.state === 'failed' || tipChecks.state === 'cancelled')) {
+        if (args.base !== tip) throw Error('Repair candidate must be based on the failing main SHA.')
+        repair = true
+        repairBase = tip
+      } else if (args.repair) {
+        throw Error('Main CI is not failing; submit without repair mode.')
+      }
+    }
+    const core = repair || isCoreScope(claim.scope.paths, claim.scope.devices, config.corePaths)
+    return {
+      id: queue.submit(claim, args.head, args.base, { core, repair, repairBase }),
+      state: 'queued',
+      core,
+      ...(repair ? { repair: true, repairBase } : {}),
+    }
   }
   if (
     [
@@ -646,13 +783,41 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       const board = await loadBoard()
       if (board.stale === true || board.truncated || !board.team) throw Error('Refresh before taking work.')
       const current = local.list().find((r) => r.owner === agent)
+      const mainBroken = board.main.state === 'failed' || board.main.state === 'cancelled'
+      if (!current && args.repairOnly && !mainBroken) {
+        return { next: 'wait', reason: 'Merge queue saturated.' }
+      }
+      if (!current && mainBroken) {
+        const { candidates: createQueue } = await import('./candidates.ts')
+        if (createQueue(db, repo).hasActiveRepair(board.main.sha)) {
+          return {
+            next: 'wait',
+            reason: 'Repair candidate already active for failing main ' + board.main.sha.slice(0, 7) + '.',
+          }
+        }
+      }
+      const eligibleReady = mainBroken
+        ? [...board.ready, ...board.held.filter((h) => h.reason === 'capacity')]
+        : board.ready
       const candidates = current
         ? board.held.filter((r) => r.number === current.number)
-        : board.ready.filter(
+        : eligibleReady.filter(
             (r) =>
+              (!mainBroken || isRepairLabels(r.labels)) &&
               (!r.assign || worker.capabilities.includes(r.assign)) &&
               r.scope.devices.every((d) => worker.capabilities.includes(d)),
           )
+      if (!current && mainBroken && !candidates.length) {
+        return {
+          next: 'wait',
+          reason:
+            'Main CI is ' +
+            board.main.state +
+            ' on ' +
+            board.main.sha.slice(0, 7) +
+            '. Open a scoped bakery:repair issue before claiming normal work.',
+        }
+      }
       for (const issue of candidates) {
         if (!current && local.list().some((c) => c.number === issue.number)) continue
         try {
@@ -824,6 +989,7 @@ export type Dashboard =
       error: string
       canMerge: boolean
       canApprove: boolean
+      runtime?: RuntimeInfo
       ready: never[]
       held: (Ticket & { reason: string })[]
       pulls: never[]
@@ -1223,30 +1389,118 @@ export function dashboard(
       ref: delivery.main.sha.slice(0, 7),
     })
   }
+  const batchHoldReason = (
+    b: NonNullable<DirectSnapshot>['batches'][number],
+    unclaimed: string[],
+  ): 'main_ci_failed' | 'final_gate_awaits_main_ci' | 'repair_not_needed' | null => {
+    if (b.state !== 'checking' || b.blockReason || !chainedBatches.has(b.id) || !unclaimed.length) return null
+    if (b.repair) {
+      if (main === 'passed') return 'repair_not_needed'
+      if (
+        b.repairBase === delivery.main.sha &&
+        b.parent === delivery.main.sha &&
+        (main === 'failed' || main === 'cancelled')
+      )
+        return null
+      return 'final_gate_awaits_main_ci'
+    }
+    if (main === 'failed' || main === 'cancelled') return 'main_ci_failed'
+    if (main === 'pending' && unclaimed.length === 1) return 'final_gate_awaits_main_ci'
+    return null
+  }
   if (!uncertain && authority === 'local-coordinator-only' && direct) {
-    const firstUnclaimed = direct.batches
-      .filter((b) => b.state === 'checking' && !b.blockReason)
-      .map((b) => ({
-        batch: b,
-        unclaimed: b.missing.filter((g) => !b.checks.some((c) => c.gate === g && c.outcome === 'active')),
+    const candidatesToCheck = direct.batches
+      .filter((b) => b.state === 'checking' && !b.blockReason && chainedBatches.has(b.id))
+      .map((b) => {
+        const unclaimed = b.missing.filter((g) => !b.checks.some((c) => c.gate === g && c.outcome === 'active'))
+        return { batch: b, unclaimed, hold: batchHoldReason(b, unclaimed) }
+      })
+      .filter((entry) => entry.unclaimed.length > 0)
+    const heldNormalGates = new Set(
+      candidatesToCheck.filter((entry) => entry.hold !== null && !entry.batch.repair).flatMap((entry) => entry.unclaimed),
+    )
+    const heldRepairGates = new Set(
+      candidatesToCheck.filter((entry) => entry.hold !== null && entry.batch.repair).flatMap((entry) => entry.unclaimed),
+    )
+    const actionable = candidatesToCheck
+      .filter((entry) => entry.hold === null)
+      .sort((a, b) => Number(Boolean(b.batch.repair)) - Number(Boolean(a.batch.repair)))
+      .map((entry) => ({
+        ...entry,
+        unclaimed: entry.unclaimed.filter((g) =>
+          entry.batch.repair ? !heldRepairGates.has(g) : !heldNormalGates.has(g) && !heldRepairGates.has(g),
+        ),
       }))
       .find((entry) => entry.unclaimed.length > 0)
-    if (firstUnclaimed) {
+    const held = candidatesToCheck.find((entry) => entry.hold !== null)
+    if (actionable) {
       nextPermittedActions.push({
         action: 'verify_candidate',
         reason:
-          'Claim an unclaimed independent gate (' +
-          firstUnclaimed.unclaimed.join(', ') +
+          (actionable.batch.repair ? 'Priority repair batch: claim ' : 'Claim ') +
+          'an unclaimed independent gate (' +
+          actionable.unclaimed.join(', ') +
           ') via bakery_candidate_take; do not duplicate active work.',
         readOnly: false,
-        ref: firstUnclaimed.batch.issues.map((n) => '#' + n).join(', '),
+        ref: actionable.batch.issues.map((n) => '#' + n).join(', '),
+      })
+    }
+    if (held) {
+      const ref = held.batch.issues.map((n) => '#' + n).join(', ')
+      nextPermittedActions.push({
+        action: 'wait_main_ci_before_final_gate',
+        reason:
+          held.unclaimed.length === 1
+            ? 'Final unclaimed gate (' +
+              held.unclaimed[0] +
+              ') held until ' +
+              delivery.branch +
+              ' CI passes (current state: ' +
+              main +
+              ').'
+            : 'Remaining gates (' +
+              held.unclaimed.join(', ') +
+              ') held while ' +
+              delivery.branch +
+              ' CI is ' +
+              main +
+              '.',
+        readOnly: true,
+        ref,
       })
     }
   }
-  if (!uncertain && main === 'passed' && ready.length && authority === 'local-coordinator-only') {
+  const hasActiveRepairCandidate = Boolean(
+    direct?.candidates.some(
+      (c) => c.repair && c.repairBase === delivery.main.sha && (c.state === 'queued' || c.state === 'batched'),
+    ),
+  )
+  const readyRepair =
+    main === 'failed' || main === 'cancelled'
+      ? [...ready, ...held.filter((h) => h.reason === 'capacity')].find((r) => isRepairLabels(r.labels))
+      : undefined
+  if (!uncertain && readyRepair && !hasActiveRepairCandidate && authority === 'local-coordinator-only') {
+    nextPermittedActions.push({
+      action: 'claim_repair_work',
+      reason:
+        'Claim scoped repair issue #' +
+        readyRepair.number +
+        ' on failing ' +
+        delivery.branch +
+        ' ' +
+        delivery.main.sha.slice(0, 7) +
+        ' via bakery_work; normal work stays held.',
+      readOnly: false,
+      ref: '#' + readyRepair.number,
+    })
+  }
+  if (!uncertain && (main === 'passed' || main === 'pending') && ready.length && authority === 'local-coordinator-only') {
     nextPermittedActions.push({
       action: 'claim_scoped_work',
-      reason: 'Reserve one independent ready issue via bakery_take/bakery_claim with a stable requestId.',
+      reason:
+        main === 'pending'
+          ? 'Main CI is running; keep builders busy by reserving an independent ready issue via bakery_work/bakery_take (merges stay held until main turns green).'
+          : 'Reserve one independent ready issue via bakery_take/bakery_claim with a stable requestId.',
       readOnly: false,
       ref: '#' + ready[0].number,
     })
@@ -1261,6 +1515,7 @@ export function dashboard(
     })
   }
 
+  const runtime = runtimeStatus()
   const recovery = {
     main: {
       branch: delivery.branch,
@@ -1272,16 +1527,23 @@ export function dashboard(
       queued: direct?.metrics.queuedCandidates ?? 0,
       batched: direct?.candidates.filter((c) => c.state === 'batched').length ?? 0,
       blocked: direct?.metrics.blockedCandidates ?? 0,
-      batches: (direct?.batches ?? []).map((b) => ({
-        id: b.id,
-        head: b.head,
-        parent: b.parent,
-        state: b.state,
-        issues: b.issues,
-        missing: b.missing,
-        ...(b.blockReason ? { blockReason: b.blockReason } : {}),
-        staleToMain: !chainedBatches.has(b.id),
-      })),
+      batches: (direct?.batches ?? []).map((b) => {
+        const unclaimed = b.missing.filter((g) => !b.checks.some((c) => c.gate === g && c.outcome === 'active'))
+        const holdReason = batchHoldReason(b, unclaimed)
+        return {
+          id: b.id,
+          head: b.head,
+          parent: b.parent,
+          state: b.state,
+          issues: b.issues,
+          missing: b.missing,
+          ...(b.repair ? { repair: true as const, repairBase: b.repairBase } : {}),
+          ...(b.blockReason ? { blockReason: b.blockReason } : {}),
+          staleToMain: !chainedBatches.has(b.id),
+          heldForMainCi: holdReason !== null,
+          ...(holdReason ? { holdReason } : {}),
+        }
+      }),
     },
     work: {
       activeReservations,
@@ -1307,6 +1569,7 @@ export function dashboard(
     synced: Date.now(),
     canApprove: false,
     canMerge: false,
+    runtime,
     ...delivery,
     team: roster,
     direct,

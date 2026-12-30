@@ -310,7 +310,7 @@ import {
   slotTone,
 } from '../src/fleetView.ts'
 
-test('dashboard exposes direct merge queue, fleet slots and UI helpers without leaking secrets or false completion', (t) => {
+test('dashboard exposes direct merge queue, fleet slots and UI helpers without leaking secrets or false completion', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 100000 })
   const db = new DatabaseSync(':memory:')
   t.after(() => db.close())
@@ -703,4 +703,330 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   assert.equal(verifyAct?.readOnly, false)
   assert.ok(verifyAct?.reason.includes('linux'))
   assert.ok(!verifyAct?.reason.includes('review'))
+
+  // Final remaining gate (or any batch gate on failed main) is held until main CI passes, never recommended as verify_candidate.
+  const redBatchDirect = {
+    ...direct,
+    batches: [
+      { ...direct.batches[0], id: 'b-final', parent: 'aa61ba799', head: 'h-final', missing: ['macos'] as ('review' | 'linux' | 'macos' | 'windows')[], checks: [] },
+    ],
+  }
+  const redFinalBoard = dashboard(repo, authority, redMainDelivery, [], [], 4, [], emptyTeam, [], redBatchDirect)
+  assert.equal(redFinalBoard.recovery.candidates.batches[0].staleToMain, false)
+  assert.equal(redFinalBoard.recovery.candidates.batches[0].heldForMainCi, true)
+  assert.equal(redFinalBoard.recovery.candidates.batches[0].holdReason, 'main_ci_failed')
+  assert.ok(!redFinalBoard.recovery.nextPermittedActions.some((a) => a.action === 'verify_candidate'))
+  const holdAct = redFinalBoard.recovery.nextPermittedActions.find((a) => a.action === 'wait_main_ci_before_final_gate')
+  assert.ok(holdAct && holdAct.readOnly === true && holdAct.reason.includes('macos'))
+
+  // Pending main holds a batch with only 1 final remaining gate, while allowing preliminary gates when >=2 unclaimed remain.
+  const pendingMainDelivery = {
+    ...delivery,
+    main: { sha: 'aa61ba799', state: 'pending', count: 1, problems: [] },
+  }
+  const pendingFinalBoard = dashboard(repo, authority, pendingMainDelivery, [], [], 4, [], emptyTeam, [], redBatchDirect)
+  assert.equal(pendingFinalBoard.recovery.candidates.batches[0].heldForMainCi, true)
+  assert.equal(pendingFinalBoard.recovery.candidates.batches[0].holdReason, 'final_gate_awaits_main_ci')
+  assert.ok(!pendingFinalBoard.recovery.nextPermittedActions.some((a) => a.action === 'verify_candidate'))
+  assert.ok(pendingFinalBoard.recovery.nextPermittedActions.some((a) => a.action === 'wait_main_ci_before_final_gate'))
+
+  const pendingTwoGatesDirect = {
+    ...direct,
+    batches: [
+      { ...direct.batches[0], id: 'b-prelim', parent: 'aa61ba799', head: 'h-prelim', missing: ['linux', 'macos'] as ('review' | 'linux' | 'macos' | 'windows')[], checks: [] },
+    ],
+  }
+  const pendingPrelimBoard = dashboard(repo, authority, pendingMainDelivery, [], [], 4, [], emptyTeam, [], pendingTwoGatesDirect)
+  assert.equal(pendingPrelimBoard.recovery.candidates.batches[0].heldForMainCi, false)
+  assert.ok(pendingPrelimBoard.recovery.nextPermittedActions.some((a) => a.action === 'verify_candidate' && a.readOnly === false))
+
+  // Competing agents on pending main: once Worker 1 claims linux, only 1 unclaimed gate (macos) remains and is held.
+  const pendingCompetingDirect = {
+    ...direct,
+    batches: [
+      {
+        ...direct.batches[0],
+        id: 'b-comp',
+        parent: 'aa61ba799',
+        head: 'h-comp',
+        missing: ['linux', 'macos'] as ('review' | 'linux' | 'macos' | 'windows')[],
+        checks: [
+          { id: 'c-lin', head: 'h-comp', gate: 'linux' as const, agent: 'boat-1', outcome: 'active' as const, expires: Date.now() + 60000, reconcile: false },
+        ],
+      },
+    ],
+  }
+  const pendingCompetingBoard = dashboard(repo, authority, pendingMainDelivery, [], [], 4, [], emptyTeam, [], pendingCompetingDirect)
+  assert.equal(pendingCompetingBoard.recovery.candidates.batches[0].heldForMainCi, true)
+  assert.equal(pendingCompetingBoard.recovery.candidates.batches[0].holdReason, 'final_gate_awaits_main_ci')
+  assert.ok(!pendingCompetingBoard.recovery.nextPermittedActions.some((a) => a.action === 'verify_candidate'))
+  assert.ok(
+    pendingCompetingBoard.recovery.nextPermittedActions.some(
+      (a) => a.action === 'wait_main_ci_before_final_gate' && a.reason.includes('Final unclaimed gate (macos)'),
+    ),
+  )
+
+  // Multi-batch pending main: Batch 1 held on macos, Batch 2 has [linux, macos] -> recommend ONLY linux on Batch 2
+  // AND still emit wait_main_ci_before_final_gate for Batch 1 so a macos worker cannot accidentally claim Batch 1.
+  const pendingMultiBatchDirect = {
+    ...direct,
+    batches: [
+      { ...direct.batches[0], id: 'b-front', issues: [1634], parent: 'aa61ba799', head: 'h-front', missing: ['macos'] as ('review' | 'linux' | 'macos' | 'windows')[], checks: [] },
+      { ...direct.batches[0], id: 'b-next', issues: [1633], parent: 'h-front', head: 'h-next', missing: ['linux', 'macos'] as ('review' | 'linux' | 'macos' | 'windows')[], checks: [] },
+    ],
+  }
+  const pendingMultiBoard = dashboard(repo, authority, pendingMainDelivery, [], [], 4, [], emptyTeam, [], pendingMultiBatchDirect)
+  const multiVerify = pendingMultiBoard.recovery.nextPermittedActions.find((a) => a.action === 'verify_candidate')
+  const multiHold = pendingMultiBoard.recovery.nextPermittedActions.find((a) => a.action === 'wait_main_ci_before_final_gate')
+  assert.ok(multiVerify && multiVerify.ref === '#1633' && multiVerify.reason.includes('linux') && !multiVerify.reason.includes('macos'))
+  assert.ok(multiHold && multiHold.ref === '#1634' && multiHold.reason.includes('macos'))
+
+  // Unknown main state does NOT mark 1-unclaimed batches as final_gate_awaits_main_ci.
+  const unknownMainDelivery = {
+    ...delivery,
+    main: { sha: 'aa61ba799', state: 'unknown', count: 0, problems: [] },
+  }
+  const unknownMainBoard = dashboard(repo, authority, unknownMainDelivery, [], [], 4, [], emptyTeam, [], redBatchDirect)
+  assert.equal(unknownMainBoard.recovery.candidates.batches[0].heldForMainCi, false)
+  assert.equal(unknownMainBoard.recovery.candidates.batches[0].holdReason, undefined)
+
+  // Direct Repair Lane on failed main:
+  // 1) Ready repair issue emits claim_repair_work while normal work stays held.
+  // 2) Active repair batch on failed main is NOT held and NOT masked by a held normal batch's macos gate.
+  // 3) On pending main, claim_scoped_work IS emitted so builders stay saturated while main CI runs.
+  const repairRow = ticket({
+    number: 1660,
+    title: 'Fix failing macOS Rust contract test',
+    url: 'issue/1660',
+    repository: { nameWithOwner: repo },
+    state: 'OPEN',
+    updatedAt: 'r1',
+    labels: { nodes: [{ name: 'bakery:ready' }, { name: 'bakery:repair' }] },
+    assignees: { nodes: [] },
+    subIssues: { totalCount: 0 },
+    body: '```bakery\n{"paths":["crates/bake-host-gpui/tests/native_host_contract.rs"]}\n```',
+  })
+  const redWithRepairIssue = dashboard(repo, authority, redMainDelivery, [repairRow, ...rowsFull], [], 4, [], emptyTeam, [], redBatchDirect)
+  assert.ok(redWithRepairIssue.recovery.nextPermittedActions.some((a) => a.action === 'claim_repair_work' && a.ref === '#1660'))
+  assert.ok(!redWithRepairIssue.recovery.nextPermittedActions.some((a) => a.action === 'claim_scoped_work'))
+
+  const redWithRepairBatchDirect = {
+    ...direct,
+    batches: [
+      { ...direct.batches[0], id: 'b-norm-held', issues: [1634], parent: 'aa61ba799', head: 'h-norm', missing: ['macos'] as ('review' | 'linux' | 'macos' | 'windows')[], checks: [] },
+      { ...direct.batches[0], id: 'b-repair', issues: [1652], core: true, repair: true as const, repairBase: 'aa61ba799', parent: 'aa61ba799', head: 'h-rep', missing: ['review', 'macos'] as ('review' | 'linux' | 'macos' | 'windows')[], checks: [] },
+    ],
+  }
+  const redWithRepairBatchBoard = dashboard(repo, authority, redMainDelivery, [], [], 4, [], emptyTeam, [], redWithRepairBatchDirect)
+  assert.equal(redWithRepairBatchBoard.recovery.candidates.batches[0].heldForMainCi, true)
+  assert.equal(redWithRepairBatchBoard.recovery.candidates.batches[1].heldForMainCi, false)
+  const repairVerifyAct = redWithRepairBatchBoard.recovery.nextPermittedActions.find((a) => a.action === 'verify_candidate')
+  assert.ok(repairVerifyAct && repairVerifyAct.ref === '#1652' && repairVerifyAct.reason.includes('macos'))
+
+  const pendingWithReadyBoard = dashboard(repo, authority, pendingMainDelivery, rowsFull, [], 4, [], emptyTeam, [], pendingTwoGatesDirect)
+  assert.ok(pendingWithReadyBoard.recovery.nextPermittedActions.some((a) => a.action === 'claim_scoped_work' && a.readOnly === false))
+
+  // Runtime protocol version and atomic-upgrade stale-session detection (without leaking local paths).
+  const { mkdtempSync, writeFileSync, renameSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { PROTOCOL_VERSION, readFileStamp, runtimeStatus } = await import('../runtime.ts')
+  assert.equal(redFinalBoard.runtime.protocolVersion, PROTOCOL_VERSION)
+  assert.equal(frame(redFinalBoard, 4).runtime?.protocolVersion, PROTOCOL_VERSION)
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-runtime-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const target = join(dir, 'coordinator.ts')
+  const replacement = join(dir, 'coordinator.next.ts')
+  writeFileSync(target, 'v1')
+  const initialStamp = readFileStamp(target)
+  assert.equal(runtimeStatus(target, initialStamp, '0.1.3').staleSession, false)
+  writeFileSync(replacement, 'v2-upgraded')
+  renameSync(replacement, target)
+  const afterSwap = runtimeStatus(target, initialStamp, '0.1.3')
+  assert.equal(afterSwap.staleSession, true)
+  assert.ok(afterSwap.reconnectHint?.includes('Reconnect'))
+  assert.ok(!JSON.stringify(afterSwap).includes(dir))
+
+  // Last-viewed screen normalization, per-account SQLite isolation, and iOS storage recovery.
+  const { LAST_VIEW_KEY, normalizeLastView, sameLastView } = await import('../src/lastView.ts')
+  const { Store } = await import('../sync.ts')
+  const { readMobile } = await import('../src/mobileData.ts')
+  assert.deepEqual(normalizeLastView({ repo: 'gronxb/bake-native', group: 'Queue', queueTab: 'Fleet' }), {
+    repo: 'gronxb/bake-native',
+    group: 'Queue',
+    queueTab: 'Fleet',
+  })
+  assert.deepEqual(normalizeLastView({ repo: 'gronxb/bake-native', group: 'Queue', queueTab: 'Fleet' }, false), {
+    repo: 'gronxb/bake-native',
+    group: 'Open',
+    queueTab: 'Fleet',
+  })
+  assert.equal(normalizeLastView({ repo: '../escape', group: 'Open', queueTab: 'Next' }), null)
+  assert.equal(normalizeLastView({ repo: 'gronxb/..', group: 'Open', queueTab: 'Next' }), null)
+  assert.deepEqual(normalizeLastView({ repo: 'gronxb/bakery', group: 'Search', queueTab: 'Bogus' }), {
+    repo: 'gronxb/bakery',
+    group: 'Open',
+    queueTab: 'Next',
+  })
+  assert.equal(
+    sameLastView(
+      { repo: 'gronxb/bake-native', group: 'Queue', queueTab: 'Fleet' },
+      { repo: 'gronxb/bake-native', group: 'Queue', queueTab: 'Fleet' },
+    ),
+    true,
+  )
+  const storeA = new Store(join(dir, 'acct-a.sqlite'))
+  const storeB = new Store(join(dir, 'acct-b.sqlite'))
+  storeA.remember(LAST_VIEW_KEY, Date.now(), { repo: 'gronxb/bake-native', group: 'Queue', queueTab: 'Fleet' })
+  assert.deepEqual(normalizeLastView(storeA.cached(LAST_VIEW_KEY)?.data), {
+    repo: 'gronxb/bake-native',
+    group: 'Queue',
+    queueTab: 'Fleet',
+  })
+  assert.equal(storeB.cached(LAST_VIEW_KEY), undefined)
+
+  const mobileKv = new Map<string, string>()
+  const mobileStorage = {
+    read: async (k: string) => mobileKv.get(k) || '',
+    write: async (k: string, v: string) => {
+      mobileKv.set(k, v)
+    },
+  }
+  await readMobile(mobileStorage, 'acct-a', async () => {
+    throw Error('offline')
+  }, 'last-view', { repo: 'gronxb/bake-native', group: 'Active', queueTab: 'Next' })
+  const restoredA = await readMobile(mobileStorage, 'acct-a', async () => {
+    throw Error('offline')
+  }, 'last-view')
+  const restoredB = await readMobile(mobileStorage, 'acct-b', async () => {
+    throw Error('offline')
+  }, 'last-view')
+  assert.deepEqual(restoredA, { view: { repo: 'gronxb/bake-native', group: 'Active', queueTab: 'Next' }, initial: '' })
+  assert.deepEqual(restoredB, { view: null, initial: '' })
+  mobileKv.set('github:acct-a:' + LAST_VIEW_KEY, '{corrupt-json')
+  assert.deepEqual(
+    await readMobile(mobileStorage, 'acct-a', async () => {
+      throw Error('offline')
+    }, 'last-view'),
+    { view: null, initial: '' },
+  )
+
+  // Live coordinator issue overlay: promotes actively building/verifying/blocked/landed open issues
+  // and rolls active sub-issues up to open parents without double counting or overriding Closed/draft badges.
+  const { applyLiveIssueState, issueTree, overlayFromLiveState } = await import('../src/issues.ts')
+  const parentOpen = ticket({
+    number: 1160,
+    title: 'Parent tracker',
+    url: 'https://github.com/org/repo/issues/1160',
+    repository: { nameWithOwner: repo },
+    state: 'OPEN',
+    updatedAt: 'r1',
+    labels: { nodes: [] },
+    assignees: { nodes: [] },
+    subIssues: { totalCount: 2 },
+    body: '',
+  })
+  const childVerifying = ticket({
+    number: 1634,
+    title: 'Sub-issue in merge queue',
+    url: 'https://github.com/org/repo/issues/1634',
+    repository: { nameWithOwner: repo },
+    state: 'OPEN',
+    updatedAt: 'r1',
+    labels: { nodes: [{ name: 'bakery:ready' }] },
+    assignees: { nodes: [] },
+    parent: { number: 1160, url: parentOpen.url, repository: { nameWithOwner: repo } },
+    subIssues: { totalCount: 0 },
+    body: '',
+  })
+  const standaloneBuilding = {
+    ...issue(1631, 'src/build'),
+    sync: 'pending',
+  }
+  const closedIssue = ticket({
+    number: 99,
+    title: 'Already closed on GitHub',
+    url: 'https://github.com/org/repo/issues/99',
+    repository: { nameWithOwner: repo },
+    state: 'CLOSED',
+    updatedAt: 'r1',
+    labels: { nodes: [] },
+    assignees: { nodes: [] },
+    subIssues: { totalCount: 0 },
+    body: '',
+  })
+  const liveMap = overlayFromLiveState(
+    {
+      reservations: [
+        { number: 1631, owner: 'macmini-1@uuid', expires: 200000 },
+        { number: 99, owner: 'stale@uuid', expires: 200000 },
+      ],
+      direct: {
+        batches: [{ id: 'b1', issues: [1634], state: 'checking', checks: [{ outcome: 'active' }] }],
+        candidates: [{ number: 1634, state: 'batched', batchId: 'b1' }],
+      },
+      team: { work: [] },
+    },
+    100000,
+  )
+  const projected = applyLiveIssueState([parentOpen, childVerifying, standaloneBuilding, closedIssue], liveMap)
+  const projByNum = new Map(projected.map((r) => [r.number, r]))
+  assert.equal(projByNum.get(1634)?.group, 'Active')
+  assert.equal(projByNum.get(1634)?.stage, 'Review')
+  assert.equal(projByNum.get(1634)?.sync, 'verifying')
+  // Open parent rolls up its active child to Active without duplicating Open count.
+  assert.equal(projByNum.get(1160)?.group, 'Active')
+  assert.equal(projByNum.get(1160)?.stage, 'Review')
+  assert.equal(projByNum.get(1160)?.sync, '1 active')
+  // Local draft badge ('pending') is preserved while live stage updates to In Progress.
+  assert.equal(projByNum.get(1631)?.group, 'Active')
+  assert.equal(projByNum.get(1631)?.stage, 'In Progress')
+  assert.equal(projByNum.get(1631)?.sync, 'pending')
+  // Closed GitHub issue is never reopened by local coordinator state.
+  assert.equal(projByNum.get(99)?.group, 'Closed')
+  // Root counts partition cleanly: Open + Active + Closed === total roots (no double counting).
+  const projTree = issueTree(projected)
+  const openCount = projTree.roots.filter((r) => r.group === 'Open').length
+  const activeCount = projTree.roots.filter((r) => r.group === 'Active').length
+  const closedCount = projTree.roots.filter((r) => r.group === 'Closed').length
+  assert.equal(openCount + activeCount + closedCount, projTree.roots.length)
+  assert.equal(activeCount, 2)
+  assert.equal(closedCount, 1)
+
+  // Real SQLite liveIssueOverlay integration: reads candidates.claim.number, reservations, candidate_batches/checks,
+  // and open reports (using report.issue, NOT PR report.number, and excluding landed issues).
+  const { liveIssueOverlay } = await import('../coordinator.ts')
+  const { team: createTeam } = await import('../team.ts')
+  const liveDbPath = join(dir, 'coordination.sqlite')
+  const liveDb = new DatabaseSync(liveDbPath)
+  t.after(() => liveDb.close())
+  const liveJobs = reservations(liveDb, repo)
+  const liveQueue = candidates(liveDb, repo)
+  createTeam(liveDb, repo)
+  const liveRows = [issue(10, 'src/x'), issue(11, 'src/y'), issue(12, 'src/z')]
+  const c10 = liveJobs.claim(liveRows, 10, 'mini-1@11111111-1111-4111-8111-111111111111', 'req-10', 'r1', liveRows[0].scope)
+  const c11 = liveJobs.claim(liveRows, 11, 'mini-2@22222222-2222-4222-8222-222222222222', 'req-11', 'r1', liveRows[1].scope)
+  const cid10 = liveQueue.submit(c10, 'c'.repeat(40), 'base')
+  liveQueue.stageBatch({ candidateIds: [cid10], parent: 'base', head: 'c'.repeat(40), commits: { [cid10]: 'c'.repeat(40) }, core: false })
+  liveDb.prepare('INSERT INTO reports(repo,fence,payload) VALUES(?,?,?)').run(
+    repo,
+    'rep-open',
+    JSON.stringify({ issue: 12, number: 999, agent: 'mini-3', evidence: 'ok', at: 100000 }),
+  )
+  liveDb.prepare('INSERT INTO reports(repo,fence,payload) VALUES(?,?,?)').run(
+    repo,
+    'rep-landed',
+    JSON.stringify({ issue: 13, number: 1000, agent: 'mini-3', evidence: 'ok', at: 100000 }),
+  )
+  liveDb.prepare('INSERT INTO landings(repo,issue,number,head,sha) VALUES(?,?,?,?,?)').run(repo, 13, 1000, 'd'.repeat(40), 'e'.repeat(40))
+  const sqliteOverlay = liveIssueOverlay(repo, Date.now(), liveDbPath)
+  assert.equal(sqliteOverlay[10]?.stage, 'Review')
+  assert.equal(sqliteOverlay[10]?.sync, 'in queue')
+  assert.equal(sqliteOverlay[11]?.stage, 'In Progress')
+  assert.equal(sqliteOverlay[11]?.sync, 'building · mini-2')
+  assert.equal(sqliteOverlay[12]?.stage, 'Review')
+  assert.equal(sqliteOverlay[12]?.sync, 'in review')
+  assert.equal(sqliteOverlay[999], undefined)
+  assert.equal(sqliteOverlay[13], undefined)
+  void c11
 })

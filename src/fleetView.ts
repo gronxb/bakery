@@ -802,6 +802,7 @@ export type KanbanCard = {
   statusText: string
   progress?: number // 0..1
   core?: boolean
+  repair?: boolean
   positionLabel?: string
   gates?: ReturnType<typeof gateCells>
   issue?: Ticket
@@ -833,6 +834,7 @@ export function buildLoopColumns(data: LiveDashboard, repo: string, now = Date.n
         workerState: 'predicted',
         statusText: 'Queued for merge batch · ' + cand.source.slice(0, 7),
         core: cand.core,
+        repair: Boolean(cand.repair),
         issue: ticket,
       })
     }
@@ -894,6 +896,7 @@ export function buildLoopColumns(data: LiveDashboard, repo: string, now = Date.n
         statusText: humanBatchStatus(batch, data.main.sha, index, direct.batches),
         progress: Math.max(0.12, passedCount / 4),
         core: batch.core,
+        repair: Boolean(batch.repair),
         positionLabel: batchPositionLabel(batch, data.main.sha, index, direct.batches),
         gates: cells,
         issue: firstIssue,
@@ -932,6 +935,7 @@ export function buildLoopColumns(data: LiveDashboard, repo: string, now = Date.n
         (batch.blockReason || 'Verification failed') +
         (batch.candidateIds.length > 1 ? ' · bisecting' : ''),
       core: batch.core,
+      repair: Boolean(batch.repair),
       gates: gateCells(batch),
       issue: firstIssue,
     })

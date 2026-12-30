@@ -2,7 +2,7 @@ import { StatusButton, StatusLayer, statusName } from './StatusMenu'
 import { row as issueFromGitHub } from './mobileData.ts'
 import React, { useState, useEffect, useRef, useCallback, memo } from 'react'
 import { SafeAreaView, Window, useWindowDimensions } from '@bake-native/react'
-import { issueTree, type Ticket } from './issues.ts'
+import { applyLiveIssueState, issueTree, type LiveIssueOverlay, type Ticket } from './issues.ts'
 import { Icon } from './Icon'
 import { Action, Picker, Sidebar, Alert } from './Workspace'
 import { Queue } from './Queue'
@@ -13,6 +13,7 @@ import { Welcome } from './Welcome'
 import { Settings } from './Settings'
 import { ios, auth, mobileRequest, openLink, desktopRequest } from './mobile'
 import { readTimeout } from './readTimeout'
+import { normalizeLastView, sameLastView, type LastView } from './lastView.ts'
 import './styles.css'
 
 type RowProps = {
@@ -267,17 +268,26 @@ function Board({ account, change }) {
       : desktopRequest(path + (path.includes('?') ? '&' : '?') + 'account=' + id)
   }, [account.id])
   const [settings, showSettings] = useState(false)
+  const [booting, setBooting] = useState(true)
   const [picking, pick] = useState(true)
   const [repos, setRepos] = useState([])
   const [repo, setRepo] = useState('')
   const [input, type] = useState('')
   const [group, filter] = useState('Open')
   const [queueTab, setQueueTab] = useState('Next')
+  const restoredRef = useRef(false)
+  const savedViewRef = useRef<LastView | null>(null)
+  const persistChainRef = useRef(Promise.resolve())
   const [term, edit] = useState('')
   const [submitted, submit] = useState('')
   const [allRows, setRows] = useState<Ticket[]>([])
-  const tree = React.useMemo(() => issueTree(allRows), [allRows])
-  const rows = group === 'Search' ? allRows : tree.roots
+  const [liveOverlay, setLiveOverlay] = useState<LiveIssueOverlay>({})
+  const projectedRows = React.useMemo(
+    () => applyLiveIssueState(allRows, liveOverlay),
+    [allRows, liveOverlay],
+  )
+  const tree = React.useMemo(() => issueTree(projectedRows), [projectedRows])
+  const rows = group === 'Search' ? projectedRows : tree.roots
   const [expanded, expand] = useState(new Set<string>())
   function toggle(url:string) {
     expand(previous=>{
@@ -316,13 +326,13 @@ function Board({ account, change }) {
     try {
       cached = await sync(url + 'cache')
       if (id !== sequence.current) return
-      if (cached) done(cached.data, cached.initial)
+      if (cached) done(cached.data, cached.initial, cached.liveOverlay)
       if (id !== sequence.current) return
       if (cached && !force && Date.now() - cached.synced < 60000) return
       const next = await sync(url + 'refresh')
       if (id !== sequence.current) return
       status('')
-      done(next.data, next.initial)
+      done(next.data, next.initial, next.liveOverlay)
     } catch (e) {
       if (id !== sequence.current) return
       status((cached ? 'Showing saved data · ' : '') + e.message)
@@ -336,6 +346,7 @@ function Board({ account, change }) {
     show(null)
     more(50)
     setRows([])
+    setLiveOverlay({})
     if (!next)
       return load('repos', (data, initial) => {
         setRepos(data)
@@ -343,15 +354,89 @@ function Board({ account, change }) {
       })
     load(
       'search?tree=1&repo=' + encodeURIComponent(next) + (q ? '&query=' + encodeURIComponent(q) : ''),
-      (data) => {
+      (data, _initial, overlay) => {
         setRows(data)
+        if (overlay) setLiveOverlay(overlay)
         if (ios && !account.id) setRepos((old) => [next, ...old.filter((r) => r !== next)])
       },
     )
   }
   useEffect(() => {
-    list('', 'Open')
+    let cancelled = false
+    async function boot() {
+      let initial = ''
+      let view: LastView | null = null
+      try {
+        const saved = await request('last-view')
+        if (cancelled) return
+        initial = typeof saved?.initial === 'string' ? saved.initial.trim() : ''
+        view = normalizeLastView(saved?.view, !ios)
+      } catch {
+        // Fall back to the repository picker if saved view cannot be read.
+      }
+      if (cancelled) return
+      restoredRef.current = true
+      setBooting(false)
+      if (initial) {
+        list(initial, 'Open')
+        return
+      }
+      if (view) {
+        savedViewRef.current = view
+        if (view.group === 'Queue' && !ios) {
+          const bootSeq = ++sequence.current
+          status('')
+          show(null)
+          submit('')
+          setRepo(view.repo)
+          pick(false)
+          filter('Queue')
+          setQueueTab(view.queueTab)
+          setRows([])
+          setLiveOverlay({})
+          // Populate sidebar Open/Active/Closed counts from local cache (and live overlay) without leaving Queue.
+          request('search?tree=1&mode=cache&repo=' + encodeURIComponent(view.repo))
+            .then((cached) => {
+              if (cancelled || bootSeq !== sequence.current) return
+              if (cached?.data) {
+                setRows(cached.data)
+                if (cached.liveOverlay) setLiveOverlay(cached.liveOverlay)
+                return
+              }
+              request('search?tree=1&mode=refresh&repo=' + encodeURIComponent(view.repo))
+                .then((fresh) => {
+                  if (!cancelled && bootSeq === sequence.current && fresh?.data) {
+                    setRows(fresh.data)
+                    if (fresh.liveOverlay) setLiveOverlay(fresh.liveOverlay)
+                  }
+                })
+                .catch(() => {})
+            })
+            .catch(() => {})
+          return
+        }
+        setQueueTab(view.queueTab)
+        list(view.repo, view.group)
+        return
+      }
+      list('', 'Open')
+    }
+    boot()
+    return () => {
+      cancelled = true
+    }
   }, [])
+  useEffect(() => {
+    if (!restoredRef.current || picking || settings || !repo || group === 'Search') return
+    const next = normalizeLastView({ repo, group, queueTab }, !ios)
+    if (!next || sameLastView(savedViewRef.current, next)) return
+    savedViewRef.current = next
+    persistChainRef.current = persistChainRef.current
+      .then(() => request('last-view', next))
+      .catch(() => {
+        if (sameLastView(savedViewRef.current, next)) savedViewRef.current = null
+      })
+  }, [repo, group, queueTab, picking, settings, request])
   useEffect(() => {
     if (!repo || picking || settings || group === 'Queue') return
     let running = false,
@@ -366,6 +451,7 @@ function Board({ account, change }) {
         )
         if (closed || id !== sequence.current) return
         setRows(result.data)
+        if (result.liveOverlay) setLiveOverlay(result.liveOverlay)
         status('')
         if (item) {
           const detail = await sync(
@@ -459,6 +545,16 @@ function Board({ account, change }) {
   const visible = group === 'Search' ? rows : rows.filter((i) => i.group === group)
   const {width} = useWindowDimensions()
   const compact = ios || width < 760
+  if (booting) {
+    return ios ? (
+      <SafeAreaView className="phone" />
+    ) : (
+      <view className="app flex-col">
+        <WindowHeader />
+        <view className="flex-1 min-h-0" />
+      </view>
+    )
+  }
   const indicator = pending && compact && (
     <view className="absolute left-[18px] bottom-[18px]">
       <spinner size={16} color="#70727d" accessibilityLabel="Syncing" />
@@ -498,7 +594,7 @@ function Board({ account, change }) {
             sequence.current++
             type('')
             pick(true)
-            if (account.id) load('repos', setRepos, true)
+            load('repos', setRepos, !!account.id)
           }}
           group={settings || picking ? '' : group === 'Queue' && queueTab === 'Pull requests' ? queueTab : group}
           rows={rows}
@@ -517,7 +613,7 @@ function Board({ account, change }) {
                   sequence.current++
                   type('')
                   pick(true)
-                  if (account.id) load('repos', setRepos, true)
+                  load('repos', setRepos, !!account.id)
                 }}
               >
                 {repo}
@@ -582,7 +678,7 @@ function Board({ account, change }) {
           />
         ) : (
           <view className="flex-1 min-h-0 min-w-0 flex-row">
-            {group === 'Queue' ? <Queue visible={!settings && !picking} key={repo} repo={repo} account={account} select={select} tab={queueTab} switchTab={setQueueTab}/> :
+            {group === 'Queue' ? <Queue visible={!settings && !picking} key={repo} repo={repo} account={account} select={select} tab={queueTab} switchTab={setQueueTab} onOverlay={setLiveOverlay}/> :
             <scroll-view key={group + repo} className="flex-1 min-h-0 min-w-0">
               {['In Progress', 'Review', 'Blocked', 'Todo', 'Backlog', 'Draft', 'Done', 'Not planned', 'Duplicate'].map((stage) => {
                 const items = visible.filter((i) => i.stage === stage)

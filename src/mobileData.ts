@@ -1,4 +1,5 @@
 import { ticket, search, overlay, mergePatch, changedSince, affectedParents, parentCounts } from './issues.ts'
+import { LAST_VIEW_KEY, normalizeLastView } from './lastView.ts'
 import { forViewer } from '../markdown.ts'
 
 export async function installedRepos(get) {
@@ -86,6 +87,20 @@ export async function readMobile(storage, account, get, path, body = undefined) 
   const db = {
     read: (key) => storage.read(prefix + key),
     write: (key, value) => storage.write(prefix + key, value),
+  }
+  if (action === 'last-view') {
+    if (body) {
+      const view = normalizeLastView(body, false)
+      if (!view) throw Error('Invalid view.')
+      await db.write(LAST_VIEW_KEY, JSON.stringify(view))
+      return { view }
+    }
+    try {
+      const saved = await db.read(LAST_VIEW_KEY)
+      return { view: saved ? normalizeLastView(JSON.parse(saved), false) : null, initial: '' }
+    } catch {
+      return { view: null, initial: '' }
+    }
   }
   if (action === 'repos' && account) {
     if (args.mode === 'cache') return JSON.parse((await db.read('repositories')) || 'null')

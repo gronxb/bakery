@@ -52,6 +52,7 @@ export function frame(board: Dashboard, limit: number, reservationOnly = false) 
     authority: board.authority,
     dispatched: false,
     canMerge: false,
+    ...(board.runtime ? { runtime: board.runtime } : {}),
   }
   const briefs: Brief[] = []
   if (board.stale === true) return { ...common, stale: true, truncated: false, reason: board.error, briefs }

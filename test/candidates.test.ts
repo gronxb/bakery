@@ -55,7 +55,10 @@ function fixture(t: test.TestContext, count = 12) {
       body: '```bakery\n{"paths":["file' + number + '"]}\n```',
     })
   })
-  const submit = (n: number, opts?: { core?: boolean; fromBase?: string; content?: string; owner?: string }) => {
+  const submit = (
+    n: number,
+    opts?: { core?: boolean; repair?: boolean; repairBase?: string; fromBase?: string; content?: string; owner?: string },
+  ) => {
     const parent = opts?.fromBase ?? base
     git('switch', '--detach', parent)
     writeFileSync(join(dir, 'file' + n), opts?.content ?? 'value ' + n)
@@ -66,8 +69,13 @@ function fixture(t: test.TestContext, count = 12) {
     const claim = jobs.claim(rows, n, opts?.owner ?? 'worker' + n, 'request' + n, 'r1', rows[n - 1].scope)
     assert.throws(() => writer.inspect(source, { ...claim, scope: { ...claim.scope, paths: ['other'] } }, parent))
     writer.inspect(source, claim, parent)
-    const id = queue.submit(claim, source, parent, { core: opts?.core })
-    assert.equal(queue.submit(claim, source, parent, { core: opts?.core }), id)
+    const submitOpts = {
+      core: opts?.core,
+      repair: opts?.repair,
+      repairBase: opts?.repair ? opts.repairBase ?? parent : undefined,
+    }
+    const id = queue.submit(claim, source, parent, submitOpts)
+    assert.equal(queue.submit(claim, source, parent, submitOpts), id)
     assert.throws(() => jobs.finish(n, claim.fence, true))
     return id
   }
@@ -724,3 +732,194 @@ for (const changed of ['issue', 'review']) {
     assert.equal(queue.list()[0].state, changed === 'issue' ? 'blocked' : 'batched')
   })
 }
+
+test('direct repair lane heals failed main after 4 independent gates while holding normal work and rejecting duplicates', async (t) => {
+  const { queue, submit, base, writer, jobs, rows, git, remote } = fixture(t, 4)
+
+  // Normal batch #1 finishes all 4 passes on red main, but stays held by target_ci.
+  submit(1, { owner: 'norm-1@11111111-1111-4111-8111-111111111111' })
+  const stagedNormal = await integrate(queue, writer, validate)
+  assert.equal(stagedNormal.next, 'verify')
+  for (const gate of gates) {
+    const r = queue.take('ver-' + gate + '@22222222-2222-4222-8222-222222222222', 'n-' + gate, [gate])
+    assert.ok(r)
+    queue.report(r.agent, r.fence, r.head, 'pass', 1, 'ok')
+  }
+
+  let mainState = 'failed'
+  const options = {
+    targetChecks: async (tip: string) => ({ sha: tip, state: mainState }),
+  }
+  const heldNormal = await integrate(queue, writer, validate, options)
+  assert.equal(heldNormal.next, 'wait')
+  assert.equal('reason' in heldNormal ? heldNormal.reason : undefined, 'target_ci')
+  assert.equal(writer.tip(), base)
+
+  // Submit 1 repair candidate bound to exact failing main SHA; a competing second repair on the same SHA is rejected.
+  const repairId = submit(2, {
+    repair: true,
+    repairBase: base,
+    owner: 'mini-1@33333333-3333-4333-8333-333333333333',
+  })
+  assert.equal(queue.hasActiveRepair(base), true)
+  const claim3 = jobs.claim(rows, 3, 'mini-2@44444444-4444-4444-8444-444444444444', 'req-dup-repair', 'r1', rows[2].scope)
+  assert.throws(
+    () => queue.submit(claim3, base, base, { repair: true, repairBase: base }),
+    /repair candidate is already active/i,
+  )
+
+  // Integrate stages repair ALONE on failed main even while normal batch is checking.
+  const stagedRepair = await integrate(queue, writer, validate, options)
+  assert.equal(stagedRepair.next, 'verify')
+  const repairBatch = queue.batches().find((b) => b.repair && b.state === 'checking')
+  assert.ok(repairBatch)
+  assert.deepEqual(repairBatch.candidateIds, [repairId])
+  assert.equal(repairBatch.core, true)
+
+  // Author slot (even with rotated UUID) cannot self-verify its own repair batch.
+  assert.equal(queue.take('mini-1@99999999-9999-4999-8999-999999999999', 'self-rep', ['review']), null)
+
+  // Independent verifiers pull the repair batch FIRST and pass all 4 gates.
+  for (const gate of gates) {
+    const r = queue.take('rep-ver-' + gate + '@55555555-5555-4555-8555-555555555555', 'r-' + gate, [gate])
+    assert.ok(r)
+    assert.equal(r.id, repairBatch.id)
+    queue.report(r.agent, r.fence, r.head, 'pass', 1, 'fixed test passes')
+  }
+
+  // Pending main still holds even the repair batch; failed main lets the 4-gate-verified repair land directly.
+  mainState = 'pending'
+  assert.equal((await integrate(queue, writer, validate, options)).next, 'wait')
+  assert.equal(writer.tip(), base)
+
+  mainState = 'failed'
+  const landedRepair = await integrate(queue, writer, validate, options)
+  assert.equal(landedRepair.next, 'landed')
+  assert.equal('repair' in landedRepair && landedRepair.repair, true)
+  const healedTip = writer.tip()
+  assert.notEqual(healedTip, base)
+  assert.equal(queue.list().find((c) => c.id === repairId)?.state, 'landed')
+  // Normal candidate #1 was cleanly superseded back to queued to restack on the healed main.
+  assert.equal(queue.list().find((c) => c.claim.number === 1)?.state, 'queued')
+
+  // Once main CI passes on the healed tip, the normal candidate automatically restacks and lands.
+  mainState = 'passed'
+  const restacked = await integrate(queue, writer, validate, options)
+  assert.equal(restacked.next, 'verify')
+  for (const gate of gates) {
+    const r = queue.take('post-' + gate + '@66666666-6666-4666-8666-666666666666', 'p-' + gate, [gate])
+    assert.ok(r)
+    queue.report(r.agent, r.fence, r.head, 'pass', 1, 'green on healed main')
+  }
+  const landedNormal = await integrate(queue, writer, validate, options)
+  assert.equal(landedNormal.next, 'landed')
+  assert.deepEqual(landedNormal.landed, [1])
+  assert.notEqual(writer.tip(), healedTip)
+  void remote
+})
+
+test('repair candidate retires cleanly if main already passed or moved, and unblocks slot if repair fails a gate', async (t) => {
+  const { queue, submit, base, writer, passBatch } = fixture(t, 3)
+
+  // Case 1: repair fails a gate -> bisected/blocked, freeing repair slot for a fixed retry.
+  const badRepair = submit(1, { repair: true, repairBase: base })
+  const failedOpts = { targetChecks: async (tip: string) => ({ sha: tip, state: 'failed' }) }
+  await integrate(queue, writer, validate, failedOpts)
+  const r1 = queue.take('ver-1@11111111-1111-4111-8111-111111111111', 'bad-rep-check', ['macos'])
+  assert.ok(r1)
+  queue.report(r1.agent, r1.fence, r1.head, 'blocked', 1, 'still failing')
+  await integrate(queue, writer, validate, failedOpts)
+  assert.equal(queue.list().find((c) => c.id === badRepair)?.state, 'blocked')
+  assert.equal(queue.hasActiveRepair(base), false)
+
+  // Case 2: second repair passes all 4 gates, but main already healed to passed -> retired without pushing.
+  const obsRepair = submit(2, { repair: true, repairBase: base })
+  const staged = await integrate(queue, writer, validate, failedOpts)
+  assert.equal(staged.next, 'verify')
+  passBatch(staged.batches[0].head)
+  const passedOpts = { targetChecks: async (tip: string) => ({ sha: tip, state: 'passed' }) }
+  const held = await integrate(queue, writer, validate, passedOpts)
+  assert.equal(held.next, 'wait')
+  assert.equal('reason' in held ? held.reason : undefined, 'repair_not_needed')
+  assert.equal(writer.tip(), base)
+  assert.equal(queue.list().find((c) => c.id === obsRepair)?.state, 'blocked')
+  assert.equal(queue.list().find((c) => c.id === obsRepair)?.blockReason, 'main_already_passed')
+})
+
+test('interrupted publishing normal batch yields to repair on red main, and checking repair retires immediately if main turns green', async (t) => {
+  const { queue, submit, base, writer, passBatch } = fixture(t, 4)
+
+  // Blocker 3a: Normal batch #1 crashes mid-publishing, then main turns failed and repair #2 is submitted.
+  submit(1)
+  const stagedNorm = await integrate(queue, writer, validate)
+  assert.equal(stagedNorm.next, 'verify')
+  passBatch(stagedNorm.batches[0].head)
+  const crashWriter = { ...writer, advance() { throw Error('network_drop') } }
+  await assert.rejects(integrate(queue, crashWriter, validate), /network_drop/)
+  assert.equal(queue.batches().some((b) => b.state === 'publishing'), true)
+
+  const repairId = submit(2, { repair: true, repairBase: base })
+  const failedOpts = { targetChecks: async (tip: string) => ({ sha: tip, state: 'failed' }) }
+  const stagedRepair = await integrate(queue, writer, validate, failedOpts)
+  assert.equal(stagedRepair.next, 'verify')
+  assert.equal(queue.batches().some((b) => b.state === 'publishing'), false)
+  const repBatch = queue.batches().find((b) => b.repair && b.state === 'checking')
+  assert.ok(repBatch && repBatch.candidateIds[0] === repairId)
+  passBatch(repBatch.head)
+  const landedRep = await integrate(queue, writer, validate, failedOpts)
+  assert.equal(landedRep.next, 'landed')
+  assert.equal('repair' in landedRep && landedRep.repair, true)
+
+  // Blocker 3b: Repair #3 is checking (<4 passes) when main turns passed -> retired immediately without stalling normal #1.
+  const newTip = writer.tip()
+  const repair3 = submit(3, { repair: true, repairBase: newTip, fromBase: newTip })
+  const stagedRep3 = await integrate(queue, writer, validate, failedOpts)
+  assert.equal(stagedRep3.next, 'verify')
+  const passedOpts = { targetChecks: async (tip: string) => ({ sha: tip, state: 'passed' }) }
+  const afterGreen = await integrate(queue, writer, validate, passedOpts)
+  assert.equal(queue.list().find((c) => c.id === repair3)?.state, 'blocked')
+  assert.equal(queue.list().find((c) => c.id === repair3)?.blockReason, 'main_already_passed')
+  assert.equal(afterGreen.next, 'verify')
+  assert.equal(afterGreen.batches.some((b) => b.issues.includes(1)), true)
+})
+
+test('takeWork honors red-main batchFilter (falls through to build repair) and explicit gates filter', async (t) => {
+  const { queue, submit, base, writer } = fixture(t, 2)
+  const { takeWork } = await import('../candidates.ts')
+  submit(1)
+  await integrate(queue, writer, validate)
+
+  // With red-main batchFilter excluding normal batches, a multi-role worker falls through to build repair instead of verifying held normal batch.
+  let built = false
+  const workRes = (await takeWork({
+    queue,
+    agent: 'mini-1@11111111-1111-4111-8111-111111111111',
+    requestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    allowed: ['build', 'review', 'macos'],
+    maxPending: 10,
+    hasActiveReservation: () => false,
+    registerRole: () => {},
+    batchFilter: (b) => Boolean(b.repair && b.repairBase === base && b.parent === base),
+    takeBuild: async () => {
+      built = true
+      return { next: 'implement', issue: { number: 1660 } }
+    },
+  })) as { next: string }
+  assert.equal(built, true)
+  assert.equal(workRes.next, 'implement')
+
+  // With requestedGates: ['windows'], a ['windows', 'review'] slot pulls windows (never review first).
+  const winOnly = (await takeWork({
+    queue,
+    agent: 'win-1@22222222-2222-4222-8222-222222222222',
+    requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    allowed: ['build', 'review', 'windows'],
+    maxPending: 10,
+    hasActiveReservation: () => false,
+    registerRole: () => {},
+    requestedGates: ['windows'],
+    takeBuild: async () => ({ next: 'wait' }),
+  })) as { next: string; check?: { gate: string } }
+  assert.equal(winOnly.next, 'verify')
+  assert.equal(winOnly.check?.gate, 'windows')
+})

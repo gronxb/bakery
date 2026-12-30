@@ -5,11 +5,12 @@ import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 import { auth, closeAuth, api, patchStatus } from './auth.ts'
-import { coordinate, previewLimit } from './coordinator.ts'
+import { coordinate, liveIssueOverlay, previewLimit } from './coordinator.ts'
 import { confirm, publishPriority, priorityRepo } from './priority.ts'
 import { config } from './setup.ts'
 import { client, mcpStatus, setupMcp, skillStatus, setupSkill } from './integrations.ts'
-import { execute } from './engine.ts'
+import { database, execute } from './engine.ts'
+import { LAST_VIEW_KEY, normalizeLastView } from './src/lastView.ts'
 
 const windows = process.platform === 'win32'
 const host = '127.0.0.1:4387'
@@ -33,9 +34,26 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && action === 'mcp-status')
       return res.end(JSON.stringify({ status: await mcpStatus(client(url.searchParams.get('client'))) }))
     if (req.method === 'GET' && action === 'mcp-config') return res.end(JSON.stringify(config))
+    if (req.method === 'GET' && action === 'last-view') {
+      const requested = url.searchParams.get('account')
+      const { id } = await auth('status')
+      if (requested !== null && requested !== (id || 'public')) throw Error('Account changed. Reopen Bakery.')
+      let saved: ReturnType<ReturnType<typeof database>['cached']>
+      try {
+        saved = database(id).cached(LAST_VIEW_KEY)
+      } catch {
+        saved = undefined
+      }
+      return res.end(
+        JSON.stringify({
+          view: normalizeLastView(saved?.data, true),
+          initial: process.argv[2] || process.env.BAKERY_INITIAL_REPO || '',
+        }),
+      )
+    }
     if (
       req.method === 'POST' &&
-      ['update', 'discard', 'auth', 'setup-mcp', 'install-cli', 'install-skill', 'queue-priority', 'issue-status'].includes(action) &&
+      ['update', 'discard', 'auth', 'setup-mcp', 'install-cli', 'install-skill', 'queue-priority', 'issue-status', 'last-view'].includes(action) &&
       req.headers['content-type'] === 'application/json'
     ) {
       let body = ''
@@ -43,6 +61,16 @@ const server = createServer(async (req, res) => {
       for await (const chunk of req) {
         body += chunk
         if (body.length > 4096) throw Error('Request too large')
+      }
+      if (action === 'last-view') {
+        const input = JSON.parse(body)
+        const { id } = await auth('status')
+        if (input.account !== undefined && input.account !== (id || 'public'))
+          throw Error('Account changed. Reopen Bakery.')
+        const view = normalizeLastView(input, true)
+        if (!view) throw Error('Invalid view.')
+        database(id).remember(LAST_VIEW_KEY, Date.now(), view)
+        return res.end(JSON.stringify({ view }))
       }
       if (action === 'install-cli') return res.end(JSON.stringify(cliInstall(true)))
       if (action === 'issue-status') {
@@ -98,7 +126,11 @@ const server = createServer(async (req, res) => {
       throw Error('Unsupported operation')
     const params = Object.fromEntries(url.searchParams)
     const args = { ...params, number: Number(params.number), mode: params.mode }
-    const result = forViewer(await execute(action, args, args.mode))
+    const raw = forViewer(await execute(action, args, args.mode))
+    const result =
+      raw && action === 'search' && Array.isArray(raw.data) && params.repo
+        ? { ...raw, liveOverlay: liveIssueOverlay(params.repo) }
+        : raw
     res.end(
       JSON.stringify(
         result && action === 'repos' ? { ...result, initial: process.argv[2] || process.env.BAKERY_INITIAL_REPO } : result,

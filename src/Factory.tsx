@@ -12,6 +12,7 @@ import {
   hasDirectActivity,
   humanBottleneck,
   humanGateLabel,
+  predictedNextAssignments,
   queueOverview,
   type GateState,
   type KanbanCard,
@@ -110,7 +111,12 @@ function KanbanCardTile({
           <text className="font-mono text-[11px] text-muted flex-1 min-w-0" numberOfLines={1}>
             {card.refLabel}
           </text>
-          {card.core && (
+          {card.repair && (
+            <view className="pill pillBlocked shrink-0">
+              <text className="text-[10px] font-medium text-danger">repair</text>
+            </view>
+          )}
+          {card.core && !card.repair && (
             <view className="pill pillActive shrink-0">
               <text className="text-[10px] font-medium text-pending">core</text>
             </view>
@@ -163,69 +169,10 @@ function KanbanCardTile({
   )
 }
 
-function MachinesStrip({
-  machines,
-  wide,
-}: {
-  machines: readonly MachineGroup[]
-  wide: boolean
-}) {
-  if (!machines.length) return null
-  const totalSlots = machines.reduce((sum, m) => sum + m.totalSlots, 0)
-  return (
-    <view className="gap-2 pt-1 shrink-0">
-      <view className="flex-row items-center gap-2">
-        <text className="text-xs font-semibold text-heading">Hosts</text>
-        <text className="text-xs text-muted">
-          {machines.length} enrolled · {totalSlots} slots
-        </text>
-      </view>
-      <view className={wide ? 'flex-row gap-2.5' : 'gap-2'}>
-        {machines.map((m) => {
-          const activeSlots = m.slots.filter((s) => s.busy || s.needsStop)
-          const primarySlot = activeSlots[0] ?? m.slots[0]
-          return (
-            <view
-              key={m.machine}
-              className={(wide ? 'flex-1 min-w-0 ' : '') + 'factoryCard p-3 gap-1.5'}
-            >
-              <view className="flex-row items-center gap-2 min-w-0">
-                <Icon name="terminal" />
-                <text className="text-[12px] font-medium text-ink flex-1 min-w-0" numberOfLines={1}>
-                  {m.machine}
-                </text>
-                <text
-                  className={
-                    'font-mono text-[11px] shrink-0 ' + (m.busySlots ? 'text-success' : 'text-muted')
-                  }
-                >
-                  {m.busySlots}/{m.totalSlots}
-                </text>
-              </view>
-
-              <text className="text-[11px] text-muted" numberOfLines={1}>
-                {m.roleSummary}
-              </text>
-
-              <view className="flex-row items-center gap-1.5 pt-0.5 min-w-0">
-                <SlotDot busy={m.busySlots > 0} needsStop={m.needsStop} />
-                <text className="text-[11px] text-heading flex-1 min-w-0" numberOfLines={1}>
-                  {primarySlot?.busy ? primarySlot.name + ' · ' + primarySlot.activity : 'Idle · ready'}
-                </text>
-              </view>
-            </view>
-          )
-        })}
-      </view>
-    </view>
-  )
-}
-
 export function BuildLoopView({
   data,
   repo,
   clock,
-  wide,
   boardWide,
   select,
   switchTab,
@@ -240,20 +187,8 @@ export function BuildLoopView({
 }) {
   const [expandedCols, setExpandedCols] = React.useState<Record<string, boolean>>({})
   const overview = queueOverview(data, clock)
-  const { groups: machines } = groupSlotsByMachine(data, clock)
   const cols = buildLoopColumns(data, repo, clock)
-  const allSlots = machines.flatMap((m) => m.slots)
   const isDirect = hasDirectActivity(data.direct)
-  const goalText = isDirect
-    ? 'Every commit passes 4 gates before ' + data.branch + '.'
-    : 'Scoped parallel work into ' + data.branch + '.'
-  const policyRules = isDirect
-    ? ['Max 3 normal, Core alone', 'Review · Linux · macOS · Win', 'Zero self-review · 1 writer']
-    : [
-        'GitHub Issues own shared state',
-        'Independent review before merge',
-        data.authority === 'local-coordinator-only' ? 'Local coordinator authority' : 'Read-only preview',
-      ]
 
   const columnDefs: {
     id: string
@@ -272,153 +207,77 @@ export function BuildLoopView({
   ]
 
   return (
-    <view className={wide ? 'flex-row flex-1 min-h-0 min-w-0' : 'flex-1 min-h-0 min-w-0'}>
-      {/* Left Rail: matches native Bakery .side surface & width (206px), fixed non-growing wrapper */}
-      {wide && (
-        <view className="factoryRail min-h-0">
-          <scroll-view className="flex-1 min-h-0 min-w-0">
-            <view className="p-3 gap-4 shrink-0">
-              <view className="gap-1">
-                <text className="text-xs text-muted">Goal</text>
-                <text className="text-[12px] font-medium text-ink leading-[17px]">{goalText}</text>
-              </view>
-
-              <view className="gap-1">
-                <text className="text-xs text-muted">Policy</text>
-                {policyRules.map((rule) => (
-                  <view key={rule} className="flex-row items-center gap-1.5">
-                    <text className="text-[11px] text-success">✓</text>
-                    <text className="text-[11px] text-heading flex-1 min-w-0" numberOfLines={1}>
-                      {rule}
-                    </text>
-                  </view>
-                ))}
-              </view>
-
-              <view className="gap-1.5">
-                <view className="flex-row items-center gap-1.5">
-                  <text className="text-xs text-muted flex-1 min-w-0">Workers</text>
-                  <text className="font-mono text-[11px] text-muted">{overview.activeSlots}</text>
+    <scroll-view className="flex-1 min-h-0 min-w-0 bg-white">
+      <view className="p-3.5 shrink-0">
+        {/* Full-width 5-Column Kanban Board */}
+        <view className={boardWide ? 'flex-row items-stretch gap-2.5' : 'gap-2.5'}>
+          {columnDefs.map((col) => {
+            const count =
+              col.id === 'merged'
+                ? isDirect
+                  ? overview.landed
+                  : col.items.filter((c) => !c.key.startsWith('merged-tip-')).length
+                : col.items.length
+            return (
+              <view
+                key={col.id}
+                className={(boardWide ? 'flex-1 min-w-0 ' : '') + 'factoryCol p-2 gap-2'}
+              >
+                <view className="flex-row items-center gap-1.5 px-1 py-0.5">
+                  <Icon name={col.icon} />
+                  <text
+                    className="text-[12px] font-medium text-ink flex-1 min-w-0"
+                    numberOfLines={1}
+                  >
+                    {col.title}
+                  </text>
+                  <text
+                    className={
+                      'font-mono text-[11px] shrink-0 ' +
+                      (col.needsYou && count ? 'text-pending font-medium' : 'text-muted')
+                    }
+                  >
+                    {String(count)}
+                  </text>
                 </view>
 
-                {allSlots.length ? (
-                  <view className="gap-1">
-                    {allSlots.map((s) => (
-                      <pressable
-                        key={s.slot}
-                        onPress={() => (s.issue ? select(s.issue) : switchTab('Fleet'))}
-                      >
-                        <view className="flex-row items-center gap-2 py-1 px-1.5 rounded-md repoRow">
-                          <SlotDot busy={s.busy} needsStop={s.needsStop} />
-                          <view className="flex-1 min-w-0">
-                            <text
-                              className={
-                                'text-[12px] leading-[15px] ' +
-                                (s.busy ? 'font-medium text-ink' : 'text-heading')
-                              }
-                              numberOfLines={1}
-                            >
-                              {s.name}
-                            </text>
-                            <text
-                              className={
-                                'text-[10px] leading-[14px] ' +
-                                (s.needsStop ? 'text-danger' : s.busy ? 'text-success' : 'text-muted')
-                              }
-                              numberOfLines={1}
-                            >
-                              {s.activity}
-                            </text>
-                          </view>
-                        </view>
-                      </pressable>
+                {col.items.length ? (
+                  <view className="gap-2">
+                    {(expandedCols[col.id] ? col.items : col.items.slice(0, 6)).map((card) => (
+                      <KanbanCardTile
+                        key={card.key}
+                        card={card}
+                        needsYou={col.needsYou}
+                        repo={repo}
+                        select={select}
+                        switchTab={switchTab}
+                      />
                     ))}
+                    {col.items.length > 6 && (
+                      <pressable
+                        onPress={() =>
+                          setExpandedCols((prev) => ({ ...prev, [col.id]: !prev[col.id] }))
+                        }
+                      >
+                        <text className="text-[11px] text-muted px-1 py-0.5">
+                          {expandedCols[col.id]
+                            ? 'Show less'
+                            : '+' + (col.items.length - 6) + ' more'}
+                        </text>
+                      </pressable>
+                    )}
                   </view>
                 ) : (
-                  <text className="text-xs text-muted">No fleet slots enrolled yet.</text>
+                  <view className="py-5 items-center justify-center">
+                    <text className="text-[11px] text-muted">{col.empty}</text>
+                  </view>
                 )}
               </view>
-            </view>
-          </scroll-view>
+            )
+          })}
         </view>
-      )}
-
-      {/* Main Content: Flat 5-Column Board + Hosts Strip */}
-      <scroll-view className="flex-1 min-h-0 min-w-0 bg-white">
-        <view className="p-3.5 gap-3.5 shrink-0">
-          {/* 5-Column Board */}
-          <view className={boardWide ? 'flex-row items-stretch gap-2.5' : 'gap-2.5'}>
-            {columnDefs.map((col) => {
-              const count =
-                col.id === 'merged'
-                  ? isDirect
-                    ? overview.landed
-                    : col.items.filter((c) => !c.key.startsWith('merged-tip-')).length
-                  : col.items.length
-              return (
-                <view
-                  key={col.id}
-                  className={(boardWide ? 'flex-1 min-w-0 ' : '') + 'factoryCol p-2 gap-2'}
-                >
-                  <view className="flex-row items-center gap-1.5 px-1 py-0.5">
-                    <Icon name={col.icon} />
-                    <text
-                      className="text-[12px] font-medium text-ink flex-1 min-w-0"
-                      numberOfLines={1}
-                    >
-                      {col.title}
-                    </text>
-                    <text
-                      className={
-                        'font-mono text-[11px] shrink-0 ' +
-                        (col.needsYou && count ? 'text-pending font-medium' : 'text-muted')
-                      }
-                    >
-                      {String(count)}
-                    </text>
-                  </view>
-
-                  {col.items.length ? (
-                    <view className="gap-2">
-                      {(expandedCols[col.id] ? col.items : col.items.slice(0, 4)).map((card) => (
-                        <KanbanCardTile
-                          key={card.key}
-                          card={card}
-                          needsYou={col.needsYou}
-                          repo={repo}
-                          select={select}
-                          switchTab={switchTab}
-                        />
-                      ))}
-                      {col.items.length > 4 && (
-                        <pressable
-                          onPress={() =>
-                            setExpandedCols((prev) => ({ ...prev, [col.id]: !prev[col.id] }))
-                          }
-                        >
-                          <text className="text-[11px] text-muted px-1 py-0.5">
-                            {expandedCols[col.id]
-                              ? 'Show less'
-                              : '+' + (col.items.length - 4) + ' more'}
-                          </text>
-                        </pressable>
-                      )}
-                    </view>
-                  ) : (
-                    <view className="py-5 items-center justify-center">
-                      <text className="text-[11px] text-muted">{col.empty}</text>
-                    </view>
-                  )}
-                </view>
-              )
-            })}
-          </view>
-
-          {/* Bottom Enrolled Hosts Strip */}
-          <MachinesStrip machines={machines} wide={wide} />
-        </view>
-      </scroll-view>
-    </view>
+      </view>
+    </scroll-view>
   )
 }
 
@@ -448,6 +307,21 @@ export function FactoryMapView({
   const directActive = hasDirectActivity(direct)
   const shaShort = data.main.sha ? ' ' + data.main.sha.slice(0, 7) : ''
   const maxGateSlots = Math.max(1, ...gateOrder.map((g) => direct?.metrics.gates[g]?.slots ?? 0))
+  const predictions = predictedNextAssignments(
+    data,
+    clock,
+    Math.max(24, overview.activeSlots + (direct?.batches.length ?? 0) * gateOrder.length),
+  )
+  const nextBySlot = new Map<string, (typeof predictions)[number]>()
+  for (const pred of predictions) {
+    if (pred.assigneeState === 'idle_slot' && !nextBySlot.has(pred.assignee)) {
+      nextBySlot.set(pred.assignee, pred)
+    }
+  }
+  const machineRows: MachineGroup[][] = []
+  for (let i = 0; i < machines.length; i += wide ? 2 : 1) {
+    machineRows.push(machines.slice(i, i + (wide ? 2 : 1)))
+  }
 
   return (
     <scroll-view className="flex-1 min-h-0 min-w-0 bg-white">
@@ -594,53 +468,149 @@ export function FactoryMapView({
           </view>
         )}
 
-        {/* Enrolled Hosts */}
+        {/* Enrolled Hosts: detailed per-machine & per-slot live state */}
         {machines.length > 0 && (
-          <view className="gap-2">
-            <text className="text-xs font-semibold text-heading">
-              Enrolled hosts · {machines.length}
-            </text>
-            <view className={wide ? 'flex-row gap-3' : 'gap-2.5'}>
-              {machines.map((m) => (
-                <pressable
-                  key={m.machine}
-                  className={wide ? 'flex-1 min-w-0' : ''}
-                  onPress={() => switchTab('Next')}
-                >
-                  <view className="factoryCardHover p-3 gap-2">
-                    <view className="flex-row items-center gap-2 min-w-0">
-                      <Icon name="terminal" />
-                      <text className="text-[13px] font-medium text-ink flex-1 min-w-0" numberOfLines={1}>
-                        {m.machine}
-                      </text>
-                      <text
-                        className={
-                          'font-mono text-[11px] shrink-0 ' +
-                          (m.busySlots ? 'text-success' : 'text-muted')
-                        }
+          <view className="gap-2.5">
+            <view className="flex-row items-center gap-2">
+              <text className="text-xs font-semibold text-heading">
+                Enrolled hosts · {machines.length}
+              </text>
+              <text className="text-xs text-muted">
+                {overview.running.length}/{overview.activeSlots} slots active
+                {overview.activeSlots > overview.running.length && nextBySlot.size > 0
+                  ? ' · ' + nextBySlot.size + ' idle with ready work'
+                  : ''}
+              </text>
+            </view>
+
+            <view className="gap-3">
+              {machineRows.map((pair, rowIdx) => (
+                <view key={rowIdx} className={wide ? 'flex-row items-stretch gap-3' : 'gap-2.5'}>
+                  {pair.map((m) => {
+                    const readyIdleCount = m.slots.filter((s) => !s.busy && !s.needsStop && nextBySlot.has(s.name)).length
+                    const pct = m.totalSlots ? Math.round((m.busySlots / m.totalSlots) * 100) : 0
+                    const utilColor = m.needsStop
+                      ? '#ac2825'
+                      : m.busySlots > 0
+                        ? '#218968'
+                        : readyIdleCount > 0
+                          ? '#a96212'
+                          : '#c8cad3'
+                    const statePillCls = m.needsStop
+                      ? 'pill pillBlocked'
+                      : m.busySlots > 0
+                        ? 'pill pillPass'
+                        : readyIdleCount > 0
+                          ? 'pill pillActive'
+                          : 'pill'
+                    const stateTextCls = m.needsStop
+                      ? 'text-[10px] font-medium text-danger'
+                      : m.busySlots > 0
+                        ? 'text-[10px] font-medium text-success'
+                        : readyIdleCount > 0
+                          ? 'text-[10px] font-medium text-pending'
+                          : 'text-[10px] text-muted'
+                    const stateLabel = m.needsStop
+                      ? 'Needs stop'
+                      : m.busySlots === m.totalSlots
+                        ? 'Full · ' + m.busySlots + '/' + m.totalSlots
+                        : m.busySlots > 0
+                          ? m.busySlots + '/' + m.totalSlots + ' active'
+                          : readyIdleCount > 0
+                            ? 'Idle · ' + readyIdleCount + ' waiting'
+                            : 'Idle · 0/' + m.totalSlots
+
+                    return (
+                      <view
+                        key={m.machine}
+                        className={(wide ? 'flex-1 min-w-0 ' : '') + 'factoryCard p-3 gap-2'}
                       >
-                        {m.busySlots}/{m.totalSlots}
-                      </text>
-                    </view>
+                        <view className="flex-row items-center gap-2 min-w-0">
+                          <Icon name="terminal" />
+                          <text className="text-[13px] font-semibold text-ink flex-1 min-w-0" numberOfLines={1}>
+                            {m.machine}
+                          </text>
+                          <view className={statePillCls + ' shrink-0'}>
+                            <text className={stateTextCls}>{stateLabel}</text>
+                          </view>
+                        </view>
 
-                    <text className="text-[11px] text-muted" numberOfLines={1}>
-                      {m.roleSummary}
-                    </text>
+                        <view className="flex-row items-center gap-2">
+                          <text className="text-[11px] text-muted flex-1 min-w-0" numberOfLines={1}>
+                            {m.roleSummary}
+                          </text>
+                          <text className="font-mono text-[10px] text-muted shrink-0">{pct}%</text>
+                        </view>
 
-                    <view className="flex-row items-center gap-1.5">
-                      {m.slots.slice(0, 8).map((s) => (
-                        <SlotDot key={s.slot} busy={s.busy} needsStop={s.needsStop} />
-                      ))}
-                      <text className="text-[11px] text-muted pl-1">
-                        {m.totalSlots} slot{m.totalSlots === 1 ? '' : 's'}
-                      </text>
-                    </view>
+                        <view className="factoryProgressTrack">
+                          <view
+                            style={{
+                              width: `${Math.max(pct, readyIdleCount > 0 ? 6 : 0)}%`,
+                              height: 3,
+                              borderRadius: 99,
+                              backgroundColor: utilColor,
+                            }}
+                          />
+                        </view>
 
-                    <text className="text-[11px] text-heading" numberOfLines={1}>
-                      {m.slots.find((s) => s.busy)?.activity ?? 'Idle · ready for next assignment'}
-                    </text>
-                  </view>
-                </pressable>
+                        <view className="pt-0.5">
+                          {m.slots.map((s, idx) => {
+                            const nextPred = !s.busy && !s.needsStop ? nextBySlot.get(s.name) : undefined
+                            const activityText = s.busy || s.needsStop
+                              ? s.activity
+                              : nextPred
+                                ? 'Idle · next: ' + nextPred.action + ' ' + nextPred.refLabel
+                                : 'Idle · ready'
+                            return (
+                              <pressable
+                                key={s.slot}
+                                onPress={() => {
+                                  if (s.issue) return select(s.issue)
+                                  if (nextPred?.issue) return select(nextPred.issue)
+                                  switchTab('Next')
+                                }}
+                              >
+                                <view
+                                  className={
+                                    'flex-row items-center gap-2 py-1.5 px-1 rounded-md repoRow min-w-0 ' +
+                                    (idx ? 'sectionDivider' : '')
+                                  }
+                                >
+                                  <SlotDot busy={s.busy} needsStop={s.needsStop} />
+                                  <text
+                                    className={
+                                      'font-mono text-[11px] w-[104px] shrink-0 ' +
+                                      (s.busy ? 'font-medium text-ink' : 'text-heading')
+                                    }
+                                    numberOfLines={1}
+                                  >
+                                    {s.name}
+                                  </text>
+                                  <text
+                                    className={
+                                      'text-[11px] flex-1 min-w-0 ' +
+                                      (s.needsStop
+                                        ? 'text-danger font-medium'
+                                        : s.busy
+                                          ? 'text-success font-medium'
+                                          : nextPred
+                                            ? 'text-pending'
+                                            : 'text-muted')
+                                    }
+                                    numberOfLines={1}
+                                  >
+                                    {activityText}
+                                  </text>
+                                </view>
+                              </pressable>
+                            )
+                          })}
+                        </view>
+                      </view>
+                    )
+                  })}
+                  {wide && pair.length === 1 && <view className="flex-1 min-w-0" />}
+                </view>
               ))}
             </view>
           </view>

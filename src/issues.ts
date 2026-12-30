@@ -174,3 +174,133 @@ export function issueTree(rows: Ticket[]) {
   }
   return { roots, children }
 }
+
+export type LiveIssueEntry = {
+  stage: 'In Progress' | 'Review' | 'Blocked'
+  sync: string
+}
+
+export type LiveIssueOverlay = Record<number, LiveIssueEntry>
+
+const ACTIVE_STAGE_RANK: Record<string, number> = {
+  'In Progress': 3,
+  Review: 2,
+  Blocked: 1,
+}
+
+export function overlayFromLiveState(
+  input: {
+    reservations?: readonly { number: number; owner: string; expires: number; candidate?: string }[]
+    direct?: {
+      batches?: readonly {
+        id: string
+        issues: readonly number[]
+        state: string
+        blockReason?: string
+        checks?: readonly { outcome: string }[]
+      }[]
+      candidates?: readonly { number: number; state: string; batchId?: string }[]
+    } | null
+    team?: { work?: readonly { issue?: number; number?: number }[] } | null
+  } | null | undefined,
+  now = Date.now(),
+): LiveIssueOverlay {
+  if (!input) return {}
+  const map: LiveIssueOverlay = {}
+  const setEntry = (num: number | undefined, entry: LiveIssueEntry) => {
+    if (!Number.isInteger(num) || (num as number) <= 0) return
+    const key = num as number
+    const prev = map[key]
+    if (!prev || (ACTIVE_STAGE_RANK[entry.stage] ?? 0) >= (ACTIVE_STAGE_RANK[prev.stage] ?? 0)) {
+      map[key] = entry
+    }
+  }
+
+  for (const w of input.team?.work ?? []) {
+    if (typeof w.issue === 'number') setEntry(w.issue, { stage: 'Review', sync: 'in review' })
+  }
+
+  const batchById = new Map((input.direct?.batches ?? []).map((b) => [b.id, b]))
+  for (const c of input.direct?.candidates ?? []) {
+    if (c.state === 'blocked') {
+      setEntry(c.number, { stage: 'Blocked', sync: 'queue blocked' })
+    } else if (c.state === 'batched') {
+      const b = c.batchId ? batchById.get(c.batchId) : undefined
+      if (b?.blockReason) {
+        setEntry(c.number, { stage: 'Blocked', sync: 'queue blocked' })
+      } else if (b?.state === 'publishing') {
+        setEntry(c.number, { stage: 'Review', sync: 'landing' })
+      } else if (b?.checks?.some((ch) => ch.outcome === 'active')) {
+        setEntry(c.number, { stage: 'Review', sync: 'verifying' })
+      } else {
+        setEntry(c.number, { stage: 'Review', sync: 'in queue' })
+      }
+    } else if (c.state === 'queued') {
+      setEntry(c.number, { stage: 'Review', sync: 'queued' })
+    } else if (c.state === 'landed' || c.state === 'complete') {
+      setEntry(c.number, { stage: 'Review', sync: 'landed' })
+    }
+  }
+
+  for (const r of input.reservations ?? []) {
+    if (r.candidate) continue
+    const label = r.owner.split('@')[0]
+    if (r.expires <= now) {
+      setEntry(r.number, { stage: 'Blocked', sync: 'expired · ' + label })
+    } else {
+      setEntry(r.number, { stage: 'In Progress', sync: 'building · ' + label })
+    }
+  }
+
+  return map
+}
+
+// Project live local coordinator state onto GitHub issue rows for display without mutating GitHub SSoT
+// or clobbering Closed issues / local draft badges. Open parents roll up active sub-issues cleanly
+// so Open / Active / Closed counts reflect actual live work with zero double counting.
+export function applyLiveIssueState(rows: Ticket[], overlayState: LiveIssueOverlay): Ticket[] {
+  if (!rows.length) return rows
+  const hasOverlay = Object.keys(overlayState).length > 0
+  const updated = rows.map((row) => {
+    if (row.group === 'Closed') return row
+    const live = hasOverlay ? overlayState[row.number] : undefined
+    if (!live) return row
+    const keepDraftSync = row.sync === 'pending' || row.sync === 'conflict'
+    return {
+      ...row,
+      stage: live.stage,
+      group: 'Active',
+      sync: keepDraftSync ? row.sync : live.sync,
+    }
+  })
+
+  // Roll up active open children to their open ancestor(s) without changing Closed issues.
+  const activeChildrenByParent = new Map<string, { count: number; topStage: string }>()
+  for (const row of updated) {
+    if (row.group !== 'Active' || !row.parent?.url) continue
+    const prev = activeChildrenByParent.get(row.parent.url)
+    const rank = ACTIVE_STAGE_RANK[row.stage] ?? 0
+    if (!prev) {
+      activeChildrenByParent.set(row.parent.url, { count: 1, topStage: row.stage })
+    } else {
+      const topStage = rank > (ACTIVE_STAGE_RANK[prev.topStage] ?? 0) ? row.stage : prev.topStage
+      activeChildrenByParent.set(row.parent.url, { count: prev.count + 1, topStage })
+    }
+  }
+  if (!activeChildrenByParent.size) return updated
+
+  return updated.map((row) => {
+    if (row.group === 'Closed') return row
+    const childInfo = activeChildrenByParent.get(row.url)
+    if (!childInfo) return row
+    const keepDraftSync = row.sync === 'pending' || row.sync === 'conflict'
+    const nextStage = row.group === 'Active' ? row.stage : childInfo.topStage
+    const nextSync = keepDraftSync || row.sync ? row.sync : childInfo.count + ' active'
+    return {
+      ...row,
+      stage: nextStage,
+      group: 'Active',
+      sync: nextSync,
+    }
+  })
+}

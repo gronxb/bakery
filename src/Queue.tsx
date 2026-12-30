@@ -15,7 +15,7 @@ import {
   queueOverview,
 } from './fleetView'
 import { BuildLoopView, FactoryMapView, FactoryStatusBar } from './Factory'
-import type { Ticket } from './issues.ts'
+import { overlayFromLiveState, type LiveIssueOverlay, type Ticket } from './issues.ts'
 
 function tabLabel(name: string) {
   if (name === 'Next') return 'Build loop'
@@ -30,9 +30,10 @@ type QueueProps = {
   repo: string
   account: { id?: string }
   select: (item: Ticket) => void
+  onOverlay?: (overlay: LiveIssueOverlay) => void
 }
 
-export function Queue({ repo, account, select, tab, switchTab, visible }: QueueProps) {
+export function Queue({ repo, account, select, tab, switchTab, visible, onOverlay }: QueueProps) {
   const [slots, setSlots] = useState(4)
   const [width, measure] = useState(0)
   const narrow = width < 570
@@ -82,6 +83,7 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
         if (!closed && !liveDone && scopeRef.current === scope && gen === syncGenRef.current && cached?.board) {
           set(cached.board)
           tick(Date.now())
+          if (!cached.board.stale) onOverlay?.(overlayFromLiveState(cached.board))
         }
       })
       .catch(() => {
@@ -97,8 +99,9 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
           tick(Date.now())
           report('')
           if (result.board.stale) {
-            switchTab('Issues')
             report(result.board.error)
+          } else {
+            onOverlay?.(overlayFromLiveState(result.board))
           }
           enable(result.editable && !result.board.stale)
         }
@@ -153,8 +156,10 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
         const gen = syncGenRef.current
         desktopRequest(baseQuery + '&mode=cache')
           .then((cached) => {
-            if (!closed && scopeRef.current === scope && gen === syncGenRef.current && cached?.board)
+            if (!closed && scopeRef.current === scope && gen === syncGenRef.current && cached?.board) {
               set({ ...cached.board, cached: Boolean(dataRef.current?.cached) })
+              if (!cached.board.stale) onOverlay?.(overlayFromLiveState(cached.board))
+            }
           })
           .catch(() => {})
       }

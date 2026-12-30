@@ -232,11 +232,38 @@ async function cycle(
   const tip = git.tip()
   git.fetchCommit(tip)
 
-  async function publicationHold(head: string) {
+  async function publicationHold(batch: Batch) {
     if (!options?.targetChecks) return
     const result = await options.targetChecks(tip)
-    if (result.sha === tip && result.state === 'passed') return
-    return { next: 'wait' as const, head, tip, reason: 'target_ci', state: result.sha === tip ? result.state : 'stale' }
+    if (result.sha === tip && result.state === 'passed') {
+      if (batch.repair) {
+        return {
+          next: 'wait' as const,
+          head: batch.head,
+          tip,
+          reason: 'repair_not_needed' as const,
+          state: result.state,
+        }
+      }
+      return
+    }
+    if (
+      batch.repair &&
+      batch.repairBase === tip &&
+      batch.parent === tip &&
+      batch.candidateIds.length === 1 &&
+      result.sha === tip &&
+      (result.state === 'failed' || result.state === 'cancelled')
+    ) {
+      return
+    }
+    return {
+      next: 'wait' as const,
+      head: batch.head,
+      tip,
+      reason: 'target_ci' as const,
+      state: result.sha === tip ? result.state : 'stale',
+    }
   }
 
   // 1. Recover any interrupted publication first (including external fast-forward advances on main).
@@ -280,9 +307,13 @@ async function cycle(
   }
 
   // 3. Land the front batch immediately if all gates passed on the current target tip.
-  const ready = retry ?? queue
-    .batches()
-    .find((b) => b.state === 'checking' && !b.blockReason && b.parent === tip && !queue.missingFor(b).length)
+  // Prioritize a 4-gate-verified repair batch so a held normal batch on red main cannot head-of-line block self-healing.
+  const ready =
+    retry ??
+    queue
+      .batches()
+      .filter((b) => b.state === 'checking' && !b.blockReason && b.parent === tip && !queue.missingFor(b).length)
+      .sort((a, b) => Number(Boolean(b.repair)) - Number(Boolean(a.repair)))[0]
   if (ready) {
     const allById = new Map(queue.list().map((c) => [c.id, c]))
     let invalid = false
@@ -302,14 +333,46 @@ async function cycle(
       }
     }
     if (!invalid) {
-      const hold = await publicationHold(ready.head)
-      if (hold) return hold
-      if (!retry) queue.beginBatch(ready.id, tip)
-      git.advance(tip, ready.head, ready.candidateIds.length)
-      queue.landBatch(ready.id, ready.head)
-      git.prune(ready.head)
-      for (const h of queue.supersedeStale(git.tip())) git.prune(h)
-      return { next: 'landed' as const, head: ready.head, batchId: ready.id, landed: ready.issues }
+      const hold = await publicationHold(ready)
+      if (hold) {
+        if (hold.reason === 'repair_not_needed' && ready.repair) {
+          if (retry) {
+            for (const h of queue.abortPublishing(ready.id)) git.prune(h)
+          }
+          for (const h of queue.blockCandidate(ready.candidateIds[0], 'main_already_passed')) git.prune(h)
+          return hold
+        }
+        // Never let a held (or interrupted publishing) normal batch on red main block staging/landing a repair on tip.
+        const repairForTip =
+          hold.reason === 'target_ci' &&
+          !ready.repair &&
+          (hold.state === 'failed' || hold.state === 'cancelled') &&
+          (queue.list().some((c) => (c.state === 'queued' || c.state === 'batched') && c.repair && c.repairBase === tip) ||
+            queue.batches().some((b) => b.state === 'checking' && b.repair && b.repairBase === tip))
+        if (repairForTip && retry) {
+          for (const h of queue.abortPublishing(ready.id)) git.prune(h)
+          // Retry cycle immediately so a 4-gate-passed repair batch on tip can land or a queued repair can stage.
+          return cycle(queue, git, validate, options)
+        }
+        const pendingRepairOnTip =
+          hold.reason === 'target_ci' &&
+          !ready.repair &&
+          queue.list().some((c) => c.state === 'queued' && c.repair && c.repairBase === tip)
+        if (!pendingRepairOnTip) return hold
+      } else {
+        if (!retry) queue.beginBatch(ready.id, tip)
+        git.advance(tip, ready.head, ready.candidateIds.length)
+        queue.landBatch(ready.id, ready.head)
+        git.prune(ready.head)
+        for (const h of queue.supersedeStale(git.tip())) git.prune(h)
+        return {
+          next: 'landed' as const,
+          head: ready.head,
+          batchId: ready.id,
+          landed: ready.issues,
+          ...(ready.repair ? { repair: true as const } : {}),
+        }
+      }
     }
   }
 
@@ -322,7 +385,7 @@ async function cycle(
   const tryStageGroup = async (
     groupIds: string[],
     parent: string,
-    opts: { core?: boolean; bisectOf?: string; bisectGroupId?: string },
+    opts: { core?: boolean; repair?: boolean; repairBase?: string; bisectOf?: string; bisectGroupId?: string },
   ) => {
     const allById = new Map(queue.list().map((c) => [c.id, c]))
     const chosen: Candidate[] = []
@@ -365,12 +428,41 @@ async function cycle(
       parent,
       head,
       commits,
-      core: Boolean(opts.core || chosen.some((c) => c.core)),
+      core: Boolean(opts.core || opts.repair || chosen.some((c) => c.core)),
+      ...(opts.repair ? { repair: true, repairBase: opts.repairBase } : {}),
       bisectOf: opts.bisectOf,
       bisectGroupId: opts.bisectGroupId,
     })
     staged.push(batch)
     return batch
+  }
+
+  // 5-pre. Retire obsolete/stale repairs (moved base or main already green) and stage an active repair alone at tip.
+  for (const staleRepair of queue.list().filter((c) => c.state === 'queued' && c.repair && c.repairBase !== tip)) {
+    queue.blockCandidate(staleRepair.id, 'repair_base_moved')
+  }
+  const activeCheckingRepair = queue.batches().find((b) => b.state === 'checking' && b.repair && b.parent === tip)
+  if (activeCheckingRepair && options?.targetChecks) {
+    const tipResult = await options.targetChecks(tip)
+    if (tipResult.sha === tip && tipResult.state === 'passed') {
+      for (const h of queue.blockCandidate(activeCheckingRepair.candidateIds[0], 'main_already_passed')) git.prune(h)
+    }
+  }
+  const queuedRepair = queue.list().find((c) => c.state === 'queued' && c.repair && c.repairBase === tip)
+  if (queuedRepair && !queue.batches().some((b) => (b.state === 'checking' || b.state === 'publishing') && b.repair)) {
+    let stageRepair = true
+    if (options?.targetChecks) {
+      const tipResult = await options.targetChecks(tip)
+      if (tipResult.sha === tip && tipResult.state === 'passed') {
+        queue.blockCandidate(queuedRepair.id, 'main_already_passed')
+        stageRepair = false
+      } else if (tipResult.sha !== tip || (tipResult.state !== 'failed' && tipResult.state !== 'cancelled')) {
+        stageRepair = false
+      }
+    }
+    if (stageRepair) {
+      await tryStageGroup([queuedRepair.id], tip, { core: true, repair: true, repairBase: tip })
+    }
   }
 
   // 5a. Stage parallel bisect groups first (both halves directly on tip for 1-wave isolation).
@@ -383,15 +475,17 @@ async function cycle(
     })
   }
 
-  // 5b. If no parallel bisect or failed speculative tail is active, fill speculative linear chain up to pipelineDepth.
+  // 5b. If no parallel bisect, active repair, or failed speculative tail is active, fill speculative linear chain up to pipelineDepth.
   const hasBlockingChainState = () =>
     queue.bisects().length > 0 ||
-    queue.batches().some((b) => b.state === 'checking' && (b.bisectOf || b.blockReason))
+    queue.batches().some(
+      (b) => (b.state === 'checking' || b.state === 'publishing') && (b.bisectOf || b.blockReason || b.repair),
+    )
 
   while (!hasBlockingChainState()) {
-    const checking = queue.batches().filter((b) => b.state === 'checking')
+    const checking = queue.batches().filter((b) => b.state === 'checking' && !b.repair)
     if (checking.length >= pipelineDepth) break
-    const queued = queue.list().filter((c) => c.state === 'queued')
+    const queued = queue.list().filter((c) => c.state === 'queued' && !c.repair)
     if (!queued.length) break
 
     let parent = tip

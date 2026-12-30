@@ -14,20 +14,22 @@ const head = z.string().regex(/^[a-f0-9]{40}$/)
 const number = z.number().int().positive()
 const revision = z.string().min(1)
 
+const gateChoice = z.enum(['review', 'linux', 'macos', 'windows'])
+
 export const workerActions = {
-  work: z.strictObject({ requestId }),
+  work: z.strictObject({ requestId, gates: z.array(gateChoice).min(1).max(4).optional() }),
   take: z.strictObject({ requestId }),
   release: z.strictObject({ number, fence, stopped }),
   renew: z.strictObject({ number, revision, fence }),
   recover: z.strictObject({ requestId, kind: z.literal('issue'), stopped }),
-  candidate_submit: z.strictObject({ number, revision, fence, base: head, head, stopped }),
+  candidate_submit: z.strictObject({ number, revision, fence, base: head, head, repair: z.boolean().optional(), stopped }),
   candidate_withdraw: z.strictObject({ candidate: requestId, stopped }),
   candidate_acceptance: z.strictObject({
     number, landed: head, head,
     issueDigest: z.string().regex(/^[a-f0-9]{64}$/), revalidate: z.boolean().optional(),
     count: z.number().int().positive(), evidence: z.string().trim().min(1).max(4000), stopped,
   }),
-  candidate_take: z.strictObject({ requestId }),
+  candidate_take: z.strictObject({ requestId, gates: z.array(gateChoice).min(1).max(4).optional() }),
   candidate_recover: z.strictObject({ requestId, stopped }),
   candidate_report: z.strictObject({
     fence,
@@ -436,7 +438,7 @@ export async function worker(options: {
     const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js')
     const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js')
     const server = new McpServer(
-      { name: 'bakery-worker', version: '0.1.3' },
+      { name: 'bakery-worker', version: '0.1.4' },
       {
         instructions: `Remote Bakery worker (slot: ${slot}) connected to a designated coordinator. Reuse the same requestId UUID on retries. Pass stopped: true only after stopping work. When multiple workers share one machine, isolate each slot in its own git worktree (writable worktree for builds, detached read-only worktree for verification) and serialize exclusive devices. Never attempt to merge or push the default branch.`,
       },

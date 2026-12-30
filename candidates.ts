@@ -36,6 +36,8 @@ export type Candidate = {
   base: string
   head: string
   core: boolean
+  repair?: boolean
+  repairBase?: string
   state: 'queued' | 'batched' | 'blocked' | 'landed' | 'withdrawn' | 'complete'
   blockReason?: string
   batchId?: string
@@ -53,6 +55,8 @@ export type Batch = {
   issues: number[]
   paths: string[]
   core: boolean
+  repair?: boolean
+  repairBase?: string
   parent: string
   head: string
   commits: Record<string, string>
@@ -216,6 +220,7 @@ export function candidates(db: DatabaseSync, repository: string) {
         authors: [...new Set(b.authors.map((a) => a.split('@')[0]))],
         issues: b.issues,
         core: b.core,
+        ...(b.repair ? { repair: true as const, repairBase: b.repairBase } : {}),
         parent: b.parent,
         head: b.head,
         ref: 'refs/heads/bakery/check/' + b.head,
@@ -234,6 +239,7 @@ export function candidates(db: DatabaseSync, repository: string) {
         source: c.source,
         base: c.base,
         core: c.core,
+        ...(c.repair ? { repair: true as const, repairBase: c.repairBase } : {}),
         state: c.state,
         ...(c.batchId ? { batchId: c.batchId } : {}),
         ...(c.blockReason ? { blockReason: c.blockReason } : {}),
@@ -294,7 +300,21 @@ export function candidates(db: DatabaseSync, repository: string) {
     }
   }
 
-  function submit(claim: Claim, source: string, base: string, options?: { core?: boolean }) {
+  function hasActiveRepair(repairBase?: string) {
+    return list().some(
+      (c) =>
+        Boolean(c.repair) &&
+        (c.state === 'queued' || c.state === 'batched') &&
+        (!repairBase || c.repairBase === repairBase),
+    )
+  }
+
+  function submit(
+    claim: Claim,
+    source: string,
+    base: string,
+    options?: { core?: boolean; repair?: boolean; repairBase?: string },
+  ) {
     return atomic(() => {
       const prior = list().find((c) => c.claim.fence === claim.fence)
       if (prior) {
@@ -304,13 +324,29 @@ export function candidates(db: DatabaseSync, repository: string) {
       const current = jobs.list().find((j) => j.fence === claim.fence)
       if (!current || current.expires <= Date.now() || JSON.stringify(current) !== JSON.stringify(claim))
         throw Error('Reservation changed.')
+      const repair = Boolean(options?.repair)
+      const repairBase = repair ? options?.repairBase : undefined
+      if (repair) {
+        if (!repairBase || repairBase !== base)
+          throw Error('Repair candidate must be based on the exact failing target SHA.')
+        if (
+          list().some(
+            (c) =>
+              Boolean(c.repair) &&
+              c.repairBase === repairBase &&
+              (c.state === 'queued' || c.state === 'batched'),
+          )
+        )
+          throw Error('A repair candidate is already active for this main SHA.')
+      }
       const c: Candidate = {
         id: randomUUID(),
         claim,
         source,
         base,
         head: source,
-        core: Boolean(options?.core || claim.scope.devices.length > 0),
+        core: Boolean(repair || options?.core || claim.scope.devices.length > 0),
+        ...(repair ? { repair: true, repairBase } : {}),
         state: 'queued',
         submittedAt: Date.now(),
       }
@@ -326,11 +362,15 @@ export function candidates(db: DatabaseSync, repository: string) {
     head: string
     commits: Record<string, string>
     core: boolean
+    repair?: boolean
+    repairBase?: string
     bisectOf?: string
     bisectGroupId?: string
   }) {
     return atomic(() => {
       if (!input.candidateIds.length) throw Error('Empty batch.')
+      if (input.repair && input.candidateIds.length !== 1)
+        throw Error('Repair batches must contain exactly one candidate.')
       const all = new Map(list().map((c) => [c.id, c]))
       const items = input.candidateIds.map((id) => {
         const c = all.get(id)
@@ -343,7 +383,8 @@ export function candidates(db: DatabaseSync, repository: string) {
         authors: [...new Set(items.map((c) => c.claim.owner))],
         issues: items.map((c) => c.claim.number),
         paths: [...new Set(items.flatMap((c) => c.claim.scope.paths))],
-        core: input.core,
+        core: Boolean(input.core || input.repair),
+        ...(input.repair ? { repair: true, repairBase: input.repairBase } : {}),
         parent: input.parent,
         head: input.head,
         commits: { ...input.commits },
@@ -359,7 +400,12 @@ export function candidates(db: DatabaseSync, repository: string) {
     })
   }
 
-  function take(agent: string, request: string, allowed: readonly Gate[]) {
+  function take(
+    agent: string,
+    request: string,
+    allowed: readonly Gate[],
+    batchFilter?: (b: Batch, unclaimed: Gate[]) => boolean,
+  ) {
     return atomic(() => {
       const records = receipts()
       const activeBatches = batches().filter((b) => b.state === 'checking' && !b.blockReason)
@@ -381,19 +427,26 @@ export function candidates(db: DatabaseSync, repository: string) {
       )
         throw Error('Finish active work first.')
 
-      // Finish-first ordering: prioritize batches closest to landing (fewest missing gates),
-      // breaking ties by queue order (front of speculative chain first).
+      // Repair batches jump ahead of normal work so failing main heals immediately;
+      // otherwise use finish-first ordering (fewest missing gates, then front of chain).
       const ranked = activeBatches
-        .map((b, index) => ({ b, index, missing: missingFor(b, records) }))
-        .filter((x) => !authoredBy(x.b, agent) && x.missing.length > 0)
-        .sort((a, b) => a.missing.length - b.missing.length || a.index - b.index)
-
-      for (const { b, missing } of ranked) {
-        const gate = missing.find(
-          (g) =>
-            allowed.includes(g) &&
-            !records.some((r) => r.id === b.id && r.head === b.head && r.gate === g && r.outcome === 'active'),
+        .map((b, index) => {
+          const missing = missingFor(b, records)
+          const unclaimed = missing.filter(
+            (g) => !records.some((r) => r.id === b.id && r.head === b.head && r.gate === g && r.outcome === 'active'),
+          )
+          return { b, index, missing, unclaimed }
+        })
+        .filter((x) => !authoredBy(x.b, agent) && x.unclaimed.length > 0 && (!batchFilter || batchFilter(x.b, x.unclaimed)))
+        .sort(
+          (a, b) =>
+            Number(Boolean(b.b.repair)) - Number(Boolean(a.b.repair)) ||
+            a.missing.length - b.missing.length ||
+            a.index - b.index,
         )
+
+      for (const { b, unclaimed } of ranked) {
+        const gate = unclaimed.find((g) => allowed.includes(g))
         if (!gate) continue
         const item: Receipt = {
           id: b.id,
@@ -658,6 +711,7 @@ export function candidates(db: DatabaseSync, repository: string) {
     missingFor: (b: Batch) => missingFor(b, receipts()),
     status,
     metrics,
+    hasActiveRepair,
     submit,
     stageBatch,
     take,
@@ -686,9 +740,26 @@ export async function takeWork(options: {
   hasActiveReservation: () => boolean
   registerRole: (role: 'implement' | 'verify') => Promise<void> | void
   takeBuild: () => Promise<unknown>
+  takeRepair?: () => Promise<unknown>
+  batchFilter?: (b: Batch, unclaimed: Gate[]) => boolean
+  requestedGates?: readonly Gate[]
 }) {
-  const { queue, agent, requestId, allowed, maxPending, hasActiveReservation, registerRole, takeBuild } = options
-  const gatesAllowed = allowed.filter((g): g is Gate => g !== 'build')
+  const {
+    queue,
+    agent,
+    requestId,
+    allowed,
+    maxPending,
+    hasActiveReservation,
+    registerRole,
+    takeBuild,
+    takeRepair,
+    batchFilter,
+    requestedGates,
+  } = options
+  const gatesAllowed = allowed.filter(
+    (g): g is Gate => g !== 'build' && (!requestedGates?.length || requestedGates.includes(g)),
+  )
 
   // If this requestId already reserved an issue, resume that build path directly.
   if (allowed.includes('build') && hasActiveReservation()) {
@@ -696,21 +767,28 @@ export async function takeWork(options: {
     return takeBuild()
   }
 
-  // Priority 1: Finish-first verification (unblocks front of merge queue, then parallel speculative batches).
+  // Priority 1: Finish-first verification (repair batches first, then batches closest to landing).
   if (gatesAllowed.length) {
     await registerRole('verify')
-    const check = takeCandidate(queue, agent, requestId, allowed)
+    const check = takeCandidate(queue, agent, requestId, gatesAllowed, batchFilter)
     if (check.next === 'verify') return check
     if ('reason' in check && check.reason === capacityFull) return check
   }
 
   // Priority 2: Build an independent ready issue unless merge queue WIP backpressure is reached.
+  // Even when saturated, allow claiming a scoped repair issue if main is failing so self-healing never deadlocks.
   if (allowed.includes('build')) {
     const pending = queue.pendingCount()
     if (pending >= maxPending) {
+      const saturatedReason = `Merge queue saturated (${pending}/${maxPending} pending). Add verification compute or wait for landings.`
+      if (takeRepair) {
+        await registerRole('implement')
+        const repair = (await takeRepair()) as { next?: string } | null | undefined
+        if (repair && repair.next && repair.next !== 'wait') return repair
+      }
       return {
         next: 'wait' as const,
-        reason: `Merge queue saturated (${pending}/${maxPending} pending). Add verification compute or wait for landings.`,
+        reason: saturatedReason,
       }
     }
     await registerRole('implement')
@@ -725,12 +803,14 @@ export function takeCandidate(
   agent: string,
   requestId: string,
   allowed: readonly ('build' | Gate)[],
+  batchFilter?: (b: Batch, unclaimed: Gate[]) => boolean,
 ) {
   try {
     const check = queue.take(
       agent,
       requestId,
       allowed.filter((g): g is Gate => g !== 'build'),
+      batchFilter,
     )
     if (!check) return { next: 'wait' as const }
     const batch = queue.batches().find((b) => b.id === check.id)
@@ -746,6 +826,7 @@ export function takeCandidate(
               issues: batch.issues,
               candidateIds: batch.candidateIds,
               core: batch.core,
+              ...(batch.repair ? { repair: true, repairBase: batch.repairBase } : {}),
               parent: batch.parent,
               head: batch.head,
               ref: 'refs/heads/bakery/check/' + batch.head,
