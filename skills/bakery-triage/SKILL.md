@@ -18,6 +18,7 @@ Produce a deduplicated work proposal. A proposal grants no reservation, implemen
 - Index, status log or release checklist → retain as context. A row, checkbox, platform or test case alone does not justify a child.
 - Existing issue → reuse its identity. Check closed outcomes, duplicate reasons, existing parents and cross-repository links. A tracker may consolidate issues closed as Not planned. Check its current checklist and main evidence before calling those outcomes solved. Never silently reparent, reopen or duplicate work.
 - Open PR or reserved scope → route to that owner. Use `bakery_gate` for the exact head and target. Separate direct links from possible overlap. Verify the diff before calling anything a duplicate.
+- Reported from code inspection only → propose a reproduction first. If the fix is already on main, route outstanding measurements to verification. Check train receipts and ancestry because a queue can close a delivered PR without marking it merged.
 - Independent behavior with its own acceptance proof and reversible change → propose one leaf. Keep reproductions, edge cases and platform checks in its body. A parent with children stays out of implementation.
 - Unknown ownership, contradictory tracker instructions, unclear scope, unavailable evidence or unresolved dependency → hold with one concrete question or check that would unblock it.
 
@@ -29,7 +30,7 @@ Give each proposal a stable source key based on the parent number and outcome, s
 {"paths":["src/desktop/name.ts","test/name.test.ts"],"devices":[],"dependsOn":[]}
 ```
 
-Use repository-relative file or directory paths without globs. Devices name exclusive resources, not every supported platform. Dependencies are existing issue numbers in this repository. Never invent numbers for proposed siblings. Serialize overlapping directories, exclusive devices, generated outputs and shared contracts. If a proposed dependency lacks an ID, keep its dependent on hold.
+Check existing tests and direct consumers of the changed contract against the proposed write set. Hold if required edits fall outside it. Use repository-relative file or directory paths without globs. Devices name exclusive resources, not every supported platform. Dependencies are existing issue numbers in this repository. Never invent numbers for proposed siblings. Serialize overlapping directories, exclusive devices, generated outputs and shared contracts. If a proposed dependency lacks an ID, keep its dependent on hold.
 
 Return a compact table with source, disposition, existing target or proposal key, scope, evidence and next action. Separate actual queue eligibility from hypothetical waves. Only a fresh Bakery board can identify an eligible leaf. Check Todo, one `bakery:ready` stage, no owner, valid scope, no overlapping work and closed verified dependencies. A ready label alone is insufficient.
 
