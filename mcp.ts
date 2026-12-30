@@ -110,12 +110,23 @@ const revision = z.string().min(1)
 const fence = z.string().uuid()
 const commit = z.string().regex(/^[a-f0-9]{40}$/)
 const gateChoice = z.enum(['review', 'linux', 'macos', 'windows'])
+const waitSeconds = z.number().int().min(0).max(25).optional()
 tool('candidate_status', 'Inspect direct batches, submissions, missing exact-commit checks and throughput metrics.', { repo }, true)
-tool('work', 'Unified pull-loop step: assigns the highest-leverage verification check first, or an independent ready issue when verification is caught up.', { repo, requestId: z.string().uuid(), gates: z.array(gateChoice).min(1).max(4).optional() }, true)
+tool(
+  'metrics',
+  'Read real-world coordination telemetry (stage latencies p50/p95, gate durations, CI hold time, superseding waste by cause, top bottlenecks). Attach to retrospectives.',
+  {
+    repo,
+    hours: z.number().int().min(0).max(720).optional(),
+    limit: z.number().int().min(0).max(100).optional(),
+  },
+  true,
+)
+tool('work', 'Unified pull-loop step: assigns the highest-leverage verification check first, or an independent ready issue when verification is caught up. Pass waitSeconds (1-25) for event-driven wakeup.', { repo, requestId: z.string().uuid(), gates: z.array(gateChoice).min(1).max(4).optional(), waitSeconds }, true)
 tool('candidate_submit', 'Hand off one reserved, scoped commit from the configured remote. No PR or merge.',
   { repo, number, revision, fence, base: commit, head: commit, repair: z.boolean().optional(), stopped: z.literal(true) }, true)
-tool('candidate_take', 'Reserve one independent candidate check for the pinned slot. Reuse requestId on retry.',
-  { repo, requestId: z.string().uuid(), gates: z.array(gateChoice).min(1).max(4).optional() }, true)
+tool('candidate_take', 'Reserve one independent candidate check for the pinned slot. Reuse requestId on retry. Pass waitSeconds (1-25) for event-driven wakeup.',
+  { repo, requestId: z.string().uuid(), gates: z.array(gateChoice).min(1).max(4).optional(), waitSeconds }, true)
 tool('candidate_report', 'Report evidence for the exact tested candidate after stopping. A pass requires nonzero work.',
   { repo, fence, head: commit, verdict: z.enum(['pass', 'blocked', 'released']), count: z.number().int().nonnegative(),
     evidence: z.string().trim().min(1).max(4000), stopped: z.literal(true) }, true)

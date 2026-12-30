@@ -21,7 +21,7 @@ import { runtimeStatus, type RuntimeInfo } from './runtime.ts'
 import { database } from './engine.ts'
 import { dataDir } from './paths.ts'
 import { plan, reservations, pullLinks, validClaim, matchesTask, type Claim } from './queue.ts'
-import { branchTip, checks, overview, gate, openPulls } from './delivery.ts'
+import { branchTip, checks, mainChecks, overview, gate, openPulls } from './delivery.ts'
 import { coordinatorLabel, configuredFor } from './setup.ts'
 import { ensureLabels, designated } from './labels.ts'
 
@@ -114,6 +114,10 @@ type Args = {
   repair?: boolean
   repairOnly?: boolean
   gates?: ('review' | 'linux' | 'macos' | 'windows')[]
+  waitSeconds?: number
+  signal?: AbortSignal
+  wakeFile?: string
+  hours?: number
   landed?: string
   candidate?: string
   count?: number
@@ -243,6 +247,14 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if (!configured) throw Error('Connect to the designated coordinator.')
     return team(db, repo).wait(args.cursor, args.seconds ?? 20)
   }
+  if (action === 'metrics') {
+    if (!configured) throw Error('Connect to the designated coordinator.')
+    const { summarizeTelemetry } = await import('./telemetry.ts')
+    return {
+      ...summarizeTelemetry(db, repo, { sinceHours: args.hours ?? 24, limit: args.limit ?? 20 }),
+      runtime: runtimeStatus(),
+    }
+  }
   let local: ReturnType<typeof coordinator> = null
   async function readDirectSnapshot() {
     const { candidates } = await import('./candidates.ts')
@@ -265,6 +277,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       ...queue.status(),
       metrics: queue.metrics(activeCaps),
       slots,
+      ...(config?.continuousLanding ? { continuousLanding: true } : {}),
     } as DirectSnapshot
   }
   async function readIssues() {
@@ -402,7 +415,12 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         .list(config)
         .filter((s) => !s.revoked)
         .map((s) => s.roles)
-      return { ...queue.status(), metrics: queue.metrics(activeCaps), runtime: runtimeStatus() }
+      return {
+        ...queue.status(),
+        metrics: queue.metrics(activeCaps),
+        telemetry: queue.telemetry({ sinceHours: 24, limit: 0 }),
+        runtime: runtimeStatus(),
+      }
     }
     if (action === 'integrate') {
       if (process.env.BAKERY_WRITER_REPO?.toLowerCase() !== repo) throw Error('Dedicated writer required.')
@@ -434,9 +452,10 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         {
           maxBatchSize: config.maxBatchSize,
           pipelineDepth: config.pipelineDepth,
+          continuousLanding: config.continuousLanding,
           activeSlots,
           targetChecks: repo === bakeNative && config.target === 'main'
-            ? (tip) => checks(get, root, tip)
+            ? (tip) => mainChecks(get, root, tip, repo, config.target)
             : undefined,
         },
       )
@@ -453,7 +472,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       if (repo !== bakeNative || config.target !== 'main') return undefined
       if (!queue.batches().some((b) => b.state === 'checking' && !b.blockReason)) return undefined
       const tip = await branchTip(get, root, config.target)
-      const tipChecks = await checks(get, root, tip)
+      const tipChecks = await mainChecks(get, root, tip, repo, config.target)
       if (tipChecks.sha !== tip || tipChecks.state === 'unknown') {
         return () => false
       }
@@ -462,36 +481,64 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           Boolean(b.repair && b.repairBase === tip && b.parent === tip)
       }
       if (tipChecks.state === 'pending') {
-        return (b: { repair?: boolean }, unclaimed: readonly string[]) => !b.repair && unclaimed.length > 1
+        const ownPendingTip =
+          Boolean(config.continuousLanding) &&
+          queue.batches().some((b) => b.state === 'landed' && b.head === tip)
+        return (b: { repair?: boolean }, unclaimed: readonly string[]) =>
+          !b.repair && (ownPendingTip || unclaimed.length > 1)
+      }
+      if (tipChecks.state !== 'passed') {
+        return () => false
       }
       // passed: allow normal batches, hold obsolete repairs until integrate retires them.
       return (b: { repair?: boolean }) => !b.repair
+    }
+    const runWithWait = async (step: () => Promise<unknown>) => {
+      const waitSec = typeof args.waitSeconds === 'number' && args.waitSeconds > 0 ? Math.min(args.waitSeconds, 25) : 0
+      let res = await step()
+      if (!waitSec || !res || typeof res !== 'object' || (res as { next?: unknown }).next !== 'wait') return res
+      const { waitForWake } = await import('./telemetry.ts')
+      const started = Date.now()
+      const deadline = started + waitSec * 1000
+      while (!args.signal?.aborted) {
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) break
+        const woken = await waitForWake(remaining, args.signal, args.wakeFile)
+        if (!woken || args.signal?.aborted) break
+        res = await step()
+        if (!res || typeof res !== 'object' || (res as { next?: unknown }).next !== 'wait') return res
+      }
+      return { ...(res as Record<string, unknown>), waitedMs: Math.max(0, Date.now() - started) }
     }
     if (action === 'work') {
       const maxPending =
         config.maxPendingCandidates ?? (config.pipelineDepth ?? 3) * (config.maxBatchSize ?? 3) * 2
       const members = team(db, repo)
-      const batchFilter = await mainBatchFilter()
-      return takeWork({
-        queue,
-        agent,
-        requestId: args.requestId,
-        allowed,
-        maxPending,
-        hasActiveReservation: () => Boolean(local.request(agent, args.requestId)),
-        registerRole: (role) => {
-          members.register({ agent, role, capabilities: allowed })
-        },
-        takeBuild: () => coordinate('take_build', { repo, account: id, requestId: args.requestId }, agent),
-        takeRepair: () =>
-          coordinate('take_build', { repo, account: id, requestId: args.requestId, repairOnly: true }, agent),
-        batchFilter,
-        requestedGates: args.gates,
+      return runWithWait(async () => {
+        const batchFilter = await mainBatchFilter()
+        return takeWork({
+          queue,
+          agent,
+          requestId: args.requestId,
+          allowed,
+          maxPending,
+          hasActiveReservation: () => Boolean(local.request(agent, args.requestId)),
+          registerRole: (role) => {
+            members.register({ agent, role, capabilities: allowed })
+          },
+          takeBuild: () => coordinate('take_build', { repo, account: id, requestId: args.requestId }, agent),
+          takeRepair: () =>
+            coordinate('take_build', { repo, account: id, requestId: args.requestId, repairOnly: true }, agent),
+          batchFilter,
+          requestedGates: args.gates,
+        })
       })
     }
     if (action === 'candidate_take') {
-      const batchFilter = await mainBatchFilter()
-      return takeCandidate(queue, agent, args.requestId, effectiveGates, batchFilter)
+      return runWithWait(async () => {
+        const batchFilter = await mainBatchFilter()
+        return takeCandidate(queue, agent, args.requestId, effectiveGates, batchFilter)
+      })
     }
     if (!args.stopped) throw Error('Confirm the worker stopped.')
     if (action === 'candidate_acceptance') {
@@ -541,7 +588,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     let repair = false
     let repairBase: string | undefined
     if (args.repair || repairLabel) {
-      const tipChecks = await checks(get, root, tip)
+      const tipChecks = await mainChecks(get, root, tip, repo, config.target)
       if (tipChecks.sha === tip && (tipChecks.state === 'failed' || tipChecks.state === 'cancelled')) {
         if (args.base !== tip) throw Error('Repair candidate must be based on the failing main SHA.')
         repair = true
@@ -975,6 +1022,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
 export type DirectSnapshot = ReturnType<ReturnType<typeof createCandidates>['status']> & {
   metrics: ReturnType<ReturnType<typeof createCandidates>['metrics']>
   slots: Omit<ReturnType<ReturnType<typeof createFleetSlots>['list']>[number], 'device'>[]
+  continuousLanding?: boolean
 }
 
 export type Dashboard =
@@ -1337,7 +1385,7 @@ export function dashboard(
     ? ('refresh_required' as const)
     : expiredOrStopRequired.length
       ? ('explicit_stop_required' as const)
-      : main === 'failed' || main === 'cancelled'
+      : main === 'failed' || main === 'cancelled' || main === 'action_required'
         ? ('main_ci_blocked' as const)
         : activeReservations.length || activeVerifications.length
           ? ('active_work' as const)
@@ -1381,6 +1429,16 @@ export function dashboard(
       readOnly: true,
       ref: repairPulls[0] ? 'PR #' + repairPulls[0].number : delivery.main.sha.slice(0, 7),
     })
+  } else if (primaryBlocker && main === 'action_required') {
+    nextPermittedActions.push({
+      action: 'await_main_workflow_approval',
+      reason:
+        'Main CI workflow requires maintainer approval (action_required) on ' +
+        delivery.main.sha.slice(0, 7) +
+        '; hold merges and final gates until approved and green.',
+      readOnly: true,
+      ref: delivery.main.sha.slice(0, 7),
+    })
   } else if (primaryBlocker && main === 'pending') {
     nextPermittedActions.push({
       action: 'wait_main_ci',
@@ -1392,7 +1450,7 @@ export function dashboard(
   const batchHoldReason = (
     b: NonNullable<DirectSnapshot>['batches'][number],
     unclaimed: string[],
-  ): 'main_ci_failed' | 'final_gate_awaits_main_ci' | 'repair_not_needed' | null => {
+  ): 'main_ci_failed' | 'main_ci_action_required' | 'final_gate_awaits_main_ci' | 'repair_not_needed' | null => {
     if (b.state !== 'checking' || b.blockReason || !chainedBatches.has(b.id) || !unclaimed.length) return null
     if (b.repair) {
       if (main === 'passed') return 'repair_not_needed'
@@ -1405,7 +1463,12 @@ export function dashboard(
       return 'final_gate_awaits_main_ci'
     }
     if (main === 'failed' || main === 'cancelled') return 'main_ci_failed'
-    if (main === 'pending' && unclaimed.length === 1) return 'final_gate_awaits_main_ci'
+    if (main === 'action_required') return 'main_ci_action_required'
+    const ownPendingLanding =
+      Boolean(direct?.continuousLanding) &&
+      Boolean(direct?.lastLandedHead) &&
+      direct?.lastLandedHead === delivery.main.sha
+    if (main === 'pending' && !ownPendingLanding && unclaimed.length === 1) return 'final_gate_awaits_main_ci'
     return null
   }
   if (!uncertain && authority === 'local-coordinator-only' && direct) {

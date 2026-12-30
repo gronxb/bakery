@@ -3,6 +3,8 @@ import {
   bakeNative,
   checkFields,
   policyGateMessageKind,
+  REQUIRED_MAIN_WORKFLOWS,
+  REQUIRED_PR_CHECKS,
   trainAction,
   trainSignal,
   type Signal,
@@ -31,7 +33,7 @@ export async function checks(get: Get, root: string, sha: string) {
     get(path + '/status?per_page=100'),
   ])
   const items: {
-    kind: 'check_run' | 'status'
+    kind: 'check_run' | 'status' | 'workflow'
     name: string
     result: string
     url: string
@@ -53,16 +55,91 @@ export async function checks(get: Get, root: string, sha: string) {
   const state =
     incomplete || !items.length
       ? 'unknown'
-      : problems.some((c) => !['pending', 'cancelled'].includes(c.result))
+      : problems.some((c) => !['pending', 'cancelled', 'action_required'].includes(c.result))
         ? 'failed'
-        : problems.some((c) => c.result === 'cancelled')
-          ? 'cancelled'
-          : problems.length
-            ? 'pending'
-            : items.some((c) => c.result === 'success')
-              ? 'passed'
-              : 'unknown'
-  return { sha, state, problems, count: items.length, passed: items.filter(c => c.result === 'success').map(c => c.name) } as {sha:string; state:string; problems:typeof problems; count:number; passed?:string[]}
+        : problems.some((c) => c.result === 'action_required')
+          ? 'action_required'
+          : problems.some((c) => c.result === 'cancelled')
+            ? 'cancelled'
+            : problems.length
+              ? 'pending'
+              : items.some((c) => c.result === 'success')
+                ? 'passed'
+                : 'unknown'
+  return {
+    sha,
+    state,
+    problems,
+    count: items.length,
+    incomplete,
+    passed: items.filter((c) => c.result === 'success').map((c) => c.name),
+  } as {
+    sha: string
+    state: string
+    problems: typeof problems
+    count: number
+    incomplete?: boolean
+    passed?: string[]
+  }
+}
+
+// Single source of truth for default-branch CI shared by the main board, PR gate, and single merge writer.
+// For BakeNative main, also verifies that both mandatory push workflows (parity.yml, macos.yml) exist and succeeded
+// so a fast external check (e.g. docs preview) can never mask queued/unspawned push workflow jobs as passed.
+export async function mainChecks(get: Get, root: string, sha: string, repo: string, branch: string) {
+  const base = await checks(get, root, sha)
+  if (repo.toLowerCase() !== bakeNative || branch !== 'main') return base
+  const runs = await get(root + '/actions/runs?event=push&branch=main&head_sha=' + sha + '&per_page=100')
+  const workflowRuns: {
+    id?: number
+    run_number?: number
+    path?: string
+    event?: string
+    head_branch?: string
+    head_sha?: string
+    status?: string
+    conclusion?: string | null
+    html_url?: string
+  }[] = Array.isArray(runs?.workflow_runs) ? runs.workflow_runs : []
+  const truncated = Number(runs?.total_count ?? workflowRuns.length) > workflowRuns.length
+  const extraProblems: typeof base.problems = []
+  for (const wf of REQUIRED_MAIN_WORKFLOWS) {
+    const matching = workflowRuns
+      .filter((r) => r.path === wf && r.event === 'push' && r.head_branch === 'main' && r.head_sha === sha)
+      .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
+    const latest = matching[0]
+    if (!latest) {
+      extraProblems.push({ kind: 'workflow', name: wf, result: 'pending', url: '', id: 0 })
+      continue
+    }
+    const result = latest.status !== 'completed' ? 'pending' : latest.conclusion || 'pending'
+    // Match direct.ts strictness: mandatory push workflows must finish with conclusion === 'success'.
+    if (result !== 'success') {
+      extraProblems.push({
+        kind: 'workflow',
+        name: wf,
+        result,
+        url: latest.html_url || '',
+        id: Number(latest.id ?? 0),
+      })
+    }
+  }
+  const problems = [...base.problems, ...extraProblems]
+  const state =
+    truncated || base.incomplete
+      ? 'unknown'
+      : problems.some((c) => !['pending', 'cancelled', 'action_required'].includes(c.result))
+        ? 'failed'
+        : problems.some((c) => c.result === 'action_required')
+          ? 'action_required'
+          : problems.some((c) => c.result === 'cancelled')
+            ? 'cancelled'
+            : problems.length
+              ? 'pending'
+              : base.state === 'passed'
+                ? 'passed'
+                : 'unknown'
+  return { ...base, state, problems }
 }
 
 export async function branchTip(get: Get, root: string, branch: string): Promise<string> {
@@ -297,7 +374,7 @@ export async function overview(get: Get, repo: string, query?: Parameters<typeof
     branchTip(get, root, branch),
     openPulls(get, repo, query),
   ])
-  const main = await checks(get, root, baseSha)
+  const main = await mainChecks(get, root, baseSha, repo, branch)
   if (query && repo.toLowerCase() === bakeNative) {
     const currentSha = await branchTip(get, root, branch)
     if (currentSha !== main.sha) throw Error('Default branch moved during sync. Refresh before assigning work.')
@@ -314,7 +391,7 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
     pr.base.ref === meta.default_branch ? base : await branchTip(get, root, pr.base.ref)
   const target = { branch: pr.base.ref, sha: targetSha, prBaseSha: pr.base.sha }
   const [main, head, reviews] = await Promise.all([
-    checks(get, root, base),
+    mainChecks(get, root, base, repo, meta.default_branch),
     checks(get, root, pr.head.sha),
     get(path + '/reviews?per_page=100'),
   ])
@@ -447,10 +524,25 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
                     ? 'request_review'
                     : 'verify_integration_on_current_base'
   const labels = (now.labels ?? []).map((l: { name: string }) => l.name)
+  const missingRequiredChecks =
+    repo.toLowerCase() === bakeNative && pr.state === 'open' && target.branch === meta.default_branch
+      ? REQUIRED_PR_CHECKS.filter(
+          (name) =>
+            !(head.passed ?? []).includes(name) &&
+            !head.problems.some((p) => p.name === name) &&
+            !(name === 'CI gate' && train?.fast === 'passed'),
+        )
+      : []
   const checksClassification =
     train?.fast === 'passed' && !train.previousFailure
-      ? 'checks_passed_awaiting_integration_policy'
-      : head.state
+      ? missingRequiredChecks.length
+        ? 'missing_required_checks'
+        : 'checks_passed_awaiting_integration_policy'
+      : head.state === 'passed' && missingRequiredChecks.length
+        ? 'missing_required_checks'
+        : head.state
+  const effectiveNext =
+    !stale && checksClassification === 'missing_required_checks' ? 'inspect_head_checks' : next
   return {
     number,
     target,
@@ -458,12 +550,16 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
     head,
     review,
     checksClassification,
+    ...(missingRequiredChecks.length ? { missingRequiredChecks } : {}),
     repairAuditOnly: labels.includes('queue: repair'),
-    next: !stale && now.state === 'open' && labels.includes('queue: waiting') ? 'parked'
-      : train && !stale && main.state === 'passed' && target.branch === meta.default_branch
-      ? trainAction(train, labels, now.mergeable === true ? 'MERGEABLE' :
-        now.mergeable === false ? 'CONFLICTING' : 'UNKNOWN', review.toUpperCase()).toLowerCase().replaceAll(' ', '_')
-      : next,
+    next: !stale && now.state === 'open' && labels.includes('queue: waiting')
+      ? 'parked'
+      : !stale && checksClassification === 'missing_required_checks'
+        ? 'inspect_head_checks'
+        : train && !stale && main.state === 'passed' && target.branch === meta.default_branch
+          ? trainAction(train, labels, now.mergeable === true ? 'MERGEABLE' :
+            now.mergeable === false ? 'CONFLICTING' : 'UNKNOWN', review.toUpperCase()).toLowerCase().replaceAll(' ', '_')
+          : effectiveNext,
     train,
     stale,
     integration: 'unverified',

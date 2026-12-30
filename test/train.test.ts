@@ -92,11 +92,17 @@ test('a deferred annotation cannot conceal a failing, missing or pending REST ch
     const get=async(path:string)=>{
       if(path.endsWith('bake-native'))return {default_branch:'main'}
       if(path.includes('/branches/'))return {commit:{sha:'base'}}
+      if(path.includes('/actions/runs?'))return {
+        total_count:2,
+        workflow_runs:['.github/workflows/parity.yml','.github/workflows/macos.yml'].map((wf,idx)=>({
+          id:idx+1,path:wf,event:'push',head_branch:'main',head_sha:'base',status:'completed',conclusion:'success',html_url:'',
+        })),
+      }
       if(path.includes('/reviews?'))return []
       if(path.includes('/status?'))return {total_count:0,statuses:[]}
       if(path.includes('/check-runs')){
         const head=path.includes('/h/')
-        const check_runs=head?[{id:1,name:'CI gate',conclusion:'failure'},...(result === 'missing' ? [] : [{id:2,name:'rules',conclusion:result}])]:[{id:3,name:'build',conclusion:'success'}]
+        const check_runs=head?[{id:1,name:'CI gate',conclusion:'failure'},{id:10,name:'Scaffold smoke',conclusion:'success'},{id:11,name:'Fail-closed, Conformance Manifest & Oracles',conclusion:'success'},{id:12,name:'Support list is up to date',conclusion:'success'},...(result === 'missing' ? [] : [{id:2,name:'rules',conclusion:result}])]:[{id:3,name:'build',conclusion:'success'}]
         return {total_count:check_runs.length,check_runs}
       }
       return {state:'open',head:{sha:'h',ref:'work'},base:{sha:'base',ref:'main'},mergeable:true,labels:[],user:{login:'a'}}
@@ -252,6 +258,20 @@ test('board, gate, claim_pull and finish_pull share live target branch tip acros
     if (path.endsWith('gronxb/bake-native')) return { default_branch: 'main' }
     if (path.includes('/branches/main')) return { commit: { sha: liveMainTip } }
     if (path.includes('/branches/feature')) return { commit: { sha: liveFeatureTip } }
+    if (path.includes('/actions/runs?'))
+      return {
+        total_count: 2,
+        workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+          id: idx + 1,
+          path: wf,
+          event: 'push',
+          head_branch: 'main',
+          head_sha: liveMainTip,
+          status: 'completed',
+          conclusion: 'success',
+          html_url: '',
+        })),
+      }
     if (path.includes('/reviews?')) return []
     if (path.includes('/status?')) return { total_count: 0, statuses: [] }
     if (path.includes('/check-runs')) {
@@ -260,7 +280,15 @@ test('board, gate, claim_pull and finish_pull share live target branch tip acros
         mutateDuringCheck = null
         fn()
       }
-      return { total_count: 1, check_runs: [{ id: 1, name: 'rules', conclusion: 'success', html_url: '' }] }
+      return {
+        total_count: 4,
+        check_runs: [
+          'Scaffold smoke',
+          'Fail-closed, Conformance Manifest & Oracles',
+          'CI gate',
+          'Support list is up to date',
+        ].map((name, idx) => ({ id: idx + 1, name, conclusion: 'success', html_url: '' })),
+      }
     }
     return {
       number: 617,
@@ -377,9 +405,14 @@ test('multi-run policy CI gate on the same head classifies checks passed without
       nodes: [{ message: 'CI gate: every Linux job passed, only a train merges.' }],
     },
   }
+  const requiredJobNames = [
+    'Scaffold smoke',
+    'Fail-closed, Conformance Manifest & Oracles',
+    'Support list is up to date',
+  ]
   const fullJobs = Array.from({ length: 16 }, (_, i) => ({
     databaseId: 200 + i,
-    name: 'job-' + (i + 1),
+    name: requiredJobNames[i] ?? 'job-' + (i + 1),
     conclusion: 'SUCCESS',
   }))
 
@@ -437,6 +470,21 @@ test('multi-run policy CI gate on the same head classifies checks passed without
     const get = async (path: string) => {
       if (path.endsWith('bake-native')) return { default_branch: 'main' }
       if (path.includes('/branches/main')) return { commit: { sha: 'aa61ba799' } }
+      if (path.includes('/actions/runs?')) {
+        return {
+          total_count: 2,
+          workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+            id: idx + 1,
+            path: wf,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: 'aa61ba799',
+            status: 'completed',
+            conclusion: opts.mainConclusion,
+            html_url: 'https://ci/wf/' + (idx + 1),
+          })),
+        }
+      }
       if (path.includes('/reviews?')) return []
       if (path.includes('/status?')) {
         if (path.includes('/ad4908a194/') && opts.statusGateSpoof) {
@@ -552,6 +600,21 @@ test('multi-run policy CI gate on the same head classifies checks passed without
     const get = async (path: string) => {
       if (path.endsWith('bake-native')) return { default_branch: 'main' }
       if (path.includes('/branches/main')) return { commit: { sha: 'aa61ba799' } }
+      if (path.includes('/actions/runs?')) {
+        return {
+          total_count: 2,
+          workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+            id: idx + 1,
+            path: wf,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: 'aa61ba799',
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://ci/wf/' + (idx + 1),
+          })),
+        }
+      }
       if (path.includes('/reviews?')) return []
       if (path.includes('/status?')) return { total_count: 0, statuses: [] }
       if (path.includes('/check-runs/102/annotations')) {
@@ -606,4 +669,247 @@ test('multi-run policy CI gate on the same head classifies checks passed without
   })
   assert.equal(missingNoteDedup.train?.fast, 'unknown')
   assert.equal(missingNoteDedup.next, 'check_ci_evidence')
+
+  // Exact push workflow verification on mainChecks + action_required & missing mandatory PR ruleset contexts in gate().
+  const { mainChecks } = await import('../delivery.ts')
+  const pendingWfGet = async (path: string) => {
+    if (path.includes('/check-runs?'))
+      return { total_count: 1, check_runs: [{ id: 1, name: 'Workers Builds: docs', conclusion: 'success', html_url: '' }] }
+    if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+    if (path.includes('/actions/runs?'))
+      return {
+        total_count: 2,
+        workflow_runs: [
+          { id: 10, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: '4878fd85', status: 'in_progress', conclusion: null, html_url: '' },
+          { id: 11, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: '4878fd85', status: 'queued', conclusion: null, html_url: '' },
+        ],
+      }
+    throw Error('unexpected ' + path)
+  }
+  const mainPending = await mainChecks(pendingWfGet, 'repos/gronxb/bake-native', '4878fd85', 'gronxb/bake-native', 'main')
+  assert.equal(mainPending.state, 'pending')
+
+  const missingWfGet = async (path: string) => {
+    if (path.includes('/check-runs?'))
+      return { total_count: 1, check_runs: [{ id: 1, name: 'Workers Builds: docs', conclusion: 'success', html_url: '' }] }
+    if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+    if (path.includes('/actions/runs?')) return { total_count: 0, workflow_runs: [] }
+    throw Error('unexpected ' + path)
+  }
+  const mainMissing = await mainChecks(missingWfGet, 'repos/gronxb/bake-native', '4878fd85', 'gronxb/bake-native', 'main')
+  assert.equal(mainMissing.state, 'pending')
+
+  // #479 scenario: 15 checks pass, but mandatory CI gate + Support list is up to date never ran -> missing_required_checks.
+  const missingReqPr = await inspect(
+    async (path: string) => {
+      if (path.endsWith('bake-native')) return { default_branch: 'main' }
+      if (path.includes('/branches/main')) return { commit: { sha: '4878fd85' } }
+      if (path.includes('/actions/runs?'))
+        return {
+          total_count: 2,
+          workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+            id: idx + 1,
+            path: wf,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: '4878fd85',
+            status: 'completed',
+            conclusion: 'success',
+            html_url: '',
+          })),
+        }
+      if (path.includes('/reviews?')) return [{ user: { login: 'reviewer' }, state: 'APPROVED', commit_id: 'dcf35c40d0' }]
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/check-runs?')) {
+        if (path.includes('/dcf35c40d0/')) {
+          return {
+            total_count: 2,
+            check_runs: [
+              { id: 1, name: 'Scaffold smoke', conclusion: 'success', html_url: '' },
+              { id: 2, name: 'Fail-closed, Conformance Manifest & Oracles', conclusion: 'success', html_url: '' },
+            ],
+          }
+        }
+        return { total_count: 1, check_runs: [{ id: 1, name: 'CI', conclusion: 'success', html_url: '' }] }
+      }
+      return {
+        number: 479,
+        state: 'open',
+        draft: false,
+        merged: false,
+        head: { sha: 'dcf35c40d0', ref: 'feat/old' },
+        base: { ref: 'main', sha: '4878fd85' },
+        mergeable: true,
+        labels: [],
+        user: { login: 'author' },
+      }
+    },
+    'gronxb/bake-native',
+    479,
+  )
+  assert.equal(missingReqPr.checksClassification, 'missing_required_checks')
+  assert.deepEqual(missingReqPr.missingRequiredChecks, ['CI gate', 'Support list is up to date'])
+  assert.equal(missingReqPr.next, 'inspect_head_checks')
+
+  // #1649 scenario: action_required workflow runs classify distinctly from pending/failed.
+  const actionReqPr = await inspect(
+    async (path: string) => {
+      if (path.endsWith('bake-native')) return { default_branch: 'main' }
+      if (path.includes('/branches/main')) return { commit: { sha: '4878fd85' } }
+      if (path.includes('/actions/runs?'))
+        return {
+          total_count: 2,
+          workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+            id: idx + 1,
+            path: wf,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: '4878fd85',
+            status: 'completed',
+            conclusion: 'success',
+            html_url: '',
+          })),
+        }
+      if (path.includes('/reviews?')) return []
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/check-runs?')) {
+        if (path.includes('/e5318c145e/')) {
+          return {
+            total_count: 1,
+            check_runs: [{ id: 5, name: 'CI', conclusion: 'action_required', html_url: '' }],
+          }
+        }
+        return { total_count: 1, check_runs: [{ id: 1, name: 'CI', conclusion: 'success', html_url: '' }] }
+      }
+      return {
+        number: 1649,
+        state: 'open',
+        draft: false,
+        merged: false,
+        head: { sha: 'e5318c145e', ref: 'fork-pr' },
+        base: { ref: 'main', sha: '4878fd85' },
+        mergeable: true,
+        labels: [],
+        user: { login: 'contributor' },
+      }
+    },
+    'gronxb/bake-native',
+    1649,
+  )
+  assert.equal(actionReqPr.checksClassification, 'action_required')
+  assert.equal(actionReqPr.next, 'inspect_head_checks')
+
+  // Live GraphQL train.fast === 'passed' STILL returns inspect_head_checks when a required ruleset check is missing.
+  const missingWithTrain = await inspect(
+    async (path: string) => {
+      if (path.endsWith('bake-native')) return { default_branch: 'main' }
+      if (path.includes('/branches/main')) return { commit: { sha: '4878fd85' } }
+      if (path.includes('/actions/runs?'))
+        return {
+          total_count: 2,
+          workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+            id: idx + 1,
+            path: wf,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: '4878fd85',
+            status: 'completed',
+            conclusion: 'success',
+            html_url: '',
+          })),
+        }
+      if (path.includes('/reviews?')) return []
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/check-runs?')) {
+        if (path.includes('/ad4908a194/')) {
+          return {
+            total_count: 3,
+            check_runs: [
+              { id: 200, name: 'Scaffold smoke', conclusion: 'success', html_url: '' },
+              { id: 201, name: 'Fail-closed, Conformance Manifest & Oracles', conclusion: 'success', html_url: '' },
+              { id: 102, name: 'CI gate', conclusion: 'failure', html_url: '' },
+            ],
+          }
+        }
+        return { total_count: 1, check_runs: [{ id: 1, name: 'CI', conclusion: 'success', html_url: '' }] }
+      }
+      return {
+        number: 480,
+        state: 'open',
+        draft: false,
+        merged: false,
+        head: { sha: 'ad4908a194', ref: 'feat/missing-support-list' },
+        base: { ref: 'main', sha: '4878fd85' },
+        mergeable: true,
+        labels: [],
+        user: { login: 'author' },
+      }
+    },
+    'gronxb/bake-native',
+    480,
+    async () => ({
+      pullRequest: {
+        commits: {
+          nodes: [
+            {
+              commit: {
+                oid: 'ad4908a194',
+                statusCheckRollup: {
+                  contexts: {
+                    pageInfo: { hasPreviousPage: false },
+                    nodes: [
+                      { databaseId: 200, name: 'Scaffold smoke', conclusion: 'SUCCESS' },
+                      { databaseId: 201, name: 'Fail-closed, Conformance Manifest & Oracles', conclusion: 'SUCCESS' },
+                      fullGate,
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+    }),
+  )
+  assert.equal(missingWithTrain.checksClassification, 'missing_required_checks')
+  assert.deepEqual(missingWithTrain.missingRequiredChecks, ['Support list is up to date'])
+  assert.equal(missingWithTrain.next, 'inspect_head_checks')
+
+  // mainChecks stays 'unknown' when check-runs pagination is truncated, and rejects skipped mandatory push workflows.
+  const truncatedMain = await mainChecks(
+    async (path: string) => {
+      if (path.includes('/check-runs?'))
+        return { total_count: 150, check_runs: [{ id: 1, name: 'CI', conclusion: 'success', html_url: '' }] }
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/actions/runs?')) return { total_count: 0, workflow_runs: [] }
+      throw Error('unexpected ' + path)
+    },
+    'repos/gronxb/bake-native',
+    '4878fd85',
+    'gronxb/bake-native',
+    'main',
+  )
+  assert.equal(truncatedMain.state, 'unknown')
+
+  const skippedWfMain = await mainChecks(
+    async (path: string) => {
+      if (path.includes('/check-runs?'))
+        return { total_count: 1, check_runs: [{ id: 1, name: 'CI', conclusion: 'success', html_url: '' }] }
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/actions/runs?'))
+        return {
+          total_count: 2,
+          workflow_runs: [
+            { id: 1, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: '4878fd85', status: 'completed', conclusion: 'success', html_url: '' },
+            { id: 2, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: '4878fd85', status: 'completed', conclusion: 'skipped', html_url: '' },
+          ],
+        }
+      throw Error('unexpected ' + path)
+    },
+    'repos/gronxb/bake-native',
+    '4878fd85',
+    'gronxb/bake-native',
+    'main',
+  )
+  assert.equal(skippedWfMain.state, 'failed')
 })

@@ -1,6 +1,16 @@
 // BakeNative deliberately fails the required check on individual PRs. Never
 // infer this from the check name alone or erase a separate train failure.
 export const bakeNative = 'gronxb/bake-native'
+export const REQUIRED_MAIN_WORKFLOWS = [
+  '.github/workflows/parity.yml',
+  '.github/workflows/macos.yml',
+] as const
+export const REQUIRED_PR_CHECKS = [
+  'Scaffold smoke',
+  'Fail-closed, Conformance Manifest & Oracles',
+  'CI gate',
+  'Support list is up to date',
+] as const
 export const checkFields =
   'databaseId checkSuite{app{slug} workflowRun{databaseId workflow{name}}} annotations(first:8){nodes{message}}'
 

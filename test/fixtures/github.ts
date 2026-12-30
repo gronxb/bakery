@@ -107,6 +107,20 @@ export async function api(_, path: string, query = '') {
         merged: true,
         merge_commit_sha: main,
       }
+    if (path.includes('/actions/runs?'))
+      return {
+        total_count: 2,
+        workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+          id: idx + 1,
+          path: wf,
+          event: 'push',
+          head_branch: 'main',
+          head_sha: merged ? main : base,
+          status: 'completed',
+          conclusion: 'success',
+          html_url: 'https://ci/' + (idx + 1),
+        })),
+      }
     if (path.includes('/check-runs?'))
       return {
         total_count: 3,

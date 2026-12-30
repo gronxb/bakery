@@ -26,6 +26,7 @@ const config = z.object({
   maxBatchSize: z.number().int().min(1).max(8).optional(),
   pipelineDepth: z.number().int().min(1).max(12).optional(),
   maxPendingCandidates: z.number().int().min(1).max(64).optional(),
+  continuousLanding: z.boolean().optional(),
   corePaths: z.array(z.string().min(1)).optional(),
   devices: z.record(z.string(), z.string().min(1)).optional(),
   tokens: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)).optional(),
@@ -207,6 +208,7 @@ export type IntegrateOptions = {
   targetChecks?: (tip: string) => Promise<{ sha: string; state: string }>
   maxBatchSize?: number
   pipelineDepth?: number
+  continuousLanding?: boolean
   activeSlots?: readonly { slot: string; roles: readonly FleetRole[] }[]
 }
 
@@ -248,6 +250,16 @@ async function cycle(
       return
     }
     if (
+      options?.continuousLanding &&
+      !batch.repair &&
+      batch.parent === tip &&
+      result.sha === tip &&
+      result.state === 'pending' &&
+      queue.batches().some((b) => b.state === 'landed' && b.head === tip)
+    ) {
+      return
+    }
+    if (
       batch.repair &&
       batch.repairBase === tip &&
       batch.parent === tip &&
@@ -273,7 +285,7 @@ async function cycle(
     if (pending.head === tip || git.hasAncestor(pending.head, tip)) {
       queue.landBatch(pending.id, pending.head)
       git.prune(pending.head)
-      for (const h of queue.supersedeStale(tip)) git.prune(h)
+      for (const h of queue.supersedeStale(tip, pending.repair ? 'repair_landed' : 'batch_landed')) git.prune(h)
       return { next: 'recovered' as const, head: pending.head, batchId: pending.id, landed: pending.issues }
     }
     if (pending.parent === tip) {
@@ -285,7 +297,7 @@ async function cycle(
     } else if (git.hasAncestor(pending.parent, tip)) {
       // External fast-forward landed before our push; --force-with-lease kept pending off main.
       // Return pending's candidates to queued and continue cleanly on the new tip.
-      for (const h of queue.abortPublishing(pending.id)) git.prune(h)
+      for (const h of queue.abortPublishing(pending.id, 'external_main_advance')) git.prune(h)
     } else {
       throw Error('Unexpected remote change during publication.')
     }
@@ -335,9 +347,10 @@ async function cycle(
     if (!invalid) {
       const hold = await publicationHold(ready)
       if (hold) {
+        queue.recordHold({ batchId: ready.id, head: ready.head, reason: hold.reason, state: hold.state })
         if (hold.reason === 'repair_not_needed' && ready.repair) {
           if (retry) {
-            for (const h of queue.abortPublishing(ready.id)) git.prune(h)
+            for (const h of queue.abortPublishing(ready.id, 'repair_not_needed')) git.prune(h)
           }
           for (const h of queue.blockCandidate(ready.candidateIds[0], 'main_already_passed')) git.prune(h)
           return hold
@@ -350,7 +363,7 @@ async function cycle(
           (queue.list().some((c) => (c.state === 'queued' || c.state === 'batched') && c.repair && c.repairBase === tip) ||
             queue.batches().some((b) => b.state === 'checking' && b.repair && b.repairBase === tip))
         if (repairForTip && retry) {
-          for (const h of queue.abortPublishing(ready.id)) git.prune(h)
+          for (const h of queue.abortPublishing(ready.id, 'repair_preempted')) git.prune(h)
           // Retry cycle immediately so a 4-gate-passed repair batch on tip can land or a queued repair can stage.
           return cycle(queue, git, validate, options)
         }
@@ -364,7 +377,7 @@ async function cycle(
         git.advance(tip, ready.head, ready.candidateIds.length)
         queue.landBatch(ready.id, ready.head)
         git.prune(ready.head)
-        for (const h of queue.supersedeStale(git.tip())) git.prune(h)
+        for (const h of queue.supersedeStale(git.tip(), ready.repair ? 'repair_landed' : 'batch_landed')) git.prune(h)
         return {
           next: 'landed' as const,
           head: ready.head,
@@ -377,7 +390,7 @@ async function cycle(
   }
 
   // 4. Prune any checking batches whose parent is no longer reachable from live tip.
-  for (const h of queue.supersedeStale(tip)) git.prune(h)
+  for (const h of queue.supersedeStale(tip, 'external_main_advance')) git.prune(h)
 
   // 5. Stage pending parallel bisect groups on live tip, then fill speculative pipeline up to pipelineDepth.
   const staged: Batch[] = []

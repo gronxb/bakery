@@ -770,3 +770,69 @@ test('post-landing acceptance uses a pinned verifier role and rejects caller-sup
   await assert.rejects(send(verifier, { ...args, count: 0 }))
   assert.equal(await send(verifier, args), verifier.slot)
 })
+
+test('fleetRequest wakes idle bakery_work(waitSeconds) workers immediately on coordination events without busy-polling', async (t) => {
+  const { wakeCoordinator } = await import('../telemetry.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-wake-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const wakeFile = join(dir, 'coordination.wake')
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const slots = fleetSlots(db, repo)
+  const w = slots.enroll({ name: 'mac-wake', roles: ['build', 'macos'] })
+  let calls = 0
+  let ready = false
+  setTimeout(() => {
+    ready = true
+    wakeCoordinator(wakeFile)
+  }, 40)
+  const started = Date.now()
+  const result = (await fleetRequest(
+    repo,
+    { token: w.token },
+    { slot: w.slot, action: 'work', args: { requestId: uuid1, waitSeconds: 5 } },
+    {
+      db,
+      config: makeConfig(),
+      wakeFile,
+      run: async () => {
+        calls++
+        return ready ? { next: 'verify', gate: 'macos' } : { next: 'wait' }
+      },
+    },
+  )) as { next: string; gate?: string }
+  assert.equal(result.next, 'verify')
+  assert.equal(result.gate, 'macos')
+  assert.equal(calls, 2)
+  assert.ok(Date.now() - started < 1500)
+
+  // Client HTTP disconnect while parked in waitSeconds aborts waitForWake and never dispatches a phantom claim.
+  const srv = await host(repo, {
+    port: 0,
+    bind: 'loopback',
+    db,
+    config: makeConfig(),
+    wakeFile,
+    run: async () => {
+      calls++
+      return { next: 'wait' }
+    },
+  })
+  t.after(() => srv.close())
+  const callsBefore = calls
+  const clientAbort = new AbortController()
+  const reqPromise = fetch(srv.addresses[0], {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + w.token },
+    body: JSON.stringify({ slot: w.slot, action: 'work', args: { requestId: uuid2, waitSeconds: 5 } }),
+    signal: clientAbort.signal,
+  }).catch(() => null)
+  await new Promise((r) => setTimeout(r, 60))
+  clientAbort.abort()
+  await reqPromise
+  await new Promise((r) => setTimeout(r, 40))
+  wakeCoordinator(wakeFile)
+  await new Promise((r) => setTimeout(r, 60))
+  // Only the initial attempt ran; no second dispatch happened after the client disconnected.
+  assert.equal(calls, callsBefore + 1)
+})

@@ -131,6 +131,18 @@ const parser = or(
   command('status', object({ action: constant('fleet_status' as const), repo }), {
     brief: message`Inspect direct-to-main queue batches, throughput metrics and verification bottlenecks.`,
   }),
+  command(
+    'metrics',
+    object({
+      action: constant('fleet_metrics' as const),
+      repo,
+      hours: withDefault(option('--hours', integer({ min: 0, max: 720 })), 24),
+      limit: withDefault(option('--limit', integer({ min: 0, max: 100 })), 20),
+    }),
+    {
+      brief: message`Read real-world latency, CI hold, superseding waste, and bottleneck logs for retrospectives.`,
+    },
+  ),
   command('next', object({ action: constant('next' as const), repo, limit }), {
     brief: message`Show live checks, PRs and work candidates.`,
   }),
@@ -187,7 +199,8 @@ if (args.action === 'worker') {
   args.action === 'slot_release' ||
   args.action === 'slot_list' ||
   args.action === 'candidate_operator_withdraw' ||
-  args.action === 'fleet_status'
+  args.action === 'fleet_status' ||
+  args.action === 'fleet_metrics'
 ) {
   const { repository } = await import('../github.ts')
   const { fleetSlots, openCoordinationDb } = await import('../fleet.ts')
@@ -200,6 +213,19 @@ if (args.action === 'worker') {
       if (!args.stopped) throw Error('Pass --stopped only after confirming all checks on this candidate stopped.')
       const { candidates } = await import('../candidates.ts')
       console.log(JSON.stringify(candidates(db, repoSlug).operatorWithdraw(args.candidate), null, 2))
+    } else if (args.action === 'fleet_metrics') {
+      const { summarizeTelemetry } = await import('../telemetry.ts')
+      const { runtimeStatus } = await import('../runtime.ts')
+      console.log(
+        JSON.stringify(
+          {
+            ...summarizeTelemetry(db, repoSlug, { sinceHours: args.hours, limit: args.limit }),
+            runtime: runtimeStatus(),
+          },
+          null,
+          2,
+        ),
+      )
     } else if (args.action === 'fleet_status') {
       const { candidates } = await import('../candidates.ts')
       let config
@@ -216,6 +242,7 @@ if (args.action === 'worker') {
             repo: repoSlug,
             ...queue.status(),
             metrics: queue.metrics(activeCaps),
+            telemetry: queue.telemetry({ sinceHours: 24, limit: 0 }),
             slots: listed,
           },
           null,
@@ -286,7 +313,7 @@ if (args.action === 'worker') {
   const { closeAuth } = await import('../auth.ts')
   try {
     if (args.action === 'integrate' && args.watch) {
-      const { setTimeout: delay } = await import('node:timers/promises')
+      const { waitForWake } = await import('../telemetry.ts')
       const stop = new AbortController()
       const requestStop = () => stop.abort()
       process.once('SIGTERM', requestStop)
@@ -296,15 +323,12 @@ if (args.action === 'worker') {
           const result = (await coordinate('integrate', args)) as { next: string }
           console.log(JSON.stringify(result))
           if (stop.signal.aborted) break
-          if (['idle', 'wait'].includes(result.next)) await delay(10000, undefined, { signal: stop.signal })
+          if (result.next === 'wait') await waitForWake(15000, stop.signal)
+          else if (result.next === 'idle') await waitForWake(30000, stop.signal)
         } catch (error) {
           if (stop.signal.aborted) break
           console.error(error instanceof Error ? error.message : 'Reconcile before retrying.')
-          try {
-            await delay(30000, undefined, { signal: stop.signal })
-          } catch {
-            break
-          }
+          await waitForWake(30000, stop.signal)
         }
       }
     } else {

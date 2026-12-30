@@ -15,9 +15,10 @@ const number = z.number().int().positive()
 const revision = z.string().min(1)
 
 const gateChoice = z.enum(['review', 'linux', 'macos', 'windows'])
+const waitSeconds = z.number().int().min(0).max(25).optional()
 
 export const workerActions = {
-  work: z.strictObject({ requestId, gates: z.array(gateChoice).min(1).max(4).optional() }),
+  work: z.strictObject({ requestId, gates: z.array(gateChoice).min(1).max(4).optional(), waitSeconds }),
   take: z.strictObject({ requestId }),
   release: z.strictObject({ number, fence, stopped }),
   renew: z.strictObject({ number, revision, fence }),
@@ -29,7 +30,7 @@ export const workerActions = {
     issueDigest: z.string().regex(/^[a-f0-9]{64}$/), revalidate: z.boolean().optional(),
     count: z.number().int().positive(), evidence: z.string().trim().min(1).max(4000), stopped,
   }),
-  candidate_take: z.strictObject({ requestId, gates: z.array(gateChoice).min(1).max(4).optional() }),
+  candidate_take: z.strictObject({ requestId, gates: z.array(gateChoice).min(1).max(4).optional(), waitSeconds }),
   candidate_recover: z.strictObject({ requestId, stopped }),
   candidate_report: z.strictObject({
     fence,
@@ -454,8 +455,13 @@ export async function worker(options: {
         async (args) => {
           const headers: Record<string, string> = { 'Content-Type': 'application/json' }
           if (token) headers.Authorization = 'Bearer ' + token
+          const waitSec =
+            typeof (args as { waitSeconds?: unknown }).waitSeconds === 'number'
+              ? ((args as { waitSeconds: number }).waitSeconds)
+              : 0
           const result = await postWorkerAction(send, endpoint, headers, JSON.stringify({ slot, action, args }), {
             retryDelaysMs: options.retryDelaysMs,
+            timeoutMs: 120000 + waitSec * 1000,
           })
           return { isError: !result.ok, content: [{ type: 'text' as const, text: result.text }] }
         },

@@ -826,6 +826,23 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   const pendingWithReadyBoard = dashboard(repo, authority, pendingMainDelivery, rowsFull, [], 4, [], emptyTeam, [], pendingTwoGatesDirect)
   assert.ok(pendingWithReadyBoard.recovery.nextPermittedActions.some((a) => a.action === 'claim_scoped_work' && a.readOnly === false))
 
+  // action_required on main fails closed (never falls through to passed).
+  const actionReqMainDelivery = {
+    ...delivery,
+    main: {
+      sha: 'aa61ba799',
+      state: 'action_required',
+      count: 1,
+      problems: [{ kind: 'workflow' as const, name: '.github/workflows/macos.yml', result: 'action_required', url: '', id: 1 }],
+    },
+  }
+  const actionReqBoard = dashboard(repo, authority, actionReqMainDelivery, rowsFull, [], 4, [], emptyTeam, [], redBatchDirect)
+  assert.equal(actionReqBoard.recovery.waiting.status, 'main_ci_blocked')
+  assert.equal(actionReqBoard.recovery.candidates.batches[0].heldForMainCi, true)
+  assert.equal(actionReqBoard.recovery.candidates.batches[0].holdReason, 'main_ci_action_required')
+  assert.ok(actionReqBoard.recovery.nextPermittedActions.some((a) => a.action === 'await_main_workflow_approval'))
+  assert.ok(!actionReqBoard.recovery.nextPermittedActions.some((a) => a.action === 'verify_candidate'))
+
   // Runtime protocol version and atomic-upgrade stale-session detection (without leaking local paths).
   const { mkdtempSync, writeFileSync, renameSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')

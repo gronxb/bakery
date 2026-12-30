@@ -923,3 +923,119 @@ test('takeWork honors red-main batchFilter (falls through to build repair) and e
   assert.equal(winOnly.next, 'verify')
   assert.equal(winOnly.check?.gate, 'windows')
 })
+
+test('continuousLanding advances speculative batches on own pending landed tip, holds external pending and failed main, and records telemetry', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const { db, queue, submit, base, writer, passBatch, git, remote, dir } = fixture(t, 4)
+  const { summarizeTelemetry } = await import('../telemetry.ts')
+
+  // Submit #1 and #2 into two speculative batches (maxBatchSize: 1).
+  submit(1, { owner: 'b1@11111111-1111-4111-8111-111111111111' })
+  t.mock.timers.tick(2000)
+  submit(2, { owner: 'b2@22222222-2222-4222-8222-222222222222' })
+  let mainState = 'passed'
+  const opts = {
+    maxBatchSize: 1,
+    pipelineDepth: 3,
+    continuousLanding: true,
+    targetChecks: async (tip: string) => ({ sha: tip, state: mainState }),
+  }
+  const staged = await integrate(queue, writer, validate, opts)
+  assert.equal(staged.next, 'verify')
+  assert.equal(staged.batches.length, 2)
+  const [b1, b2] = staged.batches
+
+  // Verify both speculative batches in parallel (simulate 5s gate durations).
+  t.mock.timers.tick(1000)
+  for (const b of [b1, b2]) {
+    for (const gate of gates) {
+      const r = queue.take('v-' + gate + '@33333333-3333-4333-8333-333333333333', `${b.id}-${gate}`, [gate])
+      assert.ok(r)
+      t.mock.timers.tick(5000)
+      queue.report(r.agent, r.fence, r.head, 'pass', 1, 'ok')
+    }
+  }
+
+  // Batch 1 lands on green main -> main CI is now pending on b1.head (Bakery's own landing).
+  const land1 = await integrate(queue, writer, validate, opts)
+  assert.equal(land1.next, 'landed')
+  assert.equal(writer.tip(), b1.head)
+
+  // Continuous landing: Batch 2 (4-gate verified on b1.head) lands IMMEDIATELY even while main CI on b1.head is pending!
+  mainState = 'pending'
+  const land2 = await integrate(queue, writer, validate, opts)
+  assert.equal(land2.next, 'landed')
+  assert.equal(writer.tip(), b2.head)
+
+  // External push moves main to an unverified commit E (pending): continuousLanding MUST hold Batch 3!
+  git('fetch', remote, 'main')
+  submit(3, { fromBase: b2.head, owner: 'b3@44444444-4444-4444-8444-444444444444' })
+  const staged3 = await integrate(queue, writer, validate, opts)
+  assert.equal(staged3.next, 'verify')
+  passBatch(staged3.batches[0].head)
+
+  // Simulate external PR landing on main while Batch 3 was verifying -> supersedes Batch 3 with external_main_advance!
+  git('switch', '--detach', b2.head)
+  const { writeFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  writeFileSync(join(dir, 'external.txt'), 'external pr')
+  git('add', 'external.txt')
+  git('commit', '-m', 'external PR')
+  git('push', remote, 'HEAD:main')
+  const externalTip = git('rev-parse', 'HEAD')
+
+  const restaged3 = await integrate(queue, writer, validate, opts)
+  assert.equal(restaged3.next, 'verify')
+  assert.equal(restaged3.batches[0].parent, externalTip)
+  passBatch(restaged3.batches[0].head)
+
+  // Because externalTip was NOT landed by Bakery, pending CI MUST hold Batch 3!
+  mainState = 'pending'
+  const heldExternal = await integrate(queue, writer, validate, opts)
+  assert.equal(heldExternal.next, 'wait')
+  assert.equal('reason' in heldExternal ? heldExternal.reason : undefined, 'target_ci')
+  assert.equal(writer.tip(), externalTip)
+
+  // Once externalTip turns green, Batch 3 lands cleanly.
+  t.mock.timers.tick(15000)
+  mainState = 'passed'
+  const land3 = await integrate(queue, writer, validate, opts)
+  assert.equal(land3.next, 'landed')
+
+  // Inspect structured telemetry summary: verifies throughput, per-gate latencies, external waste, holds, and zero path leaks.
+  const summary = summarizeTelemetry(db, repo, { sinceHours: 24, limit: 10, now: Date.now() })
+  assert.equal(summary.throughput.landedBatches, 3)
+  assert.equal(summary.throughput.landedCandidates, 3)
+  assert.equal(summary.waste.supersededBatches, 1)
+  assert.equal(summary.waste.wastedChecks, 4)
+  assert.equal(summary.waste.byReason.external_main_advance?.batches, 1)
+  assert.equal(summary.holds.totalHolds, 1)
+  assert.ok(summary.holds.estimatedHoldMs >= 15000)
+  assert.ok(summary.latenciesMs.gateDurationByGate.macos.count >= 3)
+  assert.ok(summary.bottlenecks.length > 0)
+  assert.ok(!JSON.stringify(summary).includes(dir))
+
+  // Verify batch_bisected telemetry never leaks raw worker evidence or local paths.
+  const secretPath = '/Users/private-secret-user/worktree/secret.rs'
+  submit(4, { fromBase: externalTip, owner: 'b4@55555555-5555-4555-8555-555555555555' })
+  git('fetch', remote, 'main')
+  const staged4 = await integrate(queue, writer, validate, opts)
+  assert.equal(staged4.next, 'verify')
+  const r4 = queue.take('v-mac@66666666-6666-4666-8666-666666666666', 'bisect-privacy', ['macos'])
+  assert.ok(r4)
+  queue.report(r4.agent, r4.fence, r4.head, 'blocked', 1, 'panic at ' + secretPath)
+  await integrate(queue, writer, validate, opts)
+  const afterBisect = summarizeTelemetry(db, repo, { sinceHours: 24, limit: 20, now: Date.now() })
+  assert.ok(!JSON.stringify(afterBisect).includes(secretPath))
+  assert.equal(afterBisect.throughput.isolatedCandidates, 1)
+
+  // Event-driven wakeup: waitForWake wakes immediately (<500ms) when wakeCoordinator fires (zero busy-polling).
+  const { waitForWake, wakeCoordinator } = await import('../telemetry.ts')
+  t.mock.timers.reset()
+  const wakeFile = join(dir, 'test.wake')
+  const t0 = Date.now()
+  setTimeout(() => wakeCoordinator(wakeFile), 30)
+  const woken = await waitForWake(5000, undefined, wakeFile)
+  assert.equal(woken, true)
+  assert.ok(Date.now() - t0 < 1500)
+})

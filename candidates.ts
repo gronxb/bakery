@@ -2,6 +2,13 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { reservations, type Claim } from './queue.ts'
 import { capacityFull, team } from './team.ts'
+import {
+  ensureTelemetryTable,
+  recordEvent,
+  recordHold as recordTelemetryHold,
+  summarizeTelemetry,
+  wakeCoordinator,
+} from './telemetry.ts'
 
 export class CandidateInvalidError extends Error {
   constructor(message: string) {
@@ -92,14 +99,22 @@ export function candidates(db: DatabaseSync, repository: string) {
   team(db, repo)
   db.exec(`CREATE TABLE IF NOT EXISTS candidate_batches(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id));
     CREATE TABLE IF NOT EXISTS candidate_bisects(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id));`)
+  ensureTelemetryTable(db)
 
+  let pendingWake = false
   function atomic<T>(run: () => T) {
+    pendingWake = false
     db.exec('BEGIN IMMEDIATE')
     try {
       const result = run()
       db.exec('COMMIT')
+      if (pendingWake) {
+        pendingWake = false
+        wakeCoordinator()
+      }
       return result
     } catch (error) {
+      pendingWake = false
       db.exec('ROLLBACK')
       throw error
     }
@@ -179,13 +194,25 @@ export function candidates(db: DatabaseSync, repository: string) {
     return affected
   }
 
-  function supersedeLocked(batchIds: Set<string>, excludeCandidate?: string) {
+  function supersedeLocked(batchIds: Set<string>, excludeCandidate?: string, reason = 'superseded') {
     if (!batchIds.size) return [] as string[]
     const allCandidates = new Map(list().map((c) => [c.id, c]))
+    const allReceipts = receipts()
     const pruned: string[] = []
     for (const b of batches()) {
       if (!batchIds.has(b.id) || b.state !== 'checking') continue
+      const wastedChecks = allReceipts.filter(
+        (r) => r.id === b.id && r.head === b.head && (r.outcome === 'pass' || r.outcome === 'active'),
+      ).length
       saveBatch({ ...b, state: 'superseded' })
+      recordEvent(db, repo, 'batch_superseded', {
+        batchId: b.id,
+        issues: b.issues,
+        head: b.head,
+        reason,
+        wastedChecks,
+      })
+      pendingWake = true
       pruned.push(b.head)
       for (const cid of b.candidateIds) {
         if (cid === excludeCandidate) continue
@@ -201,6 +228,10 @@ export function candidates(db: DatabaseSync, repository: string) {
     const allBatches = batches()
     const batchById = new Map(allBatches.map((b) => [b.id, b]))
     const activeBatches = allBatches.filter((b) => b.state === 'checking' || b.state === 'publishing')
+    const landedBatches = allBatches
+      .filter((b) => b.state === 'landed')
+      .sort((a, b) => (a.landedAt ?? 0) - (b.landedAt ?? 0))
+    const lastLandedHead = landedBatches.length ? landedBatches[landedBatches.length - 1].head : undefined
     const activeCandidates = list().filter((c) => c.state !== 'withdrawn' && c.state !== 'complete')
     const staleChecks = records
       .filter((r) => {
@@ -233,6 +264,7 @@ export function candidates(db: DatabaseSync, repository: string) {
           .map(({ fence, request, ...r }) => ({ ...r, reconcile: r.outcome === 'active' && r.expires <= Date.now() })),
       })),
       staleChecks,
+      ...(lastLandedHead ? { lastLandedHead } : {}),
       candidates: activeCandidates.map((c) => ({
         id: c.id,
         number: c.claim.number,
@@ -352,6 +384,14 @@ export function candidates(db: DatabaseSync, repository: string) {
       }
       jobs.finish(claim.number, claim.fence, true)
       db.prepare('INSERT INTO candidates VALUES(?,?,?)').run(repo, c.id, JSON.stringify(c))
+      recordEvent(
+        db,
+        repo,
+        'candidate_submitted',
+        { candidateId: c.id, issue: claim.number, base, head: source, core: c.core, repair },
+        c.submittedAt,
+      )
+      pendingWake = true
       return c.id
     })
   }
@@ -396,6 +436,25 @@ export function candidates(db: DatabaseSync, repository: string) {
       for (const c of items) saveCandidate({ ...c, state: 'batched', batchId: batch.id })
       if (input.bisectGroupId)
         db.prepare('DELETE FROM candidate_bisects WHERE repo=? AND id=?').run(repo, input.bisectGroupId)
+      const earliestSubmit = items.reduce((min, c) => Math.min(min, c.submittedAt), batch.createdAt)
+      recordEvent(
+        db,
+        repo,
+        'batch_staged',
+        {
+          batchId: batch.id,
+          candidateIds: batch.candidateIds,
+          issues: batch.issues,
+          parent: batch.parent,
+          head: batch.head,
+          size: batch.candidateIds.length,
+          core: batch.core,
+          repair: Boolean(batch.repair),
+          queueWaitMs: Math.max(0, batch.createdAt - earliestSubmit),
+        },
+        batch.createdAt,
+      )
+      pendingWake = true
       return batch
     })
   }
@@ -448,6 +507,7 @@ export function candidates(db: DatabaseSync, repository: string) {
       for (const { b, unclaimed } of ranked) {
         const gate = unclaimed.find((g) => allowed.includes(g))
         if (!gate) continue
+        const claimedAt = Date.now()
         const item: Receipt = {
           id: b.id,
           head: b.head,
@@ -455,10 +515,23 @@ export function candidates(db: DatabaseSync, repository: string) {
           request,
           gate,
           fence: randomUUID(),
-          expires: Date.now() + 900000,
+          expires: claimedAt + 900000,
           outcome: 'active',
         }
         db.prepare('INSERT INTO candidate_checks VALUES(?,?,?)').run(repo, request, JSON.stringify(item))
+        recordEvent(
+          db,
+          repo,
+          'gate_claimed',
+          {
+            batchId: b.id,
+            head: b.head,
+            gate,
+            slotLabel: slotLabel(agent),
+            waitMs: Math.max(0, claimedAt - b.createdAt),
+          },
+          claimedAt,
+        )
         return item
       }
       return null
@@ -494,12 +567,30 @@ export function candidates(db: DatabaseSync, repository: string) {
           (outcome === 'pass' && !count))
       )
         throw Error('Stale or empty result. Stop and release.')
+      const reportedAt = Date.now()
       const updated = { ...r, outcome, count, evidence }
       db.prepare('UPDATE candidate_checks SET payload=? WHERE repo=? AND request=?').run(
         JSON.stringify(updated),
         repo,
         r.request,
       )
+      const claimedAt = r.expires - 900000
+      recordEvent(
+        db,
+        repo,
+        'gate_reported',
+        {
+          batchId: r.id,
+          head: r.head,
+          gate: r.gate,
+          slotLabel: slotLabel(agent),
+          verdict: outcome,
+          count,
+          durationMs: Math.max(0, reportedAt - claimedAt),
+        },
+        reportedAt,
+      )
+      pendingWake = true
       if (b && outcome === 'blocked' && !b.blockReason) {
         saveBatch({ ...b, blockReason: `${r.gate}: ${evidence}` })
       } else if (b && outcome === 'pass' && b.candidateIds.length === 1) {
@@ -526,15 +617,26 @@ export function candidates(db: DatabaseSync, repository: string) {
       const b = allBatches.find((x) => x.id === batchId)
       if (!b || b.state !== 'checking' || !b.blockReason) throw Error('Batch is not awaiting bisection.')
       const downstream = downstreamIds(b.head, allBatches)
-      const pruned = [b.head, ...supersedeLocked(downstream)]
+      const pruned = [b.head, ...supersedeLocked(downstream, undefined, 'upstream_failed')]
       saveBatch({ ...b, state: 'bisected' })
 
+      const failedGate = b.blockReason.split(':', 1)[0].trim()
+      const sanitizedGate = (gates as readonly string[]).includes(failedGate) ? failedGate : 'unknown'
       const allCandidates = new Map(list().map((c) => [c.id, c]))
       if (b.candidateIds.length === 1) {
         const c = allCandidates.get(b.candidateIds[0])!
-        const interaction = c.passedAloneOn && c.passedAloneOn !== b.parent
+        const interaction = Boolean(c.passedAloneOn && c.passedAloneOn !== b.parent)
         const reason = interaction ? `interaction_conflict: ${b.blockReason}` : b.blockReason
         saveCandidate({ ...c, state: 'blocked', blockReason: reason, batchId: undefined })
+        recordEvent(db, repo, 'batch_bisected', {
+          batchId: b.id,
+          issues: b.issues,
+          head: b.head,
+          action: 'isolated',
+          gate: sanitizedGate,
+          interaction,
+        })
+        pendingWake = true
         return { action: 'isolated' as const, candidateId: c.id, issue: c.claim.number, reason, pruned }
       }
 
@@ -549,11 +651,19 @@ export function candidates(db: DatabaseSync, repository: string) {
         const group: BisectGroup = { id: randomUUID(), parentBatchId: b.id, candidateIds: groupIds }
         db.prepare('INSERT INTO candidate_bisects VALUES(?,?,?)').run(repo, group.id, JSON.stringify(group))
       }
+      recordEvent(db, repo, 'batch_bisected', {
+        batchId: b.id,
+        issues: b.issues,
+        head: b.head,
+        action: 'bisected',
+        gate: sanitizedGate,
+      })
+      pendingWake = true
       return { action: 'bisected' as const, left, right, parentBatchId: b.id, pruned }
     })
   }
 
-  function supersedeStale(tip: string) {
+  function supersedeStale(tip: string, reason = 'external_main_advance') {
     return atomic(() => {
       const allBatches = batches()
       const checking = allBatches.filter((b) => b.state === 'checking')
@@ -570,7 +680,7 @@ export function candidates(db: DatabaseSync, repository: string) {
         }
       }
       const stale = new Set(checking.filter((b) => !valid.has(b.id)).map((b) => b.id))
-      return supersedeLocked(stale)
+      return supersedeLocked(stale, undefined, reason)
     })
   }
 
@@ -584,7 +694,7 @@ export function candidates(db: DatabaseSync, repository: string) {
         const b = allBatches.find((x) => x.id === c.batchId)
         if (b && b.state === 'checking') {
           const affected = new Set<string>([b.id, ...downstreamIds(b.head, allBatches)])
-          pruned = supersedeLocked(affected, id)
+          pruned = supersedeLocked(affected, id, 'candidate_blocked')
         }
       }
       saveCandidate({ ...c, state: 'blocked', blockReason: reason, batchId: undefined })
@@ -653,12 +763,15 @@ export function candidates(db: DatabaseSync, repository: string) {
       const b = batches().find((x) => x.id === id)
       if (!b || b.head !== tip || !['publishing', 'landed'].includes(b.state))
         throw Error('Reconcile the remote tip.')
+      const wasLanded = b.state === 'landed'
       const landedAt = b.landedAt ?? Date.now()
       saveBatch({ ...b, state: 'landed', landedAt })
       const allCandidates = new Map(list().map((c) => [c.id, c]))
+      let earliestSubmit = b.createdAt
       for (const cid of b.candidateIds) {
         const c = allCandidates.get(cid)
         if (!c) continue
+        earliestSubmit = Math.min(earliestSubmit, c.submittedAt)
         saveCandidate({
           ...c,
           state: 'landed',
@@ -666,6 +779,24 @@ export function candidates(db: DatabaseSync, repository: string) {
           landedSha: b.commits[cid] ?? tip,
           landedAt,
         })
+      }
+      if (!wasLanded) {
+        recordEvent(
+          db,
+          repo,
+          'batch_landed',
+          {
+            batchId: b.id,
+            issues: b.issues,
+            head: b.head,
+            size: b.candidateIds.length,
+            repair: Boolean(b.repair),
+            stageToLandMs: Math.max(0, landedAt - b.createdAt),
+            totalMs: Math.max(0, landedAt - earliestSubmit),
+          },
+          landedAt,
+        )
+        pendingWake = true
       }
       return b
     })
@@ -675,18 +806,29 @@ export function candidates(db: DatabaseSync, repository: string) {
     return list().filter((c) => c.state === 'queued' || c.state === 'batched').length
   }
 
-  function supersedeDownstream(rootHead: string) {
-    return atomic(() => supersedeLocked(downstreamIds(rootHead, batches())))
+  function supersedeDownstream(rootHead: string, reason = 'upstream_failed') {
+    return atomic(() => supersedeLocked(downstreamIds(rootHead, batches()), undefined, reason))
   }
 
-  function abortPublishing(id: string) {
+  function abortPublishing(id: string, reason = 'publishing_aborted') {
     return atomic(() => {
       const allBatches = batches()
       const b = allBatches.find((x) => x.id === id)
       if (!b || b.state !== 'publishing') throw Error('Batch is not publishing.')
       const downstream = downstreamIds(b.head, allBatches)
-      const pruned = [b.head, ...supersedeLocked(downstream)]
+      const pruned = [b.head, ...supersedeLocked(downstream, undefined, reason)]
+      const wastedChecks = receipts().filter(
+        (r) => r.id === b.id && r.head === b.head && (r.outcome === 'pass' || r.outcome === 'active'),
+      ).length
       saveBatch({ ...b, state: 'superseded' })
+      recordEvent(db, repo, 'batch_superseded', {
+        batchId: b.id,
+        issues: b.issues,
+        head: b.head,
+        reason,
+        wastedChecks,
+      })
+      pendingWake = true
       const allCandidates = new Map(list().map((c) => [c.id, c]))
       for (const cid of b.candidateIds) {
         const c = allCandidates.get(cid)
@@ -694,6 +836,14 @@ export function candidates(db: DatabaseSync, repository: string) {
       }
       return pruned
     })
+  }
+
+  function recordHold(payload: { batchId?: string; head?: string; reason: string; state?: string }) {
+    recordTelemetryHold(db, repo, payload)
+  }
+
+  function telemetry(options?: { sinceHours?: number; limit?: number; now?: number }) {
+    return summarizeTelemetry(db, repo, options)
   }
 
   function clearBisect(id: string) {
@@ -711,6 +861,8 @@ export function candidates(db: DatabaseSync, repository: string) {
     missingFor: (b: Batch) => missingFor(b, receipts()),
     status,
     metrics,
+    telemetry,
+    recordHold,
     hasActiveRepair,
     submit,
     stageBatch,

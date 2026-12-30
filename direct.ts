@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { bakeNative } from './bakeNative.ts'
+import { bakeNative, REQUIRED_MAIN_WORKFLOWS } from './bakeNative.ts'
 import { gates, slotLabel, type candidates } from './candidates.ts'
 import { checks } from './delivery.ts'
 import { matchesTask } from './queue.ts'
@@ -70,9 +70,8 @@ export async function verifyDirect(queue: Queue, input: Landing, io: StageIO) {
       checks(io.get, root, head),
       io.get(root + '/actions/runs?event=push&branch=main&head_sha=' + head + '&per_page=100'),
     ])
-    const required = ['.github/workflows/parity.yml', '.github/workflows/macos.yml']
     if (ci.state !== 'passed' || runs.total_count !== runs.workflow_runs.length ||
-        !required.every(path => runs.workflow_runs.some(r => r.path === path)) ||
+        !REQUIRED_MAIN_WORKFLOWS.every(path => runs.workflow_runs.some(r => r.path === path)) ||
         !runs.workflow_runs.every(r => r.event === 'push' && r.head_branch === 'main' &&
           r.head_sha === head && r.status === 'completed' && r.conclusion === 'success'))
       throw Error('Successful main push CI required for the exact batch.')

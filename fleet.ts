@@ -11,6 +11,7 @@ import { candidates } from './candidates.ts'
 import { fleetConfig, fleetRole, type FleetConfig, type FleetRole } from './landing.ts'
 import { dataDir } from './paths.ts'
 import { team } from './team.ts'
+import { waitForWake, wakeCoordinator } from './telemetry.ts'
 import {
   builderActions,
   isTailscaleIPv4,
@@ -238,6 +239,7 @@ export function fleetSlots(db: DatabaseSync, repository: string) {
     if (!slotPattern.test(slot)) throw Error('Invalid worker slot.')
     ensureCoordinationTables()
     const released = atomic(() => releaseActiveLocked(slot))
+    wakeCoordinator()
     return { slot, released }
   }
 
@@ -364,6 +366,8 @@ export async function fleetRequest(
   options?: {
     db?: DatabaseSync
     config?: FleetConfig
+    signal?: AbortSignal
+    wakeFile?: string
     run?: (action: string, args: any, slot?: string) => Promise<unknown>
   },
 ) {
@@ -386,7 +390,43 @@ export async function fleetRequest(
       await dispatch('register', { repo, role: 'implement', capabilities: roles }, slot)
     else if (action === 'candidate_take')
       await dispatch('register', { repo, role: 'verify', capabilities: roles }, slot)
-    return await dispatch(action, { ...params, repo }, slot)
+    const waitSec =
+      (action === 'work' || action === 'candidate_take') &&
+      'waitSeconds' in params &&
+      typeof params.waitSeconds === 'number'
+        ? params.waitSeconds
+        : 0
+    if (options?.signal?.aborted) return { next: 'wait', aborted: true }
+    let result = await dispatch(
+      action,
+      { ...params, repo, ...(options?.run ? {} : { signal: options?.signal, wakeFile: options?.wakeFile }) },
+      slot,
+    )
+    if (['release', 'recover', 'candidate_recover', 'candidate_withdraw'].includes(action)) {
+      wakeCoordinator(options?.wakeFile)
+    }
+    if (
+      options?.run &&
+      waitSec > 0 &&
+      result &&
+      typeof result === 'object' &&
+      (result as { next?: unknown }).next === 'wait'
+    ) {
+      const started = Date.now()
+      const deadline = started + waitSec * 1000
+      while (!options?.signal?.aborted) {
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) break
+        const woken = await waitForWake(remaining, options?.signal, options?.wakeFile)
+        if (!woken || options?.signal?.aborted) break
+        result = await dispatch(action, { ...params, repo }, slot)
+        if (!result || typeof result !== 'object' || (result as { next?: unknown }).next !== 'wait') break
+      }
+      if (result && typeof result === 'object' && (result as { next?: unknown }).next === 'wait') {
+        result = { ...(result as Record<string, unknown>), waitedMs: Math.max(0, Date.now() - started) }
+      }
+    }
+    return result
   } finally {
     ownDb?.close()
   }
@@ -404,6 +444,7 @@ export async function host(
         publicHost?: string
         db?: DatabaseSync
         config?: FleetConfig
+        wakeFile?: string
         whois?: (ip: string) => Promise<string>
         tailscaleIp?: () => Promise<string | null>
         run?: (action: string, args: any, slot?: string) => Promise<unknown>
@@ -471,12 +512,22 @@ export async function host(
           target.kind === 'tailscale' && isTailscaleIPv4(remote)
             ? () => resolvePeer(remote)
             : undefined
+        const abort = new AbortController()
+        if (res.destroyed || res.closed) {
+          abort.abort()
+          return
+        }
+        res.on('close', () => {
+          if (!res.writableEnded) abort.abort()
+        })
         const result = await fleetRequest(repo, { node, token }, JSON.parse(body), {
           db: opts.db,
           config: opts.config,
+          wakeFile: opts.wakeFile,
+          signal: abort.signal,
           run: opts.run,
         })
-        res.end(JSON.stringify(result))
+        if (!res.writableEnded && !res.destroyed) res.end(JSON.stringify(result))
       } catch (error) {
         if (error instanceof FleetAuthError)
           return res.writeHead(403).end(JSON.stringify({ error: 'Slot unauthorized or revoked.' }))
