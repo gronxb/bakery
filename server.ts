@@ -85,18 +85,40 @@ const server = createServer(async (req, res) => {
     const params = Object.fromEntries(url.searchParams)
     const args = { ...params, number: Number(params.number), mode: params.mode }
     const result = forViewer(await execute(action, args, args.mode))
-    res.end(JSON.stringify(result && action === 'repos' ? { ...result, initial: process.argv[2] } : result))
+    res.end(
+      JSON.stringify(
+        result && action === 'repos' ? { ...result, initial: process.argv[2] || process.env.BAKERY_INITIAL_REPO } : result,
+      ),
+    )
   } catch (e) {
     res.writeHead(400).end(JSON.stringify({ error: e.message }))
   }
 })
-server.listen(4387, '127.0.0.1', () => {
-  console.log('Bakery Preview listening on ' + host)
-  const executable = windows ? 'windows/Bakery.exe' : 'Bakery.app/Contents/MacOS/Bakery'
-  const app = spawn('dist/standalone/' + executable, [], { stdio: 'inherit' })
-  app.on('exit', (code) => {
+const bundled = import.meta.url.endsWith('/Resources/Companion/server.ts')
+if (bundled) {
+  process.stdout.on('error', () => {})
+  server.on('error', () => {
     closeAuth()
-    server.close()
-    process.exitCode = code
+    process.exit(1)
   })
-})
+  const parent = process.ppid
+  setInterval(() => {
+    if (process.ppid !== parent || parent === 1) {
+      closeAuth()
+      server.close()
+      process.exit(0)
+    }
+  }, 500)
+  server.listen(4387, '127.0.0.1', () => process.stdout.write('R'))
+} else {
+  server.listen(4387, '127.0.0.1', () => {
+    console.log('Bakery Preview listening on ' + host)
+    const executable = windows ? 'windows/Bakery.exe' : 'Bakery.app/Contents/MacOS/Bakery'
+    const app = spawn('dist/standalone/' + executable, [], { stdio: 'inherit' })
+    app.on('exit', (code) => {
+      closeAuth()
+      server.close()
+      process.exitCode = code
+    })
+  })
+}

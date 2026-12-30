@@ -120,7 +120,7 @@ export async function worker(options: {
   const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js')
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js')
   const server = new McpServer(
-    { name: 'bakery-worker', version: '0.1.2' },
+    { name: 'bakery-worker', version: '0.1.3' },
     {
       instructions:
         'Remote Bakery worker connected to a designated coordinator. Reuse the same requestId UUID on retries. Pass stopped: true only after stopping work. Never attempt to merge or push the default branch.',

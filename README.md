@@ -4,11 +4,11 @@
 
 # Bakery App
 
-**Agent-first project management for GitHub.**
+**Agent-first project management and direct-to-main orchestration for GitHub.**
 
-Coordinate many agents from one thread. Finish open PRs and run independent issues in parallel.
+Coordinate heterogeneous workers (macOS, Windows, and ephemeral cloud Linux VMs) from one coordinator. Triage issues, verify exact commits in parallel, and land linear batches directly onto `main`.
 
-[Get started](#get-started) · [Run a swarm](#run-a-swarm) · [Agent queue](#agent-queue) · [MCP](#mcp) · [Sync](#what-syncs)
+[Get started](#get-started) · [Direct-to-main fleet](#direct-to-main-batched-fleet) · [Run a swarm](#run-a-swarm) · [Agent queue & Fleet UI](#agent-queue) · [MCP](#mcp) · [Sync](#what-syncs)
 
 <p>
   <img src="docs/images/mac.png" width="73%" alt="Bakery on Mac showing the open issues in bake-native">
@@ -17,11 +17,11 @@ Coordinate many agents from one thread. Finish open PRs and run independent issu
 
 </div>
 
-Bakery helps a team of agents decide **what can start, what must wait, and what has actually landed**. Open any repository on macOS, Windows or iOS. GitHub Issues and native sub-issues are the source of truth. The desktop agent queue and the stdio MCP server use the same TypeScript planner.
+Bakery helps a fleet of independent agents decide **what can start, what must wait, what needs verification, and what has actually landed**. Open any repository on macOS, Windows or iOS. GitHub Issues and native sub-issues own identity, scope and shared state. The native desktop UI, CLI, and portable stdio MCP server share the exact same TypeScript domain.
 
-Imagine three issues touching `src/editor`, `src/editor/menu.ts` and `docs`. The editor and docs can run together. The menu waits for the editor. A green PR still needs review, integration and verification on the default branch.
+Imagine three issues touching `src/editor`, `src/editor/menu.ts` and `docs`. The editor and docs run in parallel while the menu waits for the editor. Completed changes batch into linear commit stacks (up to 3 normal changes, or 1 isolated `core` change), verify across `review`, `linux`, `macos` and `windows` on the exact candidate SHA, automatically bisect on failure, and advance `main` through a single `--force-with-lease` writer with zero merge commits.
 
-> **Preview** · Browsing and planning work with read-only GitHub access. Issue editor drafts stay on the device. The desktop agent queue can publish a confirmed priority label change to one explicitly configured repository. Signed-in users can also change open leaf sub-issue statuses in `gronxb/bake-native`. Selecting **Done** closes the issue. Bakery never starts paid workers, approves PRs or merges changes.
+> **Safety boundary** · Browsing and planning work with read-only GitHub access. Issue editor drafts stay in local SQLite. Paid dispatch, label mutations, and direct-to-main publishing are strictly opt-in and require explicit coordinator authority (`BAKERY_COORDINATOR`, `BAKERY_FLEET_FILE`, `BAKERY_WRITER_REPO`). Remote workers never hold merge authority or GitHub App keys.
 
 ## The workspace
 
@@ -30,6 +30,7 @@ Imagine three issues touching `src/editor`, `src/editor/menu.ts` and `docs`. The
 | Open | Backlog and Todo |
 | Active | In Progress, Blocked and Review |
 | Closed | Done, regardless of labels |
+| Agent queue → Next / Fleet | Default-branch CI, speculative direct-to-main batches, 4-gate status, throughput bottlenecks, enrolled compute slots, and open PRs |
 
 Each top-level issue appears once. Search includes children and matches issue numbers, titles, labels and assignees. Open an issue to read Markdown, checklists, code, tables, recent comments and up to 100 direct children.
 
@@ -39,9 +40,13 @@ Signed-in desktop users can inspect up to 20 closing PR references, review decis
 
 ## Get started
 
-**Already have Bakery App?** Choose **Settings → Skills, MCP & CLI → Install CLI** on desktop. Add `~/.local/bin` (Windows `%USERPROFILE%\.local\bin`) to your PATH if needed. Run `bakery --help`. The installer preserves an existing command at that location.
+### Download a release
 
-For a separate terminal installation, get the package and SHA-256 checksum from [GitHub Releases](https://github.com/gronxb/bakery/releases/latest). See [CLI setup](cli/README.md) for installation and sign-in.
+Get the signed macOS desktop app (`Bakery-App-0.1.3-macos-arm64.zip`) or standalone CLI tarball (`gronxb-bakery-0.1.3.tgz`) with SHA-256 checksums from [GitHub Releases](https://github.com/gronxb/bakery/releases/latest).
+
+**Already have Bakery App?** Choose **Settings → Skills, MCP & CLI → Install CLI** on desktop. Add `~/.local/bin` (Windows `%USERPROFILE%\.local\bin`) to your `PATH` if needed. Run `bakery --help`. The installer preserves an existing command at that location.
+
+See [CLI setup](cli/README.md) for standalone terminal installation on macOS, Windows, and Linux.
 
 ### Build from source
 
@@ -69,7 +74,7 @@ pnpm run build:windows
 pnpm start
 ```
 
-The Windows UI bundle builds and the device login logic has mock coverage. Native packaging, Credential Manager and launch still need verification on Windows. BakeNative’s prebuilt executable keeps its host icon. The custom ICO is for installer and Cargo source builds.
+Remote Windows workers only need Node.js 24, pnpm and `node cli/main.ts worker` (no desktop build or local keyring required).
 
 ### Opening a repository
 
@@ -83,28 +88,86 @@ pnpm run build:ios
 
 Install `dist/standalone/ios-simulator/Bakery.app` on an Apple silicon iOS Simulator. The iPhone app connects directly to GitHub. It works independently of the Mac companion.
 
-## GitHub sign-in
+## Direct-to-main batched fleet
+
+Bakery supports a PR-free linear landing pipeline designed so **adding compute directly increases verified landings per day**:
+
+```text
+          Designated Coordinator (bakery host · single writer bakery integrate)
+                                       │
+        ┌──────────────────────────────┼──────────────────────────────┐
+        ▼                              ▼                              ▼
+  Persistent Tailscale peers     Ephemeral cloud Linux VMs      Local coordinator slots
+  (Windows / Mac · device ID)    (SSH -R / HTTPS · token)       (127.0.0.1 · token)
+        └────────────── Unified bakery_work pull loop ────────────────┘
+                                       │
+         Finish-First: front-batch verify → speculative verify → new builds (WIP cap)
+                                       │
+                                       ▼
+          Batched Speculative Merge Queue (≤3 normal · core alone · parallel bisect)
+                       review · linux · macos · windows (Exact SHA)
+                                       │
+                                       ▼
+                        main (--force-with-lease · 0 merge commits)
+```
+
+### How it scales
+
+- **Batches of ≤3, core isolated**: Independent normal candidates stack linearly (up to `maxBatchSize`, default `3`) and verify together across `review`, `linux`, `macos` and `windows`. Candidates touching `corePaths` or exclusive `devices` run alone (`1`). When the queue is quiet, the first candidate starts immediately without waiting to fill a batch.
+- **Speculative parallel stacking**: The writer stages up to `pipelineDepth` (default `3`, up to `12`) batches ahead of `main` so extra compute verifies multiple batches simultaneously.
+- **Automatic parallel bisection & interaction quarantine**: A failing front batch splits in half (`left` and `right`) directly on live `main` in parallel. Passing halves land immediately while only the faulty change is isolated as `blocked`. If two changes pass individually on `main` but fail together, the second is quarantined as `interaction_conflict` without ever landing an untested combination. Merge conflicts and invalidated issues block individually without head-of-line stalling clean work.
+- **Unified finish-first pull loop (`bakery_work`)**: Every worker runs `bakery worker` (zero SQLite, keyring or GitHub App key imports) and calls `bakery_work({ requestId })`. The coordinator assigns the front-of-queue verification gate first, then deeper speculative checks, then independent builds subject to `maxPendingCandidates` WIP backpressure.
+- **Dual authentication & fork-safe ephemeral VMs**:
+  - Persistent Tailscale machines authenticate by `tailscale whois` `Node.StableID` (`--device`) and/or a per-slot bearer token.
+  - Ephemeral/forked cloud Linux VMs authenticate with SHA-256 hashed per-slot bearer tokens (`Authorization: Bearer`, `timingSafeEqual`) over `https://` (`--public-host`), `ssh -R 127.0.0.1:4388:127.0.0.1:4388`, or ephemeral Tailscale. Tokens are injected at runtime (`BAKERY_WORKER_SLOT` / `BAKERY_WORKER_TOKEN` or `--token-file`) and never baked into disk snapshots.
+  - Plain HTTP to non-loopback, non-Tailscale hosts is rejected. Remote workers can never call `integrate`, `slot *`, or operator `candidate withdraw`.
+- **Stopped / destroyed VM recovery**: Expiry alone never steals work. After confirming a VM or worker stopped, run `bakery slot revoke OWNER/REPO SLOT --release-stopped` (or `bakery slot release OWNER/REPO SLOT --stopped`), and `bakery candidate withdraw OWNER/REPO CANDIDATE_ID --stopped` if a destroyed builder's candidate later becomes blocked.
+
+### Coordinator & worker commands
+
+```sh
+# On the designated coordinator host
+bakery host owner/repo --port 4388 --bind both --public-host coordinator.example
+bakery slot enroll owner/repo win-1 --cap build --cap windows --cap review --device <tailscale-stable-id> --no-token
+bakery slot enroll owner/repo linux-1 --cap build --cap linux --cap review
+bakery slot list owner/repo
+bakery status owner/repo
+
+# Single designated merge writer (never run two writers for one repository)
+BAKERY_WRITER_REPO=owner/repo bakery integrate owner/repo --watch
+
+# On any remote worker (macOS, Windows, or cloud Linux VM)
+bakery worker --url http://<tailscale-ip>:4388/worker --slot win-1@<uuid>
+BAKERY_WORKER_SLOT=linux-1@<uuid> BAKERY_WORKER_TOKEN=<token> bakery worker --url https://coordinator.example/worker
+```
+
+See [docs/operations.md](docs/operations.md) for the complete fleet runbook, `BAKERY_FLEET_FILE` schema, and unattended GitHub App `"directLanding": true` configuration.
+
+## GitHub sign-in & unattended GitHub App auth
 
 <img src="docs/images/welcome.png" width="840" alt="Bakery desktop sign-in with an illustrated bakery storefront">
 
-All three platforms use the same [GitHub App device flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#using-the-device-flow-to-generate-a-user-access-token). A build without a Client ID opens in public mode. Public mode uses GitHub Search and supports repositories with up to 1,000 issues, subject to anonymous rate limits.
+All three native apps use the same [GitHub App device flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#using-the-device-flow-to-generate-a-user-access-token). A build without a Client ID opens in public mode.
 
-1. [Register a GitHub App](https://github.com/settings/apps/new). Choose a unique name and use this repository as the homepage. Enable **Device Flow** and disable webhooks. Bakery needs no callback server.
-2. Grant **read-only** repository access to **Issues** and **Metadata**. For desktop delivery checks, also grant read-only **Pull requests**, **Contents**, **Checks** and **Commit statuses**. These permissions cover browsing and planning. Only enable Issues read and write for the optional label workflows below.
-3. Install the app on your account or organization and select the repositories to share. Organization policies may require an administrator to approve the installation.
-4. From the app's General page, copy the public **Client ID**. Put it on one line in the ignored file below, shared by all three builds. Never put a client secret, private key or access token in this file.
+1. [Register a GitHub App](https://github.com/settings/apps/new). Enable **Device Flow** and disable webhooks. Bakery needs no callback server.
+2. Grant **read-only** repository access to **Issues**, **Metadata**, **Pull requests**, **Contents**, **Checks** and **Commit statuses** for browsing and planning. Enable **Issues** read/write for optional priority/stage label updates, and **Contents** read/write only if using the opt-in direct-to-main writer.
+3. Install the app on your account or organization and select the repositories to share.
+4. Put the app's public **Client ID** on one line in `ios/App/GitHubClientID.txt` (ignored by Git). Never put a client secret, private key or access token in this file.
 
 ```sh
 printf '%s\n' 'YOUR_PUBLIC_CLIENT_ID' > ios/App/GitHubClientID.txt
-# Rebuild for iOS after changing the Client ID.
 pnpm run build:ios
 ```
 
-On Windows, save the same file as plain UTF-8 text in your editor.
+5. Tokens stay in Apple Keychain or Windows Credential Manager and auto-refresh once on HTTP 401 under a shared lock without blocking on macOS Keychain dialogs.
 
-5. Restart the desktop companion or reinstall the iOS build. Choose **Sign in with GitHub** on each device. Enter the displayed code at [github.com/login/device](https://github.com/login/device), approve access and return to Bakery. The picker lists repositories accessible to both the user and the app installation.
+For **24/7 unattended coordinator operation** without personal sign-in, configure an owner-only (`0700`/`0600`) directory with `app.pem` and `config.json` referenced by `BAKERY_INSTALLATION_FILE`:
 
-Tokens stay in Apple Keychain or Windows Credential Manager. Sign out in **Settings** to remove the local credential. After a GitHub API 401, Bakery refreshes the device-flow grant under a shared lock and retries the request once. Network failures and rate limits never trigger a write replay. If you signed in with an older build that discarded the refresh token, sign in again once. Revoked grants or expired refresh tokens require a new sign-in. To revoke the app, use [GitHub settings](https://github.com/settings/apps/authorizations).
+```json
+{"appId":1,"installationId":2,"repositoryId":3,"repo":"owner/repo","directLanding":true}
+```
+
+Omit `"directLanding"` for strictly read-only planning. With `"directLanding": true`, general API reads remain read-only while `candidate_submit` mints a short-lived `contents: read` token and `BAKERY_WRITER_REPO` `bakery integrate` mints a short-lived single-repository `contents: write` token.
 
 ## What syncs
 
@@ -112,86 +175,68 @@ Tokens stay in Apple Keychain or Windows Credential Manager. Sign out in **Setti
 | --- | --- |
 | Published issues, state, labels and relationships | GitHub. Each device downloads its own copy. |
 | Previously opened details and lists | Local SQLite, available offline after the first successful load. |
-| Pending edits | Local SQLite on the editing device. The desktop app and its local MCP server share a database. |
-| Sign-in | Local OS credential store. Each device authorizes separately. |
+| Pending edits | Local SQLite on the editing device. Desktop and local MCP share a database. |
+| Coordination ledger, batches & enrolled slots | Local `coordination.sqlite` on the one designated coordinator (`0700`). Only SHA-256 token hashes are stored. |
+| Sign-in | Local OS credential store (or owner-only GitHub App key on the coordinator). |
 
-Bakery reads SQLite first. Signed-in issue lists fetch changes since the last GitHub update, overlapping one second. Desktop commits changed rows atomically. iOS merges the delta into its local snapshot. A full refresh every six hours of use reconciles deletions and transfers. Claims and PR checks always require live evidence. Opening a view refreshes snapshots older than one minute. The selected repository refreshes on foreground and every five minutes while active. Refresh manually for a fresh list. If a remote revision changes under a pending edit, Bakery shows both versions. Discarding the draft restores the GitHub value.
-
-Signed-in caches are partitioned by GitHub account ID. Signing out leaves the local cache and drafts on disk. The database has no application-level encryption. Keep devices protected, especially when working with private repositories.
+Bakery reads SQLite first and refreshes deltas incrementally. Claims, verification gates and landing decisions always require live evidence.
 
 ## Run a swarm
 
-After [installation](#get-started), run the following from the checkout. On macOS, run `pnpm run build:auth` first if you skipped the desktop build. Use a current Node.js 24 release with native TypeScript support.
+After [installation](#get-started), configure MCP and skills on the coordinator or worker:
 
 ```sh
 pnpm mcp:setup
 ```
 
-On desktop, open **Settings → Skills, MCP & CLI**. Choose a row, then select **Codex**, **Claude Code**, **Antigravity**, or all available clients. Checkmarks indicate existing registrations.
+On desktop, open **Settings → Skills, MCP & CLI**. Choose **Codex**, **Claude Code**, **Antigravity**, or all available clients:
 
-- **Bakery MCP server → Set up** registers the local stdio server through the selected client's CLI. For another client, copy the MCP config or use the output above.
-- **Bakery skill → Add** links the bundled `bakery-swarm` skill for that client. Keep the app or checkout in place.
+- **Bakery MCP server → Set up** registers the local stdio server through the client's CLI.
+- **Bakery skill → Add** installs both bundled skills — **[bakery-triage](skills/bakery-triage/SKILL.md)** and **[bakery-swarm](skills/bakery-swarm/SKILL.md)** — without overwriting conflicting skills.
 
-Start a new session and check for `bakery_swarm`. Sign in on desktop for private repositories. Registration alone grants no scheduling or GitHub write privileges.
+### Workflow order
+
+1. **Triage & decompose (`bakery-triage`)**: Classify open issues, deduplicate against open PRs and closed work, split large trackers into independent leaf sub-issues, and attach a machine-readable scope block + `bakery:ready`:
+   ````markdown
+   ```bakery
+   {"paths":["src/Editor.tsx"],"devices":[],"dependsOn":[42]}
+   ```
+   ````
+2. **Execute & land (`bakery-swarm`)**:
+   - In **Direct-to-main fleet mode**, workers loop on `bakery_work` → `bakery_candidate_submit` / `bakery_candidate_report` while `bakery integrate --watch` batches, bisects and lands verified commits directly onto `main`.
+   - In **PR mode**, workers use `bakery_accept` → `bakery_submit` → `bakery_report_check` → `bakery_verify_main` under one lead calling `bakery_orchestrate`.
 
 ### Bakery CLI
 
-The TypeScript CLI uses [Optique](https://github.com/dahlia/optique) and Node.js 24. All commands use the same GitHub session and domain as the app. Inspection commands print JSON. Only the MCP protocol uses stdout in server mode.
+The TypeScript CLI uses [Optique](https://github.com/dahlia/optique) and Node.js 24. Inspection commands print JSON; MCP mode uses stdout strictly for JSON-RPC.
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm run build:cli
-export PATH="$PWD/dist:$PATH"
 bakery --help
 bakery next owner/repo
 bakery swarm owner/repo --limit 4
+bakery status owner/repo
 bakery gate owner/repo 42
+bakery train owner/repo --if-approved 42 --if-approved 43
+bakery host owner/repo --port 4388 --bind both
+bakery worker --url http://127.0.0.1:4388/worker --slot worker-1@<uuid>
+bakery slot enroll|list|revoke|release ...
+bakery candidate withdraw owner/repo <candidate-id> --stopped
+bakery integrate owner/repo --watch
 bakery mcp
 ```
 
-On Windows use `node cli/main.ts` in place of `bakery`. Run `pnpm mcp:setup` for the local client configuration. Start the desktop app once and sign in before querying private repositories.
-
-For BakeNative, `bakery train gronxb/bake-native --if-approved 42 --if-approved 43` simulates independent approval of two open PRs. It reads fresh GitHub evidence and returns proposed batches, excluded PRs and each deferral reason. This preview never grants approval or merges. A label alone cannot prove who approved which commit.
-
-Use [bakery-triage](skills/bakery-triage/SKILL.md) to review a backlog before running a swarm. It identifies existing PRs, proposes native sub-issues and keeps acceptance checks in the issue body. It works with any agent that can read Bakery MCP. Try “Triage this tracker, reuse existing issues and show the first independent wave without publishing.”
-
-```sh
-npx skills add gronxb/bakery --skill bakery-triage
-```
-
-For manual setup, install [bakery-swarm](skills/bakery-swarm/SKILL.md) alongside [pstack swarm](https://github.com/cursor/plugins/blob/main/pstack/skills/swarm/SKILL.md). For Codex on macOS, link the skill once from the checkout.
-
-```sh
-mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
-ln -s "$PWD/skills/bakery-swarm" "${CODEX_HOME:-$HOME/.codex}/skills/bakery-swarm"
-```
-
-Other clients can copy the entire skill directory into their skills folder. Start a fresh session in the target project and try this prompt.
-
-> swarm — inspect this repository with Bakery. Use up to four read-only workers. Report the first blocker on main, independent issues and the next PR to review.
-
-1. **Frame.** Fetch live issues, default-branch checks and PRs. Stale data produces no briefs.
-2. **Fan out.** The orchestrator selects workers. Observer machines get read-only briefs. A writer needs a successful claim on the coordinator.
-3. **Aggregate.** Compare evidence against the exact PR head and base. Recheck changed commits. Keep one integration writer and pause integration on unhealthy main.
-4. **Report.** Show the owner, verdict, tested commits and next action for each item.
+On Windows use `node cli/main.ts` in place of `bakery`.
 
 ## Agent queue
 
-Open **Agent queue → Next** to see default-branch checks, the first PRs to inspect and independent issues. **Pull requests** includes drafts, unlinked work and PRs targeting other branches. Inspect the named checks on GitHub. A failed gate can mean a train is waiting, and passing checks alone never authorize merging.
+Open **Agent queue → Next** for default-branch CI, direct merge queue overview, active team workers, open PRs, and prioritized issue tracks.
 
-**Plan** previews the same scheduling logic as `bakery_swarm`. Pick a slot count. One lead should assign each read-only inspection once per head and target SHA, then reconcile before the next wave. Only a designated coordinator can reserve writes. **Issues** shows owners, workflow labels and reasons for waiting. Linked PRs hold their issues and overlapping scopes during planning, claim and renewal.
+Open **Agent queue → Fleet** on the coordinator to inspect:
+- **Direct-to-main throughput & bottleneck**: landed commits, landed batches, average batch size, bisections, queued/blocked counts, per-gate (`review`, `linux`, `macos`, `windows`) waiting/active/slot counts, and the current bottleneck recommendation.
+- **Speculative batches**: ordered chain from `main` with `Front` / `Spec #N` / `Bisect` / `Ready to land` / `Landing` / `Stale · restage` labels, `core` badges, 4-gate status pills (`✓`, `•`, `✕`, expired `!` + `Confirm stop`), and failure evidence.
+- **Direct candidates & compute fleet slots**: queued/blocked/landed candidates (clickable to open issue details) and all enrolled slots with capabilities, auth mode (`device`, `token`, `device+token`), active assignments, and `Confirm stop` warnings for stale or revoked busy slots.
 
-GitHub owns each issue's status. Use the chevron beside a parent to expand native sub-issues and see their GitHub statuses inline. Only top-level issues count toward the sidebar totals. Search lists matches individually, and the parent’s detail view includes linked sub-issues from other repositories. Only leaf issues can be reserved. **Not planned** and **Duplicate** closures do not count as completed work. Unassigned legacy issues without a declared scope do not reserve the whole repository. Open PRs hold matching paths even without a closing reference.
-
-Any repository works without configuration. To propose work, set the native status to **Todo** when available, add `bakery:ready` to an unassigned leaf issue and include one scope block in its body.
-
-````markdown
-```bakery
-{"paths":["src/Editor.tsx"],"devices":[],"dependsOn":[42]}
-```
-````
-
-Use literal repository-relative files or directories. Shared paths and named devices serialize work. Issue #42 must be closed and marked `bakery:verified`. Use an empty array for no dependencies. Before a claim, Bakery checks live scope, ownership, native blockers and linked PR history again.
+**Plan** previews the same scheduling logic as `bakery_swarm`. **Issues** supports dragging priority flags (P0–P4 / None) to publish confirmed priority updates on an opt-in repository (`data/priority-repo`).
 
 | GitHub label | Meaning |
 | --- | --- |
@@ -201,78 +246,41 @@ Use literal repository-relative files or directories. Shared paths and named dev
 | `bakery:verify` · `bakery:verified` | Awaiting or finished verification on the default branch |
 | `bakery:assign:verification` | Request a capability. The orchestrator chooses the worker. |
 
-Keep one workflow stage per issue. Conflicting stages, missing scopes and unresolved dependencies appear under **On hold**. Publishing a label never launches a worker.
-
-### Change a priority from the desktop
-
-To opt in, put a single `owner/repo` on one line in `data/priority-repo` in the checkout, restart the companion and sign in. This file stays out of Git. Restrict the GitHub App installation to the intended repository and grant Issues read and write.
-
-In **Agent queue → Issues**, drag an issue’s priority flag onto P0–P4 or None, or click the flag and then the target. Review the repository, issue and change in the system dialog. Only confirmation writes to GitHub. A missing priority label is created when needed. The planner reads the new priority on refresh. Offline snapshots cannot publish.
-
-GitHub adds and removes individual labels in separate requests. If a change stops halfway, refresh and select which of the two priorities to keep. The queue holds conflicting issues until resolved. Concurrent changes from another machine may require reconciliation. Local editor and MCP drafts remain separate.
-
 ### One coordinator per repository
 
-Planning is available everywhere. Reservations live in SQLite on one designated machine. Route all writers through that machine. Other devices see published GitHub state and cannot see its local reservations.
-
-1. On that machine, run `pnpm mcp:setup --coordinator`. Keep its local identity file on that machine.
-2. Have a repository administrator create exactly one repository label with the printed `bakery:coordinator:<id>` name. Leave the label unattached.
-3. Set `BAKERY_COORDINATOR=owner/repo` in that MCP server's environment and restart it. Confirm `bakery_next` reports `local-coordinator-only`. Missing, mismatched or multiple markers disable new claims.
-4. Before changing coordinators, stop workers and reconcile outstanding claims. Never clone a coordinator database or identity to run a second writer.
-
-### Run a team from one thread
-
-The lead registers once with `bakery_register` using a unique name, role `verify` and capability `main`. Call `bakery_orchestrate` to reconcile deliveries and prepare the next wave. Use `bakery_swarm` for a non-writing preview. Inspect `bakery_team` for active work. Refill a slot when a worker finishes. Resolve failed checks and outstanding deliveries before opening more work. Each worker needs its own persistent identity. Generate a client configuration on the worker machine, then use the printed JSON in that worker's MCP client.
-
-```sh
-bakery agent builder
-bakery agent reviewer --via my-coordinator
-```
-
-The first example runs on the coordinator. The second uses a preconfigured SSH alias on another trusted computer. SSH must already work non-interactively and find `bakery` and Node on the coordinator. All clients use the same coordinator database and signed-in GitHub account. Agent IDs identify assignments. SSH and host access control who can act. Keep credentials and the coordinator database on the host.
-
-Existing desktop MCP clients can pass a unique `name` to `bakery_register` without generating a separate configuration. Keep one identity per connection. Register each worker with `bakery_register`. Give implementers the capabilities and device names their tasks require. Verifiers can advertise `acceptance`, `regression`, `apple`, `android` or `cross-platform`. A request to take work reserves one matching assignment for 15 minutes. The host orchestrator supplies execution, budget and permissions. Adding workers only helps while independent work remains.
-
-A live coordinator returns `next: complete` when GitHub has zero open issues (including children) and PRs, the default branch passes, and no reservations or outstanding handoffs remain. An empty list of candidates can still mean blocked work. Inspect the [operations guide](docs/operations.md) before deploying a team.
-
-On the BakeNative coordinator, `bakery_accept` reserves one task and starts it. Workers accept their own assignments. Bakery publishes `bakery:ready` → `bakery:running` → `bakery:review` → `bakery:verified` on eligible issues. Only native children can also move through In progress, In review and Done. A verified top-level issue still requires GitHub closure. The lead calls `bakery_orchestrate` again after handoffs and merge events. Each call runs one bounded cycle. It never spawns processes to implement tasks or grants integration rights.
+1. On the designated machine, run `pnpm mcp:setup --coordinator`. Keep its local identity file on that machine.
+2. Create exactly one unattached repository label with the printed `bakery:coordinator:<id>` name.
+3. Set `BAKERY_COORDINATOR=owner/repo` and confirm `bakery next owner/repo` reports `local-coordinator-only`.
+4. Before changing coordinators, stop workers and reconcile outstanding claims. Never run two merge writers for one repository.
 
 ## MCP
 
-| Tool | Use |
-| --- | --- |
-| `bakery_swarm` · `bakery_next` | Get a bounded set of briefs or inspect candidates, owners and waits. |
-| `bakery_orchestrate` | Reconcile exact deliveries on the designated coordinator and return next steps. Can publish GitHub changes. |
-| `bakery_accept` | Reserve and start one assignment as the connected worker. Retry using the original request ID. |
-| `bakery_team` · `bakery_register` · `bakery_take` | Inspect the roster, register a worker, or reserve one matching assignment. |
-| `bakery_start` · `bakery_submit` · `bakery_refresh_handoff` | Start an issue, hand off an explicitly linked PR, or refresh a changed head as the original owner. |
-| `bakery_report_check` · `bakery_verify_main` | Report one independent check or reconcile verified delivery. On eligible BakeNative sub-issues these lifecycle calls can update GitHub status through completion. |
-| `bakery_wait` | Wait up to 25 seconds for coordinator changes using a `bakery_team` cursor. Refresh live GitHub state before acting. |
-| `bakery_recover` | Recover a stopped assignment after a lost response with its original request ID and worker identity. |
-| `bakery_gate` | Inspect reviews, checks and delivery evidence for a PR. No merge authority. |
-| `bakery_claim_pull` · `bakery_finish_pull` | Reserve one inspection on the designated coordinator. Report a blocker or inspection evidence for the exact head and target after the worker stops. This never approves a PR. |
-| `bakery_claim` | Send the issue number, repository, exact scope and revision from the brief, an owner and a new UUID requestId. Retry a lost initial response with the same inputs. |
-| `bakery_renew` · `bakery_release` | Renew before 15 minutes and keep the new fence. Release only after confirming the worker stopped. Expiry alone never frees a scope. |
-| `bakery_labels` · `bakery_assign` | Preview missing workflow labels or a capability request. |
-
-Label creation and assignment each require explicit `apply: true`, sign-in, GitHub App Issues write access and the matching server variable (`BAKERY_LABEL_REPO` or `BAKERY_ASSIGN_REPO`) set to the exact repository. Leave both unset for read-only operation.
-
-### Issues and local drafts
+### Direct-to-main fleet & worker tools
 
 | Tool | Use |
 | --- | --- |
-| `bakery_search` | List roots or search all issues by query and optional group. |
-| `bakery_get` | Read an issue, children, recent evidence and available delivery checks. |
-| `bakery_get_priority` | Read priority and revision. |
-| `bakery_update` | Stage a local title or priority change. |
-| `bakery_set_priority` | Stage a local P0–P4 priority, or clear it with null. |
+| `bakery_work` | Unified pull-loop step: assigns front-of-queue verification first, then speculative verification, then independent builds with WIP backpressure. |
+| `bakery_candidate_status` | Inspect active speculative batches, stale checks, queued/blocked candidates, and throughput/bottleneck metrics. |
+| `bakery_candidate_submit` | Hand off one linear, scoped commit built on an ancestor of the target branch (no PR). |
+| `bakery_candidate_take` · `bakery_candidate_report` · `bakery_candidate_recover` | Reserve an exact-commit verification gate (`ref`, `parent`, `head`, `issues`, `scope`), report nonzero evidence, or release a lost check after stopping. |
+| `bakery_candidate_withdraw` | Withdraw your own unmerged candidate after all active checks stop. |
 
-Reads accept `refresh: true` to wait for GitHub. For edits, first call `bakery_get`, then pass `repo`, `number`, the returned `version` (or initial `revision`) and a `patch` such as `{"priority":"P1"}`. Stale versions are rejected. Reload to see edits from another process.
+### Planning, PR workflow & local drafts
+
+| Tool | Use |
+| --- | --- |
+| `bakery_swarm` · `bakery_next` | Get a bounded set of briefs or inspect live candidates, fleet state, owners and waits. |
+| `bakery_orchestrate` | Reconcile exact deliveries on the designated coordinator and return next steps. |
+| `bakery_accept` · `bakery_take` · `bakery_register` · `bakery_team` | Register a worker, inspect the roster, or reserve/start an assignment. |
+| `bakery_start` · `bakery_submit` · `bakery_refresh_handoff` | Start an issue, hand off a linked PR, or refresh a changed head. |
+| `bakery_report_check` · `bakery_verify_main` · `bakery_wait` · `bakery_recover` | Report PR verification slices, reconcile verified delivery, wait on coordinator changes, or recover a stopped reservation. |
+| `bakery_gate` · `bakery_claim_pull` · `bakery_finish_pull` | Inspect a PR gate and reserve/finish read-only PR inspections. |
+| `bakery_claim` · `bakery_renew` · `bakery_release` | Manage fenced issue reservations (15-minute lease; expiry alone never frees a scope). |
+| `bakery_labels` · `bakery_assign` | Preview or apply (`apply: true` + `BAKERY_LABEL_REPO`/`BAKERY_ASSIGN_REPO`) workflow labels. |
+| `bakery_search` · `bakery_get` · `bakery_get_priority` · `bakery_update` · `bakery_set_priority` | Search issues/sub-issues and stage local SQLite drafts. |
 
 ## Build notes
 
-The macOS preview is ad hoc signed. Both desktop builds need the local companion launched by `pnpm start`. Its loopback API on port 4387 rejects browser origins but trusts local processes with the app header. Run it on a trusted single-user computer. The iOS build targets a simulator.
+Desktop builds use [BakeNative](https://github.com/gronxb/bake-native) 0.15.0 with native overlay title bars and Tailwind CSS v4 via PostCSS. Release macOS builds (`Bakery App.app`) bundle the native GPUI/Hermes app, local Node 24 companion, and `BakeryAuth` helper signed with an Apple Development certificate (not notarized for third-party Gatekeeper distribution). Both desktop builds use the loopback API on port `4387` which rejects browser origins and requires the app header.
 
-The TSX views use Tailwind CSS v4 via PostCSS. BakeNative compiles the utilities during each build. Add complete class names in `src/*.tsx` and shared tokens in [src/styles.css](src/styles.css). The native theme uses a 4 px spacing unit and skips browser Preflight. Markdown selection, animations and shared component states keep their native CSS rules.
-
-The GitHub and Claude marks come from [Simple Icons](https://simpleicons.org/). Codex and Antigravity use [Lobe Icons](https://github.com/lobehub/lobe-icons) under the [MIT license](licenses/LobeHub-MIT.txt). The host uses [BakeNative](https://github.com/gronxb/bake-native). The iOS starter is adapted from create-bake-app 0.13.0 under [Apache-2.0](licenses/BakeNative-Apache-2.0.txt). Preserve generated third-party notices when redistributing builds, including Geist, Geist Mono, Hermes, React and marked. The Node companion uses the official MCP SDK, Zod and @napi-rs/keyring (MIT) on Windows. Lightning CSS is a build dependency.
+The GitHub and Claude marks come from [Simple Icons](https://simpleicons.org/). Codex and Antigravity use [Lobe Icons](https://github.com/lobehub/lobe-icons) under the [MIT license](licenses/LobeHub-MIT.txt). The iOS starter is adapted from create-bake-app under [Apache-2.0](licenses/BakeNative-Apache-2.0.txt). Preserve generated third-party notices when redistributing builds, including Geist, Geist Mono, Hermes, React and marked. The Node companion uses the official MCP SDK, `@octokit/auth-app`, `@optique/core`, Zod and `@napi-rs/keyring` (MIT) on Windows.

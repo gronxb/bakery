@@ -3,6 +3,8 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
 const local = (path) => fileURLToPath(new URL(path, import.meta.url))
+const bundled = import.meta.url.endsWith('/Resources/Companion/auth.ts')
+const authHelper = local(bundled ? '../../Helpers/BakeryAuth' : './dist/BakeryAuth')
 const config = process.env.BAKERY_CLIENT_ID_FILE || local('./ios/App/GitHubClientID.txt')
 const file = process.env.BAKERY_INSTALLATION_FILE
 const machine = file === undefined ? null : (await import('./installation.ts')).installation(file)
@@ -20,7 +22,7 @@ if (!machine && process.platform === 'win32') {
 let helper
 const queue = []
 function start() {
-  helper = spawn(local('./dist/BakeryAuth'), [config], {
+  helper = spawn(authHelper, [config], {
     stdio: ['pipe', 'pipe', 'inherit'],
   })
   createInterface({ input: helper.stdout }).on('line', (line) => {
