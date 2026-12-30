@@ -59,6 +59,7 @@ function parseFlags(argv: string[]) {
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
+    if (arg === '--') continue
     if (arg === '--dir' && argv[i + 1]) out.directory = resolve(argv[++i])
     else if (arg === '--branch' && argv[i + 1]) out.branch = argv[++i]
     else if (arg === '--pool' && argv[i + 1]) out.pool = resolve(argv[++i])
