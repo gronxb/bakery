@@ -578,4 +578,129 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   const blockedCard = blockedLoopCols.needsYou.find((c) => c.key.startsWith('need-batch-'))
   assert.ok(blockedCard)
   assert.equal(blockedCard?.gates?.length, 4)
+
+  // Structured session-interruption recovery state on board & swarm frame:
+  // surfaces last confirmed main + primary blocker, active vs expired work (never force-reclaiming),
+  // unlanded candidates, and explicit stop vs external approval separation.
+  assert.equal(board.recovery.main.sha, 'base')
+  assert.equal(board.recovery.main.primaryBlocker, null)
+  assert.equal(board.recovery.work.activeVerifications.length, 2)
+  assert.equal(board.recovery.work.expiredOrStopRequired.length, 0)
+  assert.equal(board.recovery.candidates.batches.length, 1)
+  assert.equal(board.recovery.waiting.status, 'active_work')
+  assert.equal(preBisectBoard.recovery.work.activeReservations.length, 1)
+  assert.equal(preBisectBoard.recovery.work.activeReservations[0].number, 3)
+
+  // When main CI fails and a queue: repair PR exists, recovery.main.primaryBlocker exposes failing checks & repair PR.
+  const repairPull = {
+    number: 1653,
+    title: 'fix(desktop): restore main CI',
+    url: 'https://github.com/org/repo/pull/1653',
+    author: 'author',
+    draft: false,
+    head: 'ad4908a194',
+    base: 'aa61ba799',
+    target: 'main',
+    source: 'fix/main-ci',
+    labels: ['queue: repair'],
+    issues: [1652],
+    ci: 'FAILURE',
+    review: 'UNKNOWN',
+    failedChecks: ['CI gate'],
+    dependsOn: [],
+    overlaps: [],
+    waitingHours: 0,
+    blocker: false,
+    nextAction: 'Request independent queue approval',
+  }
+  const redMainDelivery = {
+    branch: 'main',
+    main: {
+      sha: 'aa61ba799',
+      state: 'failed',
+      count: 1,
+      problems: [
+        { kind: 'check_run' as const, name: 'native_host_contract', result: 'failure', url: 'https://ci/job/1', id: 1 },
+      ],
+    },
+    pulls: [repairPull],
+    truncated: false,
+  }
+  const redDirect = {
+    ...direct,
+    batches: [{ ...direct.batches[0], checks: [] }],
+  }
+  const redBoard = dashboard(repo, authority, redMainDelivery, rowsFull, [], 4, [], emptyTeam, [], redDirect)
+  assert.equal(redBoard.recovery.main.primaryBlocker?.sha, 'aa61ba799')
+  assert.equal(redBoard.recovery.main.primaryBlocker?.failingChecks[0].url, 'https://ci/job/1')
+  assert.equal(redBoard.recovery.main.primaryBlocker?.repairPulls[0].number, 1653)
+  assert.equal(redBoard.recovery.waiting.status, 'main_ci_blocked')
+  assert.equal(redBoard.recovery.waiting.externalApprovalCount, 1)
+  assert.equal(redBoard.recovery.waiting.explicitStopCount, 0)
+  assert.equal(redBoard.recovery.candidates.batches[0].staleToMain, true)
+  assert.ok(redBoard.recovery.nextPermittedActions.some((a) => a.action === 'restore_main_ci'))
+
+  // Expired leases surface as explicit_stop_required (distinct from external approval waits) and preserve in frame().
+  t.mock.timers.tick(950000)
+  const expiredBoard = dashboard(repo, authority, delivery, rowsFull, jobs.list(), 4, [], emptyTeam, [], buildDirect())
+  assert.equal(expiredBoard.recovery.waiting.status, 'explicit_stop_required')
+  assert.ok(expiredBoard.recovery.waiting.explicitStopCount > 0)
+  assert.ok(expiredBoard.recovery.nextPermittedActions.some((a) => a.action === 'confirm_stop'))
+  const framed = frame(expiredBoard, 4)
+  assert.equal('recovery' in framed && framed.recovery.waiting.status, 'explicit_stop_required')
+
+  // Observer host never reports 'complete' on empty issues; pending main reports 'main_ci_pending'.
+  const zeroTeam = { ...emptyTeam, activeCandidateChecks: 0 }
+  const emptyGreen = { branch: 'main', main: { sha: 'base', state: 'passed', count: 1, problems: [] }, pulls: [], truncated: false }
+  assert.equal(dashboard(repo, 'recommendation-only', emptyGreen, [], [], 4).recovery.waiting.status, 'confirm_with_coordinator')
+  assert.equal(dashboard(repo, authority, emptyGreen, [], [], 4, [], zeroTeam).recovery.waiting.status, 'complete')
+  const emptyPending = { ...emptyGreen, main: { ...emptyGreen.main, state: 'pending' } }
+  assert.equal(dashboard(repo, authority, emptyPending, [], [], 4, [], zeroTeam).recovery.waiting.status, 'main_ci_pending')
+
+  // Truncated snapshot keeps healthy live reservations in activeReservations (does not emit confirm_stop on incomplete evidence).
+  const liveClaim = jobs.claim(rowsFull, 4, 'builder-4@44444444-4444-4444-8444-444444444444', '44444444-4444-4444-8444-444444444444', 'r1', rowsFull[3].scope)
+  const truncatedBoard = dashboard(repo, authority, { ...delivery, truncated: true }, rowsFull, [liveClaim], 4, [], emptyTeam)
+  assert.equal(truncatedBoard.recovery.waiting.status, 'refresh_required')
+  assert.equal(truncatedBoard.recovery.work.activeReservations.length, 1)
+  assert.equal(truncatedBoard.recovery.work.expiredOrStopRequired.length, 0)
+  assert.ok(!truncatedBoard.recovery.nextPermittedActions.some((a) => a.action === 'confirm_stop'))
+
+  // Superseded team_check (head changed on PR) routes to expiredOrStopRequired with reconcile_changed_target.
+  const supersededTeam = {
+    ...emptyTeam,
+    checks: [
+      {
+        number: 1653,
+        check: 'macos-host',
+        head: 'oldhead',
+        base: 'aa61ba799',
+        agent: 'mac-2@uuid',
+        expires: Date.now() + 60000,
+        outcome: 'active' as const,
+      },
+    ],
+  }
+  const supersededBoard = dashboard(repo, authority, redMainDelivery, [], [], 4, [], supersededTeam)
+  assert.equal(supersededBoard.recovery.work.activeVerifications.length, 0)
+  assert.equal(supersededBoard.recovery.work.expiredOrStopRequired[0].kind, 'team_check')
+  assert.equal(supersededBoard.recovery.work.expiredOrStopRequired[0].reason, 'reconcile_changed_target')
+
+  // Speculative batch chained on live batch #1 is NOT staleToMain, and verify_candidate is readOnly: false & skips active gates.
+  const chainedDirect = {
+    ...direct,
+    batches: [
+      { ...direct.batches[0], id: 'b1', parent: 'base', head: 'h1', missing: ['review', 'linux'] as ('review' | 'linux' | 'macos' | 'windows')[], checks: [
+        { id: 'c1', head: 'h1', gate: 'review' as const, agent: 'rev-1', outcome: 'active' as const, expires: Date.now() + 60000, reconcile: false },
+      ] },
+      { ...direct.batches[0], id: 'b2', parent: 'h1', head: 'h2', missing: ['macos'] as ('review' | 'linux' | 'macos' | 'windows')[], checks: [] },
+    ],
+  }
+  const chainedBoard = dashboard(repo, authority, delivery, [], [], 4, [], emptyTeam, [], chainedDirect)
+  assert.equal(chainedBoard.recovery.candidates.batches[0].staleToMain, false)
+  assert.equal(chainedBoard.recovery.candidates.batches[1].staleToMain, false)
+  const verifyAct = chainedBoard.recovery.nextPermittedActions.find((a) => a.action === 'verify_candidate')
+  assert.ok(verifyAct)
+  assert.equal(verifyAct?.readOnly, false)
+  assert.ok(verifyAct?.reason.includes('linux'))
+  assert.ok(!verifyAct?.reason.includes('review'))
 })

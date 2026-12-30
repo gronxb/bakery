@@ -23,14 +23,17 @@ export async function checks(get: Get, root: string, sha: string) {
     get(path + '/check-runs?filter=latest&per_page=100'),
     get(path + '/status?per_page=100'),
   ])
-  const items = (runs.check_runs as Check[]).map((c) => ({
+  const items: { kind: 'check_run' | 'status'; name: string; result: string; url: string; id: number }[] = (
+    runs.check_runs as Check[]
+  ).map((c) => ({
+    kind: 'check_run',
     name: c.name,
     result: c.conclusion || 'pending',
     url: c.html_url,
     id: c.id,
   }))
   for (const s of statuses.statuses)
-    items.push({ name: s.context, result: s.state, url: s.target_url, id: s.id })
+    items.push({ kind: 'status', name: s.context, result: s.state, url: s.target_url, id: s.id })
   const incomplete =
     runs.total_count > runs.check_runs.length || statuses.total_count > statuses.statuses.length
   const problems = items.filter((c) => !['success', 'skipped', 'neutral'].includes(c.result))
@@ -49,6 +52,13 @@ export async function checks(get: Get, root: string, sha: string) {
   return { sha, state, problems, count: items.length, passed: items.filter(c => c.result === 'success').map(c => c.name) } as {sha:string; state:string; problems:typeof problems; count:number; passed?:string[]}
 }
 
+export async function branchTip(get: Get, root: string, branch: string): Promise<string> {
+  const ref = await get(root + '/branches/' + encodeURIComponent(branch))
+  const sha = ref?.commit?.sha
+  if (!sha) throw Error('Target branch missing. Refresh before continuing.')
+  return sha
+}
+
 export type PullSummary = {
   profile?: ReturnType<typeof profile>
   updatedAt?: string
@@ -62,6 +72,7 @@ export type PullSummary = {
   draft: boolean
   head: string
   base: string
+  prBaseSha?: string
   target: string
   source: string | null
   labels: string[]
@@ -175,10 +186,10 @@ export async function openPulls(
       `pullRequests(first:50,states:OPEN${cursor ? ',after:$cursor' : ''}){
       pageInfo{hasNextPage endCursor} nodes{
         number title url author{login} isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository
-        labels(first:100){nodes{name}} reviewDecision ${native ? 'mergeable baseRef{target{oid}}' : ''}
+        labels(first:100){nodes{name}} reviewDecision baseRef{target{oid}} ${native ? 'mergeable' : ''}
         additions deletions updatedAt changedFiles files(first:100){nodes{path} pageInfo{hasNextPage endCursor}}
         closingIssuesReferences(first:50){pageInfo{hasNextPage} nodes{number repository{nameWithOwner}}}
-        commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(last:50){
+        commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(last:100){
           pageInfo{hasPreviousPage}
           nodes{... on CheckRun{name conclusion ${native ? checkFields : ''}} ... on StatusContext{context state ${native ? 'description' : ''}}}
         }}}}}
@@ -236,7 +247,8 @@ export async function openPulls(
         draft: p.isDraft,
         files,
         head: p.headRefOid,
-        base: native ? p.baseRef?.target?.oid : p.baseRefOid,
+        base: p.baseRef?.target?.oid ?? p.baseRefOid,
+        prBaseSha: p.baseRefOid,
         target: p.baseRefName,
         source: p.isCrossRepository ? null : p.headRefName,
         labels: p.labels.nodes.map((l) => l.name),
@@ -268,14 +280,14 @@ export async function openPulls(
 export async function overview(get: Get, repo: string, query?: Parameters<typeof openPulls>[2]) {
   const root = 'repos/' + repo
   const { default_branch: branch } = await get(root)
-  const [base, pulls] = await Promise.all([
-    get(root + '/branches/' + encodeURIComponent(branch)),
+  const [baseSha, pulls] = await Promise.all([
+    branchTip(get, root, branch),
     openPulls(get, repo, query),
   ])
-  const main = await checks(get, root, base.commit.sha)
+  const main = await checks(get, root, baseSha)
   if (query && repo.toLowerCase() === bakeNative) {
-    const current = await get(root + '/branches/' + encodeURIComponent(branch))
-    if (current.commit.sha !== main.sha) throw Error('Default branch moved during sync. Refresh before assigning work.')
+    const currentSha = await branchTip(get, root, branch)
+    if (currentSha !== main.sha) throw Error('Default branch moved during sync. Refresh before assigning work.')
   }
   return { branch, main, truncated: pulls.truncated, pulls: orderPulls(pulls.rows, branch, repo.toLowerCase() === bakeNative ? main.sha : undefined) }
 }
@@ -284,9 +296,10 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
   const root = 'repos/' + repo
   const path = root + '/pulls/' + number
   const [meta, pr]: [{ default_branch: string }, Pull] = await Promise.all([get(root), get(path)])
-  const ref = root + '/branches/' + encodeURIComponent(meta.default_branch)
-  const base = (await get(ref)).commit.sha
-  const target = { branch: pr.base.ref, sha: pr.base.sha }
+  const base = await branchTip(get, root, meta.default_branch)
+  const targetSha =
+    pr.base.ref === meta.default_branch ? base : await branchTip(get, root, pr.base.ref)
+  const target = { branch: pr.base.ref, sha: targetSha, prBaseSha: pr.base.sha }
   const [main, head, reviews] = await Promise.all([
     checks(get, root, base),
     checks(get, root, pr.head.sha),
@@ -320,7 +333,7 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
   let confirmed = false
   if (repo === bakeNative && query && pr.state === 'open' && !pr.head.ref.startsWith('train/')) {
     const { pullRequest } = await query(`pullRequest(number:${number}){commits(last:1){nodes{commit{oid
-      statusCheckRollup{contexts(last:50){pageInfo{hasPreviousPage} nodes{
+      statusCheckRollup{contexts(last:100){pageInfo{hasPreviousPage} nodes{
         ... on CheckRun{name conclusion ${checkFields}} ... on StatusContext{context state description}
       }}}}}}}`)
     const commit = pullRequest?.commits.nodes[0]?.commit
@@ -332,19 +345,43 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
     }
   }
   if (train && train.fast === 'passed') {
-    const gates = head.problems.filter(c => c.name === 'CI gate' && c.result === 'failure')
-    if (!confirmed || head.state !== 'failed' || gates.length !== 1 || review === 'unknown' ||
-      head.problems.some(c => c !== gates[0] && !(c.name === 'merge-keeper/train' && train.previousFailure))) {
-      train = { ...train, fast: 'unknown' }
+    const gates = head.problems.filter(
+      (c) => c.kind === 'check_run' && c.name === 'CI gate' && c.result === 'failure',
+    )
+    const verifiedGateIds = new Set(
+      (train.policyGateRuns ?? [])
+        .map((r) => r.checkRunId)
+        .filter((id): id is number => typeof id === 'number'),
+    )
+    const restGateIds = new Set(gates.map((g) => g.id).filter((id): id is number => typeof id === 'number'))
+    const idsMatch =
+      verifiedGateIds.size === (train.policyGateCount ?? 0) &&
+      verifiedGateIds.size === gates.length &&
+      restGateIds.size === verifiedGateIds.size &&
+      gates.every((g) => typeof g.id === 'number' && verifiedGateIds.has(g.id))
+    const nonGateProblem = head.problems.some(
+      (c) => !gates.includes(c) && !(c.name === 'merge-keeper/train' && train.previousFailure),
+    )
+    if (
+      !confirmed ||
+      head.state !== 'failed' ||
+      gates.length < 1 ||
+      gates.length !== (train.policyGateCount ?? 0) ||
+      !idsMatch ||
+      review === 'unknown' ||
+      nonGateProblem
+    ) {
+      train = { ...train, fast: 'unknown', scope: 'unknown' }
     }
   }
-  const [now, branch] = await Promise.all([get(path), get(ref)])
+  const [now, branchNow] = await Promise.all([get(path), branchTip(get, root, meta.default_branch)])
+  const targetNow =
+    now.base.ref === meta.default_branch ? branchNow : await branchTip(get, root, now.base.ref)
   const stale =
     now.head.sha !== head.sha ||
-    branch.commit.sha !== base ||
+    branchNow !== base ||
     now.base.ref !== pr.base.ref ||
-    now.base.sha !== target.sha ||
-    (target.branch === meta.default_branch && !!target.sha && target.sha !== base) ||
+    targetNow !== target.sha ||
     now.state !== pr.state ||
     now.draft !== pr.draft ||
     now.merged !== pr.merged
@@ -373,15 +410,22 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
                   : review !== 'approved_head'
                     ? 'request_review'
                     : 'verify_integration_on_current_base'
+  const labels = (now.labels ?? []).map((l: { name: string }) => l.name)
+  const checksClassification =
+    train?.fast === 'passed' && !train.previousFailure
+      ? 'checks_passed_awaiting_integration_policy'
+      : head.state
   return {
     number,
     target,
     main,
     head,
     review,
-    next: !stale && now.state === 'open' && now.labels?.some(l => l.name === 'queue: waiting') ? 'parked'
+    checksClassification,
+    repairAuditOnly: labels.includes('queue: repair'),
+    next: !stale && now.state === 'open' && labels.includes('queue: waiting') ? 'parked'
       : train && !stale && main.state === 'passed' && target.branch === meta.default_branch
-      ? trainAction(train, now.labels.map(l => l.name), now.mergeable === true ? 'MERGEABLE' :
+      ? trainAction(train, labels, now.mergeable === true ? 'MERGEABLE' :
         now.mergeable === false ? 'CONFLICTING' : 'UNKNOWN', review.toUpperCase()).toLowerCase().replaceAll(' ', '_')
       : next,
     train,

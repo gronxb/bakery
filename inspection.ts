@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 
-type Revision = { number: number; head: string; base: string }
+type Revision = { number: number; head: string; base: string; target?: string }
 type Outcome = 'released' | 'blocked' | 'inspected'
 type Request = Revision & { owner: string; requestId: string }
 type Finish = {
@@ -21,7 +21,12 @@ export type Inspection = Revision & {
 }
 
 function matches(a: Revision, b?: Revision) {
-  return a.number === b?.number && a.head === b.head && a.base === b.base
+  return (
+    a.number === b?.number &&
+    a.head === b.head &&
+    a.base === b.base &&
+    (!a.target || !b.target || a.target === b.target)
+  )
 }
 
 export function inspections(db: DatabaseSync, repository: string) {
@@ -66,7 +71,15 @@ export function inspections(db: DatabaseSync, repository: string) {
       }
       if (db.prepare('SELECT 1 FROM inspections WHERE repo=? AND request=?').get(repo, requestId))
         throw Error('Spent inspection request. Reconcile before retrying.')
-      const item: Inspection = { number, head, base, owner, expires: Date.now() + 900000, outcome: 'active' }
+      const item: Inspection = {
+        number,
+        head,
+        base,
+        ...(live.target ? { target: live.target } : {}),
+        owner,
+        expires: Date.now() + 900000,
+        outcome: 'active',
+      }
       const fence = randomUUID()
       db.prepare('INSERT INTO inspections (repo,number,request,fence,payload) VALUES (?,?,?,?,?)').run(
         repo,

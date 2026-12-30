@@ -165,6 +165,7 @@ export function frame(board: Dashboard, limit: number, reservationOnly = false) 
     branch,
     main,
     progress: board.progress,
+    recovery: board.recovery,
     approvals:board.approvals,
     awaitingMain: board.team?.awaitingMain ?? [],
     handoffs: pulls.flatMap((p) =>

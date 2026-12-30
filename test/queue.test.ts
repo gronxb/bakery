@@ -316,7 +316,8 @@ test('a stack target advancing during review invalidates the gate even on a stab
   const result = await gate(
     async (path) => {
       if (path.endsWith('/repo')) return { default_branch: 'main' }
-      if (path.includes('/branches/')) return { commit: { sha: 'main' } }
+      if (path.includes('/branches/'))
+        return { commit: { sha: path.endsWith('/branches/main') ? 'main' : target } }
       if (path.includes('/reviews?')) return []
       if (path.includes('/check-runs')) {
         target = 'b'

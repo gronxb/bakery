@@ -19,7 +19,7 @@ import { frame } from './swarm.ts'
 import { database } from './engine.ts'
 import { dataDir } from './paths.ts'
 import { plan, reservations, pullLinks, validClaim, matchesTask, type Claim } from './queue.ts'
-import { checks, overview, gate, openPulls } from './delivery.ts'
+import { branchTip, checks, overview, gate, openPulls } from './delivery.ts'
 import { coordinatorLabel, configuredFor } from './setup.ts'
 import { ensureLabels, designated } from './labels.ts'
 
@@ -717,7 +717,16 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     const pr = await get(root + '/pulls/' + number)
     if (pr.state !== 'open' || pr.number !== number || (await auth('status')).id !== id)
       throw Error('PR or account changed. Reconcile before continuing.')
-    const live = { number, head: pr.head.sha, base: pr.base.sha }
+    const targetTip = await branchTip(get, root, pr.base.ref)
+    const prAfter = await get(root + '/pulls/' + number)
+    if (
+      prAfter.state !== 'open' ||
+      prAfter.head.sha !== pr.head.sha ||
+      prAfter.base.ref !== pr.base.ref ||
+      (await auth('status')).id !== id
+    )
+      throw Error('PR or account changed. Reconcile before continuing.')
+    const live = { number, head: pr.head.sha, base: targetTip, target: pr.base.ref }
     if (action === 'claim_pull') return ledger.claim({ number, head, base, owner, requestId }, live)
     return ledger.finish({ number, fence, stopped: true, outcome, evidence }, live)
   }
@@ -838,7 +847,11 @@ export function dashboard(
     const inspection = records.find(
       (r) =>
         r.number === p.number &&
-        (r.outcome === 'active' || (r.head === p.head && r.base === p.base && r.expires > Date.now())),
+        (r.outcome === 'active' ||
+          (r.head === p.head &&
+            r.base === p.base &&
+            (!r.target || r.target === p.target) &&
+            r.expires > Date.now())),
     )
     const handoff = roster?.work.find((w) => w.number === p.number)
     if (handoff) {
@@ -860,7 +873,10 @@ export function dashboard(
     if (!inspection) return { ...p, inspection: null }
     const nextAction =
       inspection.outcome === 'active'
-        ? inspection.expires <= Date.now() || p.head !== inspection.head || p.base !== inspection.base
+        ? inspection.expires <= Date.now() ||
+          p.head !== inspection.head ||
+          p.base !== inspection.base ||
+          (Boolean(inspection.target) && p.target !== inspection.target)
           ? 'Reconcile owner'
           : 'In review'
         : inspection.outcome === 'blocked'
@@ -961,12 +977,330 @@ export function dashboard(
                       ? 'reconcile_pulls'
                       : 'triage'
   const full = roster?.maxActive != null && progress.active >= roster.maxActive
+  const reservationChecks = claims.map((claim) => {
+    const { fence, ...visible } = claim
+    const rawConflicted = !claim.candidate && !validClaim(rows, claim, claims, linked)
+    return {
+      visible: {
+        ...visible,
+        conflicted: delivery.truncated || rawConflicted,
+      },
+      rawConflicted,
+    }
+  })
+  const visibleReservations = reservationChecks.map((entry) => entry.visible)
+  const resolvedNext =
+    full && (next === 'claim_scoped_work' || next === 'inspect_pull_gates') ? 'monitor_workers' : next
+
+  // Structured session-recovery snapshot so restarted sessions resume safely without duplicate claims
+  // or forced reclamation, distinguishing explicit stop confirmation from external approval waits.
+  const activeReservations: {
+    number: number
+    owner: string
+    revision: string
+    started: boolean
+    expires: number
+  }[] = []
+  const activeVerifications: {
+    kind: 'candidate_check' | 'pull_inspection' | 'team_check'
+    ref: string
+    gate: string
+    head: string
+    base: string
+    owner: string
+    expires: number
+  }[] = []
+  const expiredOrStopRequired: {
+    kind: 'reservation' | 'candidate_check' | 'stale_candidate_check' | 'pull_inspection' | 'team_check'
+    ref: string
+    owner: string
+    reason: 'confirm_stop' | 'reconcile_changed_target'
+  }[] = []
+
+  for (const { visible: r, rawConflicted } of reservationChecks) {
+    if (r.candidate || r.owner.startsWith('candidate/')) continue
+    if (r.expires <= now || (!delivery.truncated && rawConflicted)) {
+      expiredOrStopRequired.push({
+        kind: 'reservation',
+        ref: '#' + r.number,
+        owner: r.owner,
+        reason: rawConflicted && r.expires > now ? 'reconcile_changed_target' : 'confirm_stop',
+      })
+    } else {
+      activeReservations.push({
+        number: r.number,
+        owner: r.owner,
+        revision: r.revision,
+        started: Boolean(r.started),
+        expires: r.expires,
+      })
+    }
+  }
+  for (const rec of records) {
+    if (rec.outcome !== 'active') continue
+    const livePull = pulls.find((p) => p.number === rec.number)
+    const changed =
+      !delivery.truncated &&
+      (!livePull ||
+        livePull.head !== rec.head ||
+        livePull.base !== rec.base ||
+        (Boolean(rec.target) && livePull.target !== rec.target))
+    if (rec.expires <= now || changed) {
+      expiredOrStopRequired.push({
+        kind: 'pull_inspection',
+        ref: 'PR #' + rec.number,
+        owner: rec.owner,
+        reason: changed && rec.expires > now ? 'reconcile_changed_target' : 'confirm_stop',
+      })
+    } else {
+      activeVerifications.push({
+        kind: 'pull_inspection',
+        ref: 'PR #' + rec.number,
+        gate: 'inspect',
+        head: rec.head,
+        base: rec.base,
+        owner: rec.owner,
+        expires: rec.expires,
+      })
+    }
+  }
+  for (const chk of roster?.checks ?? []) {
+    if (chk.outcome !== 'active') continue
+    const livePull = pulls.find((p) => p.number === chk.number)
+    const changed =
+      !delivery.truncated && (!livePull || livePull.head !== chk.head || livePull.base !== chk.base)
+    if (chk.expires <= now || changed) {
+      expiredOrStopRequired.push({
+        kind: 'team_check',
+        ref: 'PR #' + chk.number,
+        owner: chk.agent,
+        reason: changed && chk.expires > now ? 'reconcile_changed_target' : 'confirm_stop',
+      })
+    } else {
+      activeVerifications.push({
+        kind: 'team_check',
+        ref: 'PR #' + chk.number,
+        gate: chk.check,
+        head: chk.head,
+        base: chk.base,
+        owner: chk.agent,
+        expires: chk.expires,
+      })
+    }
+  }
+  if (direct) {
+    for (const batch of direct.batches) {
+      const ref = batch.issues.map((n) => '#' + n).join(', ')
+      for (const chk of batch.checks) {
+        if (chk.outcome !== 'active') continue
+        if (chk.reconcile || chk.expires <= now) {
+          expiredOrStopRequired.push({
+            kind: 'candidate_check',
+            ref,
+            owner: chk.agent,
+            reason: 'confirm_stop',
+          })
+        } else {
+          activeVerifications.push({
+            kind: 'candidate_check',
+            ref,
+            gate: chk.gate,
+            head: batch.head,
+            base: batch.parent,
+            owner: chk.agent,
+            expires: chk.expires,
+          })
+        }
+      }
+    }
+    for (const staleChk of direct.staleChecks) {
+      expiredOrStopRequired.push({
+        kind: 'stale_candidate_check',
+        ref: staleChk.issues.map((n) => '#' + n).join(', '),
+        owner: staleChk.agent,
+        reason: 'confirm_stop',
+      })
+    }
+  }
+
+  // Speculative batches chained linearly from current main tip are NOT stale to main.
+  const chainedBatches = new Set<string>()
+  if (direct) {
+    let tip = delivery.main.sha
+    const remaining = [...direct.batches]
+    for (;;) {
+      const idx = remaining.findIndex((b) => !b.blockReason && b.parent === tip)
+      if (idx < 0) break
+      const [hit] = remaining.splice(idx, 1)
+      chainedBatches.add(hit.id)
+      tip = hit.head
+    }
+  }
+
+  const repairPulls = pulls
+    .filter((p) => p.labels.includes('queue: repair'))
+    .map((p) => ({
+      number: p.number,
+      head: p.head,
+      base: p.base,
+      nextAction: p.nextAction,
+      url: p.url,
+    }))
+  const primaryBlocker =
+    main !== 'passed'
+      ? {
+          kind: 'main_ci' as const,
+          sha: delivery.main.sha,
+          state: main,
+          failingChecks: delivery.main.problems.map(({ name, result, url }) => ({ name, result, url })),
+          repairPulls,
+        }
+      : null
+
+  const externalApprovalCount = pulls.filter(
+    (p) =>
+      !p.inspection &&
+      ['Request independent queue approval', 'Verify approval on head', 'Verify impact before approval'].includes(
+        p.nextAction,
+      ),
+  ).length
+  const uncertain = Boolean(delivery.truncated || main === 'unknown')
+  const waitingStatus = uncertain
+    ? ('refresh_required' as const)
+    : expiredOrStopRequired.length
+      ? ('explicit_stop_required' as const)
+      : main === 'failed' || main === 'cancelled'
+        ? ('main_ci_blocked' as const)
+        : activeReservations.length || activeVerifications.length
+          ? ('active_work' as const)
+          : main === 'pending'
+            ? ('main_ci_pending' as const)
+            : externalApprovalCount && !ready.length && !directPending
+              ? ('awaiting_external_approval' as const)
+              : clear
+                ? roster
+                  ? ('complete' as const)
+                  : ('confirm_with_coordinator' as const)
+                : ('ready' as const)
+
+  const nextPermittedActions: { action: string; reason: string; readOnly: boolean; ref?: string }[] = []
+  if (uncertain) {
+    nextPermittedActions.push({
+      action: 'refresh',
+      reason: 'Incomplete PR or main CI evidence; re-read live state before acting.',
+      readOnly: true,
+    })
+  }
+  if (expiredOrStopRequired.length) {
+    nextPermittedActions.push({
+      action: 'confirm_stop',
+      reason:
+        'Confirm expired or superseded workers have stopped before releasing; never force-reclaim live work.',
+      readOnly: false,
+      ref: expiredOrStopRequired[0].ref,
+    })
+  }
+  if (primaryBlocker && (main === 'failed' || main === 'cancelled')) {
+    nextPermittedActions.push({
+      action: 'restore_main_ci',
+      reason: repairPulls.length
+        ? 'Main CI failed on ' +
+          delivery.main.sha.slice(0, 7) +
+          '; audit/verify repair PR #' +
+          repairPulls[0].number +
+          ' (approval and integration remain separate authorities).'
+        : 'Main CI failed on ' + delivery.main.sha.slice(0, 7) + '; inspect failing checks before landings.',
+      readOnly: true,
+      ref: repairPulls[0] ? 'PR #' + repairPulls[0].number : delivery.main.sha.slice(0, 7),
+    })
+  } else if (primaryBlocker && main === 'pending') {
+    nextPermittedActions.push({
+      action: 'wait_main_ci',
+      reason: 'Main CI is running on ' + delivery.main.sha.slice(0, 7) + '; hold merges until green.',
+      readOnly: true,
+      ref: delivery.main.sha.slice(0, 7),
+    })
+  }
+  if (!uncertain && authority === 'local-coordinator-only' && direct) {
+    const firstUnclaimed = direct.batches
+      .filter((b) => b.state === 'checking' && !b.blockReason)
+      .map((b) => ({
+        batch: b,
+        unclaimed: b.missing.filter((g) => !b.checks.some((c) => c.gate === g && c.outcome === 'active')),
+      }))
+      .find((entry) => entry.unclaimed.length > 0)
+    if (firstUnclaimed) {
+      nextPermittedActions.push({
+        action: 'verify_candidate',
+        reason:
+          'Claim an unclaimed independent gate (' +
+          firstUnclaimed.unclaimed.join(', ') +
+          ') via bakery_candidate_take; do not duplicate active work.',
+        readOnly: false,
+        ref: firstUnclaimed.batch.issues.map((n) => '#' + n).join(', '),
+      })
+    }
+  }
+  if (!uncertain && main === 'passed' && ready.length && authority === 'local-coordinator-only') {
+    nextPermittedActions.push({
+      action: 'claim_scoped_work',
+      reason: 'Reserve one independent ready issue via bakery_take/bakery_claim with a stable requestId.',
+      readOnly: false,
+      ref: '#' + ready[0].number,
+    })
+  }
+  if (!uncertain && externalApprovalCount) {
+    nextPermittedActions.push({
+      action: 'await_external_approval',
+      reason:
+        externalApprovalCount +
+        ' PR(s) passed checks and wait on external independent approval (never auto-approve).',
+      readOnly: true,
+    })
+  }
+
+  const recovery = {
+    main: {
+      branch: delivery.branch,
+      sha: delivery.main.sha,
+      state: main,
+      primaryBlocker,
+    },
+    candidates: {
+      queued: direct?.metrics.queuedCandidates ?? 0,
+      batched: direct?.candidates.filter((c) => c.state === 'batched').length ?? 0,
+      blocked: direct?.metrics.blockedCandidates ?? 0,
+      batches: (direct?.batches ?? []).map((b) => ({
+        id: b.id,
+        head: b.head,
+        parent: b.parent,
+        state: b.state,
+        issues: b.issues,
+        missing: b.missing,
+        ...(b.blockReason ? { blockReason: b.blockReason } : {}),
+        staleToMain: !chainedBatches.has(b.id),
+      })),
+    },
+    work: {
+      activeReservations,
+      activeVerifications,
+      expiredOrStopRequired,
+    },
+    waiting: {
+      status: waitingStatus,
+      uncertain,
+      explicitStopCount: expiredOrStopRequired.length,
+      externalApprovalCount,
+    },
+    nextPermittedActions,
+  }
+
   return {
     progress,
     approvals,
     repo,
     authority,
-    next: full && (next === 'claim_scoped_work' || next === 'inspect_pull_gates') ? 'monitor_workers' : next,
+    next: resolvedNext,
     stale: false as const,
     synced: Date.now(),
     canApprove: false,
@@ -974,12 +1308,10 @@ export function dashboard(
     ...delivery,
     team: roster,
     direct,
+    recovery,
     pulls,
     ready,
     held,
-    reservations: claims.map((claim) => {
-      const { fence, ...visible } = claim
-      return { ...visible, conflicted: delivery.truncated || (!claim.candidate && !validClaim(rows, claim, claims, linked)) }
-    }),
+    reservations: visibleReservations,
   }
 }

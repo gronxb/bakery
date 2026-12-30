@@ -69,7 +69,7 @@ if (native && !existsSync(file))
 const pull = {
   number: 2,
   headRefOid: native ? head : 'head',
-  baseRef: { target: { oid: base } },
+  baseRef: { target: { oid: native ? base : 'base' } },
   baseRefOid: 'base',
   headRefName: 'docs',
   baseRefName: 'main',

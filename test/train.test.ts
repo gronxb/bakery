@@ -5,7 +5,7 @@ import { planTrains, type Approval } from '../train.ts'
 import type { PullSummary } from '../delivery.ts'
 
 const fast = { name: 'rules', conclusion: 'SUCCESS' }
-const gate = { name: 'CI gate', conclusion: 'FAILURE', checkSuite: {app:{slug:'github-actions'}},
+const gate = { databaseId: 1, name: 'CI gate', conclusion: 'FAILURE', checkSuite: {app:{slug:'github-actions'}},
   annotations: {nodes:[{message:'CI gate: fast checks only, the train runs the rest. The fast checks passed. Did not run: catalog-bundles, android, web-and-docs, unit-tests.'}]} }
 const base = {branch:'main', sha:'base', state:'passed'}
 function pull(number: number, file = number + '.ts'): PullSummary {
@@ -96,7 +96,7 @@ test('a deferred annotation cannot conceal a failing, missing or pending REST ch
       if(path.includes('/status?'))return {total_count:0,statuses:[]}
       if(path.includes('/check-runs')){
         const head=path.includes('/h/')
-        const check_runs=head?[{name:'CI gate',conclusion:'failure'},...(result === 'missing' ? [] : [{name:'rules',conclusion:result}])]:[{name:'build',conclusion:'success'}]
+        const check_runs=head?[{id:1,name:'CI gate',conclusion:'failure'},...(result === 'missing' ? [] : [{id:2,name:'rules',conclusion:result}])]:[{id:3,name:'build',conclusion:'success'}]
         return {total_count:check_runs.length,check_runs}
       }
       return {state:'open',head:{sha:'h',ref:'work'},base:{sha:'base',ref:'main'},mergeable:true,labels:[],user:{login:'a'}}
@@ -186,4 +186,343 @@ test('limited inspection slots preserve overlapping conflict and approved head c
   const board = dashboard('o/r', 'local-coordinator-only', delivery, [], [], 2)
   assert.deepEqual(board.approvals.map(p => p.number), [1])
   assert.deepEqual(frame(board, 2).briefs.map(b => b.kind === 'inspect_pull' && b.number), [2, 3])
+})
+
+test('board, gate, claim_pull and finish_pull share live target branch tip across old PRs, stacks, force-push and retarget', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { gate: inspect, openPulls } = await import('../delivery.ts')
+  const { inspections } = await import('../inspection.ts')
+
+  const mainTip = 'aa61ba799dfe9fce2b1184b9d3f7eceb1b3e3e1b'
+  const stalePrBase = '5db3ba9c0b000000000000000000000000000000'
+  const headSha = '5aecdd7289000000000000000000000000000000'
+
+  // 1. Old PR (#617 scenario): REST pr.base.sha is 231 commits behind live main tip.
+  //    openPulls and gate both report target.sha === live mainTip and stale === false, while preserving prBaseSha.
+  const pulled = await openPulls(assert.fail, 'gronxb/bake-native', async () => ({
+    pullRequests: {
+      pageInfo: { hasNextPage: false, endCursor: null },
+      nodes: [
+        {
+          number: 617,
+          title: 'old PR',
+          url: 'https://github.com/gronxb/bake-native/pull/617',
+          author: { login: 'author' },
+          isDraft: false,
+          headRefOid: headSha,
+          baseRefOid: stalePrBase,
+          baseRefName: 'main',
+          headRefName: 'fix/old-pr',
+          isCrossRepository: false,
+          labels: { nodes: [] },
+          reviewDecision: null,
+          mergeable: 'MERGEABLE',
+          baseRef: { target: { oid: mainTip } },
+          additions: 10,
+          deletions: 2,
+          updatedAt: new Date().toISOString(),
+          changedFiles: 1,
+          files: { nodes: [{ path: 'src/a.ts' }], pageInfo: { hasNextPage: false, endCursor: null } },
+          closingIssuesReferences: { pageInfo: { hasNextPage: false }, nodes: [] },
+          commits: {
+            nodes: [
+              {
+                commit: {
+                  oid: headSha,
+                  committedDate: new Date().toISOString(),
+                  statusCheckRollup: { state: 'SUCCESS', contexts: { pageInfo: { hasPreviousPage: false }, nodes: [] } },
+                },
+              },
+            ],
+          },
+        },
+      ],
+    },
+  }))
+  assert.equal(pulled.rows[0].base, mainTip)
+  assert.equal(pulled.rows[0].prBaseSha, stalePrBase)
+
+  let liveHead = headSha
+  let liveTargetRef = 'main'
+  let liveMainTip = mainTip
+  let liveFeatureTip = 'fe00000000000000000000000000000000000000'
+  let mutateDuringCheck: null | (() => void) = null
+
+  const get = async (path: string) => {
+    if (path.endsWith('gronxb/bake-native')) return { default_branch: 'main' }
+    if (path.includes('/branches/main')) return { commit: { sha: liveMainTip } }
+    if (path.includes('/branches/feature')) return { commit: { sha: liveFeatureTip } }
+    if (path.includes('/reviews?')) return []
+    if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+    if (path.includes('/check-runs')) {
+      if (mutateDuringCheck) {
+        const fn = mutateDuringCheck
+        mutateDuringCheck = null
+        fn()
+      }
+      return { total_count: 1, check_runs: [{ id: 1, name: 'rules', conclusion: 'success', html_url: '' }] }
+    }
+    return {
+      number: 617,
+      state: 'open',
+      draft: false,
+      merged: false,
+      head: { sha: liveHead, ref: 'fix/old-pr' },
+      base: { ref: liveTargetRef, sha: stalePrBase },
+      mergeable: true,
+      labels: [],
+      user: { login: 'author' },
+    }
+  }
+
+  const g = await inspect(get, 'gronxb/bake-native', 617)
+  assert.equal(g.stale, false)
+  assert.equal(g.target.sha, mainTip)
+  assert.equal(g.target.prBaseSha, stalePrBase)
+  assert.equal(g.next, 'request_review')
+
+  // 2. Claim & finish using the shared live target tip succeed on the old PR, and reject retarget/force-push/tip move.
+  const db = new DatabaseSync(':memory:')
+  const ledger = inspections(db, 'gronxb/bake-native')
+  const claimed = ledger.claim(
+    { number: 617, head: headSha, base: mainTip, owner: 'reviewer-1', requestId: '11111111-1111-4111-8111-111111111111' },
+    { number: 617, head: headSha, base: mainTip, target: 'main' },
+  )
+  assert.equal(claimed.base, mainTip)
+  assert.equal(claimed.target, 'main')
+  // Retarget to another branch even with identical tip SHA must fail closed on finish.
+  assert.throws(
+    () =>
+      ledger.finish(
+        { number: 617, fence: claimed.fence, stopped: true, outcome: 'inspected', evidence: 'checked' },
+        { number: 617, head: headSha, base: mainTip, target: 'feature' },
+      ),
+    /Fresh PR revision/,
+  )
+  // Force-push (head change) must fail closed.
+  assert.throws(
+    () =>
+      ledger.finish(
+        { number: 617, fence: claimed.fence, stopped: true, outcome: 'inspected', evidence: 'checked' },
+        { number: 617, head: 'newhead', base: mainTip, target: 'main' },
+      ),
+    /Fresh PR revision/,
+  )
+  // Target tip move must fail closed.
+  assert.throws(
+    () =>
+      ledger.finish(
+        { number: 617, fence: claimed.fence, stopped: true, outcome: 'inspected', evidence: 'checked' },
+        { number: 617, head: headSha, base: 'movedtip', target: 'main' },
+      ),
+    /Fresh PR revision/,
+  )
+  // Matching live target tip finishes cleanly.
+  const finished = ledger.finish(
+    { number: 617, fence: claimed.fence, stopped: true, outcome: 'inspected', evidence: 'verified on live main tip' },
+    { number: 617, head: headSha, base: mainTip, target: 'main' },
+  )
+  assert.equal(finished.outcome, 'inspected')
+  db.close()
+
+  // 3. Force-push during gate -> stale=true, next='refresh'.
+  mutateDuringCheck = () => {
+    liveHead = '9999999999000000000000000000000000000000'
+  }
+  const afterForcePush = await inspect(get, 'gronxb/bake-native', 617)
+  assert.equal(afterForcePush.stale, true)
+  assert.equal(afterForcePush.next, 'refresh')
+  liveHead = headSha
+
+  // 4. Retarget during gate -> stale=true, next='refresh'.
+  mutateDuringCheck = () => {
+    liveTargetRef = 'feature'
+  }
+  const afterRetarget = await inspect(get, 'gronxb/bake-native', 617)
+  assert.equal(afterRetarget.stale, true)
+  assert.equal(afterRetarget.next, 'refresh')
+
+  // 5. Stacked PR whose target branch tip moves during gate -> stale=true, next='refresh'.
+  liveTargetRef = 'feature'
+  mutateDuringCheck = () => {
+    liveFeatureTip = 'fe11111111000000000000000000000000000000'
+  }
+  const stackedMoved = await inspect(get, 'gronxb/bake-native', 617)
+  assert.equal(stackedMoved.stale, true)
+  assert.equal(stackedMoved.next, 'refresh')
+})
+
+test('multi-run policy CI gate on the same head classifies checks passed without bypassing failures, cancellations or approval', async () => {
+  const { gate: inspect } = await import('../delivery.ts')
+  const fastGate = {
+    databaseId: 101,
+    name: 'CI gate',
+    conclusion: 'FAILURE',
+    checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 52697001001, workflow: { name: 'CI' } } },
+    annotations: {
+      nodes: [
+        {
+          message:
+            'CI gate: fast checks only, the train runs the rest. The fast checks passed. Did not run: catalog-bundles, android, web-and-docs, unit-tests.',
+        },
+      ],
+    },
+  }
+  const fullGate = {
+    databaseId: 102,
+    name: 'CI gate',
+    conclusion: 'FAILURE',
+    checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 52697001926, workflow: { name: 'CI' } } },
+    annotations: {
+      nodes: [{ message: 'CI gate: every Linux job passed, only a train merges.' }],
+    },
+  }
+  const fullJobs = Array.from({ length: 16 }, (_, i) => ({
+    databaseId: 200 + i,
+    name: 'job-' + (i + 1),
+    conclusion: 'SUCCESS',
+  }))
+
+  // PR #1653 scenario: 2 verified policy CI gate runs (fast + full) and 16 passing jobs on the same head.
+  const sig = trainSignal([...fullJobs, fastGate, fullGate], true, 'fix/1652-gpui-flex')
+  assert.equal(sig.fast, 'passed')
+  assert.equal(sig.deferred, true)
+  assert.equal(sig.scope, 'full')
+  assert.equal(sig.policyGateCount, 2)
+  assert.equal(sig.policyGateRuns.length, 2)
+
+  // Fail closed when a 2nd CI gate lacks a valid policy annotation or comes from another app.
+  const unannotatedGate = { ...fullGate, databaseId: 103, annotations: { nodes: [{ message: 'Unexpected failure' }] } }
+  assert.equal(trainSignal([...fullJobs, fastGate, unannotatedGate], true, 'fix/1652').fast, 'failed')
+  assert.equal(trainSignal([...fullJobs, fastGate, fullGate, { name: 'unit-8', conclusion: 'CANCELLED' }], true, 'fix/1652').fast, 'failed')
+  assert.equal(trainSignal([...fullJobs, fastGate, fullGate, { name: 'unit-8', conclusion: null }], true, 'fix/1652').fast, 'running')
+
+  // Full gate() check with repair PR #1653 on red main AND on green main.
+  const runGate = async (opts: {
+    mainConclusion: string
+    extraRestRun?: { id: number; name: string; conclusion: string | null }
+    swapGateId?: boolean
+    omitGraphqlIds?: boolean
+    statusGateSpoof?: boolean
+    trainFailure?: boolean
+  }) => {
+    const gFast = opts.omitGraphqlIds ? { ...fastGate, databaseId: undefined } : fastGate
+    const gFull = opts.omitGraphqlIds ? { ...fullGate, databaseId: undefined } : fullGate
+    const query = async () => ({
+      pullRequest: {
+        commits: {
+          nodes: [
+            {
+              commit: {
+                oid: 'ad4908a194',
+                statusCheckRollup: {
+                  contexts: {
+                    pageInfo: { hasPreviousPage: false },
+                    nodes: [
+                      ...fullJobs,
+                      gFast,
+                      gFull,
+                      ...(opts.trainFailure
+                        ? [{ context: 'merge-keeper/train', state: 'FAILURE', description: 'failed in prior train' }]
+                        : []),
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+    })
+    const get = async (path: string) => {
+      if (path.endsWith('bake-native')) return { default_branch: 'main' }
+      if (path.includes('/branches/main')) return { commit: { sha: 'aa61ba799' } }
+      if (path.includes('/reviews?')) return []
+      if (path.includes('/status?')) {
+        if (path.includes('/ad4908a194/') && opts.statusGateSpoof) {
+          return {
+            total_count: 1,
+            statuses: [{ id: 102, context: 'CI gate', state: 'failure', target_url: '' }],
+          }
+        }
+        if (path.includes('/ad4908a194/') && opts.trainFailure) {
+          return {
+            total_count: 1,
+            statuses: [{ id: 700, context: 'merge-keeper/train', state: 'failure', target_url: '' }],
+          }
+        }
+        return { total_count: 0, statuses: [] }
+      }
+      if (path.includes('/check-runs')) {
+        if (path.includes('/ad4908a194/')) {
+          const check_runs = [
+            ...fullJobs.map((j) => ({ id: j.databaseId, name: j.name, conclusion: 'success', html_url: '' })),
+            { id: 101, name: 'CI gate', conclusion: 'failure', html_url: '' },
+            ...(opts.statusGateSpoof
+              ? []
+              : [{ id: opts.swapGateId ? 999 : 102, name: 'CI gate', conclusion: 'failure', html_url: '' }]),
+            ...(opts.extraRestRun ? [{ ...opts.extraRestRun, html_url: '' }] : []),
+          ]
+          return { total_count: check_runs.length, check_runs }
+        }
+        return {
+          total_count: 1,
+          check_runs: [{ id: 1, name: 'rust-tests', conclusion: opts.mainConclusion, html_url: 'https://ci/main' }],
+        }
+      }
+      return {
+        number: 1653,
+        state: 'open',
+        draft: false,
+        merged: false,
+        head: { sha: 'ad4908a194', ref: 'fix/1652-gpui-flex' },
+        base: { ref: 'main', sha: 'aa61ba799' },
+        mergeable: true,
+        labels: [{ name: 'queue: repair' }],
+        user: { login: 'author' },
+      }
+    }
+    return inspect(get, 'gronxb/bake-native', 1653, query)
+  }
+
+  // On failing main: checks classified as awaiting integration policy, repair is audit-only, never auto-approves, keeps restore_main_ci.
+  const onRedMain = await runGate({ mainConclusion: 'failure' })
+  assert.equal(onRedMain.stale, false)
+  assert.equal(onRedMain.train?.fast, 'passed')
+  assert.equal(onRedMain.train?.scope, 'full')
+  assert.equal(onRedMain.checksClassification, 'checks_passed_awaiting_integration_policy')
+  assert.equal(onRedMain.repairAuditOnly, true)
+  assert.equal(onRedMain.canApprove, false)
+  assert.equal(onRedMain.canMerge, false)
+  assert.equal(onRedMain.next, 'restore_main_ci')
+
+  // On green main: requires independent approval (never auto-approves).
+  const onGreenMain = await runGate({ mainConclusion: 'success' })
+  assert.equal(onGreenMain.train?.fast, 'passed')
+  assert.equal(onGreenMain.checksClassification, 'checks_passed_awaiting_integration_policy')
+  assert.equal(onGreenMain.next, 'request_independent_queue_approval')
+
+  // Any extra cancelled/failing REST check, mismatched/missing CI gate ID, StatusContext spoof, or prior train failure fails closed.
+  const withCancelled = await runGate({
+    mainConclusion: 'success',
+    extraRestRun: { id: 500, name: 'unit-tests', conclusion: 'cancelled' },
+  })
+  assert.equal(withCancelled.train?.fast, 'unknown')
+  assert.equal(withCancelled.next, 'check_ci_evidence')
+
+  const withMismatchedId = await runGate({ mainConclusion: 'success', swapGateId: true })
+  assert.equal(withMismatchedId.train?.fast, 'unknown')
+  assert.equal(withMismatchedId.next, 'check_ci_evidence')
+
+  const withMissingIds = await runGate({ mainConclusion: 'success', omitGraphqlIds: true })
+  assert.equal(withMissingIds.train?.fast, 'unknown')
+  assert.equal(withMissingIds.next, 'check_ci_evidence')
+
+  const withStatusSpoof = await runGate({ mainConclusion: 'success', statusGateSpoof: true })
+  assert.equal(withStatusSpoof.train?.fast, 'unknown')
+  assert.equal(withStatusSpoof.next, 'check_ci_evidence')
+
+  const withPriorTrainFailure = await runGate({ mainConclusion: 'success', trainFailure: true })
+  assert.equal(withPriorTrainFailure.checksClassification, 'failed')
+  assert.equal(withPriorTrainFailure.next, 'verify_full_ci_after_train_failure')
 })

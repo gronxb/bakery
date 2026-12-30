@@ -31,7 +31,7 @@ test('a pinned train survives withdrawal, a moved ref, two writers and a lost ac
   put('pull/1',head)
   const p:PullSummary={number:1,author:'author',head,base,source:'topic',target:'main',title:'Change',url:'',draft:true,
     files:['change'],labels:['queue: approved'],issues:[7],ci:'FAILURE',failedChecks:['CI gate'],review:'UNKNOWN',
-    train:{fast:'passed',deferred:true,previousFailure:null},mergeable:'MERGEABLE'}
+    train:{fast:'passed',deferred:true,scope:'fast',policyGateCount:1,policyGateRuns:[],previousFailure:null},mergeable:'MERGEABLE'}
   const decision={number:1,actor:'reviewer',authorized:true,action:'approve' as const,head,at:1}
   const plan=planTrains([p],{branch:'main',sha:base,state:'passed'},[decision])
   assert.equal(plan.trains[0].length,1)
