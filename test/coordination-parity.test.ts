@@ -284,6 +284,127 @@ test('a follow-up opened between the issue scan and last PR closing prevents a f
   await assert.rejects(confirmEmpty(query,'new'),/Repository changed/)
   counts.pullRequests.totalCount=1
   await assert.rejects(confirmEmpty(query,'old'),/Repository changed/)
-  counts.pullRequests.totalCount=0
-  await confirmEmpty(query,'old')
+  counts.pullRequests.totalCount = 0
+  await confirmEmpty(query, 'old')
+})
+
+import { candidates } from '../candidates.ts'
+import { fleetSlots } from '../fleet.ts'
+import {
+  activeCheckForAgent,
+  batchPositionLabel,
+  formatHeldMeta,
+  gateCells,
+  hasDirectActivity,
+  slotActivityLabel,
+} from '../src/fleetView.ts'
+
+test('dashboard exposes direct merge queue, fleet slots and UI helpers without leaking secrets or false completion', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 })
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const queue = candidates(db, repo)
+  const jobs = reservations(db, repo)
+  const slots = fleetSlots(db, repo)
+  const boat = slots.enroll({ name: 'boat-1', roles: ['build', 'linux'] })
+  const win = slots.enroll({ name: 'win-1', roles: ['windows'], device: 'n-win-secret', withToken: false })
+  const mac = slots.enroll({ name: 'mac-1', roles: ['macos'], device: 'n-mac-secret', withToken: false })
+  const rows = [issue(1, 'src/a'), issue(2, 'src/b')]
+  const claim1 = jobs.claim(rows, 1, boat.slot, '11111111-1111-4111-8111-111111111111', 'r1', rows[0].scope)
+  const claim2 = jobs.claim(rows, 2, 'builder2@' + '99999999-9999-4999-8999-999999999999', '11111111-1111-4111-8111-111111111112', 'r1', rows[1].scope)
+  const sha = 'a'.repeat(40)
+  const sha2 = 'b'.repeat(40)
+  const cid1 = queue.submit(claim1, sha, 'base')
+  const cid2 = queue.submit(claim2, sha2, 'base')
+  const batch = queue.stageBatch({ candidateIds: [cid1, cid2], parent: 'base', head: sha, commits: { [cid1]: sha, [cid2]: sha2 }, core: false })
+  const winCheck = queue.take(win.slot, '22222222-2222-4222-8222-222222222222', ['windows'])
+  const macCheck = queue.take(mac.slot, '22222222-2222-4222-8222-222222222223', ['macos'])
+  assert.ok(winCheck && macCheck)
+
+  const buildDirect = () => {
+    const listed = slots.list().map(({ device, ...visible }) => visible)
+    return {
+      ...queue.status(),
+      metrics: queue.metrics(listed.filter((s) => !s.revoked).map((s) => s.roles)),
+      slots: listed,
+    }
+  }
+  const emptyTeam = {
+    activeCandidateChecks: 2,
+    maxActive: null,
+    roster: [],
+    checks: [],
+    work: [],
+    awaitingMain: [],
+    canMerge: false,
+    canApprove: false,
+  }
+  const direct = buildDirect()
+  const board = dashboard(repo, authority, delivery, [], [], 4, [], emptyTeam, [], direct)
+  assert.equal(board.next, 'monitor_workers')
+  assert.ok(hasDirectActivity(board.direct))
+  assert.ok(!JSON.stringify(board).includes(boat.token!))
+  assert.ok(!JSON.stringify(board).includes(winCheck.fence))
+  assert.ok(!JSON.stringify(board).includes('n-win-secret'))
+
+  assert.equal(batchPositionLabel(board.direct!.batches[0], 'base', 0, board.direct!.batches), 'Front')
+  assert.equal(batchPositionLabel(board.direct!.batches[0], 'moved-main', 0, board.direct!.batches), 'Stale · restage')
+  assert.deepEqual(
+    gateCells(board.direct!.batches[0]).map((c) => [c.gate, c.state]),
+    [
+      ['review', 'waiting'],
+      ['linux', 'waiting'],
+      ['macos', 'active'],
+      ['windows', 'active'],
+    ],
+  )
+  assert.equal(activeCheckForAgent(board.direct, win.slot)?.gate, 'windows')
+  assert.equal(slotActivityLabel(direct.slots.find((s) => s.slot === win.slot)!, direct), 'windows · #1, #2')
+  assert.deepEqual(formatHeldMeta('candidate ' + sha, 'candidate/' + cid1), {
+    reason: 'Merge queue · aaaaaaaa',
+    owner: '',
+  })
+
+  // Expired check shows reconcile state in gateCells and Confirm stop on slot.
+  t.mock.timers.tick(901000)
+  const expiredDirect = buildDirect()
+  assert.equal(gateCells(expiredDirect.batches[0]).find((c) => c.gate === 'macos')?.state, 'reconcile')
+  assert.equal(
+    slotActivityLabel(expiredDirect.slots.find((s) => s.slot === mac.slot)!, expiredDirect),
+    'Confirm stop · macos · #1, #2',
+  )
+
+  // Revoking a slot without --release-stopped keeps Confirm stop visible instead of hiding behind "Revoked".
+  slots.revoke(mac.slot, false)
+  const revokedBusy = buildDirect()
+  assert.equal(
+    slotActivityLabel(revokedBusy.slots.find((s) => s.slot === mac.slot)!, revokedBusy),
+    'Revoked · Confirm stop',
+  )
+
+  // Bisecting Batch 1 while mac-1 still holds an active check surfaces staleChecks so mac-1 still shows Confirm stop!
+  queue.report(win.slot, winCheck.fence, sha, 'released', 0, 'stop')
+  const winFresh = queue.take(win.slot, '22222222-2222-4222-8222-222222222224', ['windows'])
+  assert.ok(winFresh)
+  queue.report(win.slot, winFresh.fence, sha, 'blocked', 1, 'windows failed')
+  const blockedDirect = buildDirect()
+  assert.equal(batchPositionLabel(blockedDirect.batches[0], 'base', 0, blockedDirect.batches), 'Bisecting')
+  queue.bisect(batch.id)
+  const bisectedDirect = buildDirect()
+  assert.equal(bisectedDirect.staleChecks.length, 1)
+  assert.equal(activeCheckForAgent(bisectedDirect, mac.slot)?.reconcile, true)
+  assert.equal(
+    slotActivityLabel(bisectedDirect.slots.find((s) => s.slot === mac.slot)!, bisectedDirect),
+    'Revoked · Confirm stop',
+  )
+
+  // Ready-to-land bisect batch displays "Bisect · Ready to land" (not just "Bisect").
+  const readyBisect = {
+    ...blockedDirect.batches[0],
+    blockReason: undefined,
+    bisectOf: batch.id,
+    missing: [],
+    parent: 'base',
+  }
+  assert.equal(batchPositionLabel(readyBisect, 'base', 0, [readyBisect]), 'Bisect · Ready to land')
 })

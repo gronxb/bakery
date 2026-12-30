@@ -1,4 +1,5 @@
-import { CandidateInvalidError } from './candidates.ts'
+import { CandidateInvalidError, type candidates as createCandidates } from './candidates.ts'
+import type { fleetSlots as createFleetSlots } from './fleet.ts'
 import { advance, boundRead, completeDelivery } from './lifecycle.ts'
 import { verificationSlices } from './triage.ts'
 import { capacityFull, team, type Member } from './team.ts'
@@ -204,6 +205,30 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if ((await auth('status')).id !== id) throw Error('Account changed')
     if (local && !snapshot.delivery.truncated && maxActive !== undefined)
       team(db, repo).setCapacity(maxActive)
+    let direct: DirectSnapshot | null = null
+    if (local) {
+      const { candidates } = await import('./candidates.ts')
+      const { fleetSlots } = await import('./fleet.ts')
+      let config
+      if (process.env.BAKERY_FLEET_FILE) {
+        try {
+          const { fleetConfig } = await import('./landing.ts')
+          config = fleetConfig(repo)
+        } catch {
+          // Never block opening or viewing a repository because of an unrelated fleet file.
+        }
+      }
+      const queue = candidates(db, repo)
+      const slots = fleetSlots(db, repo)
+        .list(config)
+        .map(({ device, ...visible }) => visible)
+      const activeCaps = slots.filter((s) => !s.revoked).map((s) => s.roles)
+      direct = {
+        ...queue.status(),
+        metrics: queue.metrics(activeCaps),
+        slots,
+      }
+    }
     const previous = store.cached(key)?.data.approvals
     const board = dashboard(
       repo,
@@ -215,6 +240,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       local ? inspections(db, repo).list() : [],
       local ? team(db, repo).summary(snapshot.delivery.pulls) : null,
       previous,
+      direct,
     )
     store.remember(key, started, { ...snapshot, approvals: board.approvals })
     return board
@@ -710,6 +736,11 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
   }
 }
 
+export type DirectSnapshot = ReturnType<ReturnType<typeof createCandidates>['status']> & {
+  metrics: ReturnType<ReturnType<typeof createCandidates>['metrics']>
+  slots: Omit<ReturnType<ReturnType<typeof createFleetSlots>['list']>[number], 'device'>[]
+}
+
 export type Dashboard =
   | ReturnType<typeof dashboard>
   | {
@@ -726,6 +757,7 @@ export type Dashboard =
       held: (Ticket & { reason: string })[]
       pulls: never[]
       reservations: never[]
+      direct?: DirectSnapshot | null
     }
 type ApprovalWait = { number: number; head: string; base: string; since: number }
 export function dashboard(
@@ -738,6 +770,7 @@ export function dashboard(
   records: Inspection[] = [],
   roster: ReturnType<ReturnType<typeof team>['summary']> | null = null,
   previous: ApprovalWait[] = [],
+  direct: DirectSnapshot | null = null,
 ) {
   const pulls = delivery.pulls.map(({ files, ...p }) => {
     const inspection = records.find(
@@ -824,14 +857,22 @@ export function dashboard(
       (roster?.checks.filter((c) => c.outcome === 'active').length ?? 0),
     ready: ready.length + held.filter((h) => h.reason === 'capacity').length,
   }
-  const clear = !progress.issues && !progress.pulls && !progress.awaitingMain && !progress.active
+  const directPending =
+    (direct?.batches.length ?? 0) +
+    (direct?.candidates.filter((c) => c.state === 'queued' || c.state === 'batched').length ?? 0)
+  const directReadyToLand = Boolean(
+    direct?.batches.some(
+      (b) => b.state === 'checking' && !b.blockReason && b.parent === delivery.main.sha && !b.missing.length,
+    ),
+  )
+  const clear = !progress.issues && !progress.pulls && !progress.awaitingMain && !progress.active && !directPending
   const next = delivery.truncated
     ? 'refresh_required'
     : main === 'failed' || main === 'cancelled'
       ? 'restore_main_ci'
       : main !== 'passed'
         ? 'inspect_main_ci'
-        : progress.awaitingMain
+        : progress.awaitingMain || directReadyToLand
           ? 'verify_landing'
           : clear
             ? roster
@@ -852,7 +893,7 @@ export function dashboard(
                 ? 'inspect_pull_gates'
                 : ready.length
                   ? 'claim_scoped_work'
-                  : progress.active
+                  : progress.active || directPending
                     ? 'monitor_workers'
                     : pulls.length
                       ? 'reconcile_pulls'
@@ -870,6 +911,7 @@ export function dashboard(
     canMerge: false,
     ...delivery,
     team: roster,
+    direct,
     pulls,
     ready,
     held,

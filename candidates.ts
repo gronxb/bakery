@@ -171,8 +171,21 @@ export function candidates(db: DatabaseSync, repository: string) {
 
   function status() {
     const records = receipts()
-    const activeBatches = batches().filter((b) => b.state === 'checking' || b.state === 'publishing')
+    const allBatches = batches()
+    const batchById = new Map(allBatches.map((b) => [b.id, b]))
+    const activeBatches = allBatches.filter((b) => b.state === 'checking' || b.state === 'publishing')
     const activeCandidates = list().filter((c) => c.state !== 'withdrawn' && c.state !== 'complete')
+    const staleChecks = records
+      .filter((r) => {
+        if (r.outcome !== 'active') return false
+        const b = batchById.get(r.id)
+        return !b || (b.state !== 'checking' && b.state !== 'publishing') || b.head !== r.head
+      })
+      .map(({ fence, request, ...r }) => ({
+        ...r,
+        issues: batchById.get(r.id)?.issues ?? [],
+        reconcile: true as const,
+      }))
     return {
       batches: activeBatches.map((b) => ({
         id: b.id,
@@ -190,6 +203,7 @@ export function candidates(db: DatabaseSync, repository: string) {
           .filter((r) => r.id === b.id && r.head === b.head && r.outcome !== 'released')
           .map(({ fence, request, ...r }) => ({ ...r, reconcile: r.outcome === 'active' && r.expires <= Date.now() })),
       })),
+      staleChecks,
       candidates: activeCandidates.map((c) => ({
         id: c.id,
         number: c.claim.number,

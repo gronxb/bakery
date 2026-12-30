@@ -6,9 +6,107 @@ import { Action, Alert } from './Workspace'
 import { readTimeout } from './readTimeout'
 import { Icon } from './Icon'
 import { frame } from '../swarm'
-import type { Dashboard } from '../coordinator.ts'
+import type { Dashboard, DirectSnapshot } from '../coordinator.ts'
+import {
+  activeCheckForAgent,
+  batchPositionLabel,
+  formatHeldMeta,
+  gateCells,
+  gateOrder,
+  hasActiveSlotWork,
+  hasDirectActivity,
+  slotActivityLabel,
+  type GateState,
+} from './fleetView'
 
 import type { Ticket } from './issues.ts'
+
+function pillClasses(state: GateState) {
+  if (state === 'pass') return { box: 'pill pillPass', text: 'text-[11px] font-medium text-success' }
+  if (state === 'active') return { box: 'pill pillActive', text: 'text-[11px] font-medium text-pending' }
+  if (state === 'blocked' || state === 'reconcile')
+    return { box: 'pill pillBlocked', text: 'text-[11px] font-medium text-danger' }
+  return { box: 'pill', text: 'text-[11px] text-muted' }
+}
+
+function gateSuffix(state: GateState) {
+  if (state === 'pass') return ' ✓'
+  if (state === 'blocked') return ' ✕'
+  if (state === 'reconcile') return ' !'
+  if (state === 'active') return ' •'
+  return ''
+}
+
+function GatePills({ cells, wrap = false }: { cells: ReturnType<typeof gateCells>; wrap?: boolean }) {
+  return (
+    <view className={'flex-row items-center gap-1 ' + (wrap ? 'flex-wrap pl-6' : '')}>
+      {cells.map((cell) => {
+        const cls = pillClasses(cell.state)
+        return (
+          <view key={cell.gate} className={cls.box}>
+            <text className={cls.text}>{cell.gate + gateSuffix(cell.state)}</text>
+          </view>
+        )
+      })}
+    </view>
+  )
+}
+
+function BatchRow({
+  batch,
+  allBatches,
+  mainSha,
+  index,
+  narrow,
+}: {
+  batch: DirectSnapshot['batches'][number]
+  allBatches: readonly DirectSnapshot['batches'][number][]
+  mainSha: string
+  index: number
+  narrow: boolean
+}) {
+  const cells = gateCells(batch)
+  const label = batchPositionLabel(batch, mainSha, index, allBatches)
+  const expired = cells.filter((c) => c.state === 'reconcile')
+  const icon =
+    batch.state === 'publishing'
+      ? 'Done'
+      : batch.blockReason || expired.length || label === 'Stale · restage'
+        ? 'Blocked'
+        : !batch.missing.length && batch.parent === mainSha
+          ? 'Done'
+          : 'In Progress'
+  return (
+    <view className="queueIssue py-2.5 gap-1.5 shrink-0">
+      <view className="flex-row items-center gap-2">
+        <Icon name={icon} />
+        <text className="font-mono text-xs font-medium" numberOfLines={1}>
+          {batch.issues.map((n) => '#' + n).join(', ')}
+        </text>
+        {batch.core && (
+          <view className="pill">
+            <text className="text-[11px] font-medium text-heading">core</text>
+          </view>
+        )}
+        <text className="text-xs text-muted flex-1 min-w-0" numberOfLines={1}>
+          {label} · {batch.head.slice(0, 8)} → {batch.parent.slice(0, 8)}
+        </text>
+        {!narrow && <GatePills cells={cells} />}
+      </view>
+      {narrow && <GatePills cells={cells} wrap />}
+      {!!expired.length && (
+        <text className="text-xs text-danger pl-6" numberOfLines={1}>
+          Confirm stop · {expired.map((c) => c.gate + (c.worker ? ' (' + c.worker + ')' : '')).join(', ')}
+        </text>
+      )}
+      {batch.blockReason && (
+        <text className="text-xs text-danger pl-6" numberOfLines={2}>
+          {batch.blockReason}
+        </text>
+      )}
+    </view>
+  )
+}
 
 type QueueProps = {
   visible: boolean
@@ -159,8 +257,11 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
         )}
       </view>
       {data && !data.stale && (
-        <view className="flex-row px-2 py-1 items-center sectionDivider shrink-0">
-          {['Next', 'Pull requests', 'Issues', 'Plan'].map((name) => (
+        <view className="flex-row flex-wrap px-2 py-1 items-center sectionDivider shrink-0">
+          {(data.authority === 'local-coordinator-only' || hasDirectActivity(data.direct)
+            ? ['Next', 'Fleet', 'Pull requests', 'Issues', 'Plan']
+            : ['Next', 'Pull requests', 'Issues', 'Plan']
+          ).map((name) => (
             <Action
               key={name}
               active={tab === name}
@@ -270,6 +371,242 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
                 </view>
               </pressable>
             )}
+            {data.stale === false && tab === 'Next' && hasDirectActivity(data.direct) && data.direct && (
+              <view className="shrink-0">
+                <view className="flex-row items-center gap-2 section shrink-0">
+                  <Icon name="stack" />
+                  <text className="font-medium flex-1 min-w-0" numberOfLines={1}>
+                    Direct merge queue · {data.direct.batches.length} active · {data.direct.metrics.landedCandidates} landed
+                  </text>
+                  <Action on={() => switchTab('Fleet')}>Fleet</Action>
+                </view>
+                <view className="flex-row items-center row shrink-0">
+                  <Icon name={data.direct.metrics.blockedCandidates ? 'Blocked' : 'Done'} />
+                  <text className="text-xs font-medium text-heading">Bottleneck</text>
+                  <text className="flex-1 min-w-0 text-xs text-muted" numberOfLines={1}>
+                    {data.direct.metrics.bottleneck}
+                    {data.direct.metrics.avgBatchSize > 0 ? ' · avg ' + data.direct.metrics.avgBatchSize + '/batch' : ''}
+                    {data.direct.metrics.bisectedBatches > 0 ? ' · ' + data.direct.metrics.bisectedBatches + ' bisected' : ''}
+                  </text>
+                  {!narrow && (
+                    <text className="text-xs text-muted">
+                      {data.direct.slots.filter((s) => !s.revoked).length} slots
+                    </text>
+                  )}
+                </view>
+                {data.direct.batches.slice(0, 3).map((batch, index) => (
+                  <BatchRow
+                    key={batch.id}
+                    batch={batch}
+                    allBatches={data.direct.batches}
+                    mainSha={data.main.sha}
+                    index={index}
+                    narrow={narrow}
+                  />
+                ))}
+                {data.direct.candidates
+                  .filter((c) => c.state === 'blocked')
+                  .slice(0, 2)
+                  .map((c) => (
+                    <view key={c.id} className="flex-row items-center row shrink-0">
+                      <Icon name="Blocked" />
+                      <text className="font-mono text-xs text-danger">#{c.number}</text>
+                      <text className="flex-1 min-w-0 text-xs text-danger" numberOfLines={1}>
+                        {c.blockReason || 'Blocked candidate'}
+                      </text>
+                    </view>
+                  ))}
+              </view>
+            )}
+            {data.stale === false && tab === 'Fleet' && (
+              <view className="shrink-0">
+                {!data.direct ? (
+                  <text className="notice">
+                    Connect to the designated coordinator to inspect the direct merge queue and enrolled compute slots.
+                  </text>
+                ) : (
+                  <>
+                    <view className="flex-row items-center gap-2 section shrink-0">
+                      <Icon name="stack" />
+                      <text className="font-medium flex-1">Direct-to-main throughput</text>
+                      <text className="text-xs text-muted">
+                        {data.direct.metrics.landedCandidates} landed · {data.direct.metrics.landedBatches} batches
+                      </text>
+                    </view>
+                    <view className="px-4 py-3 gap-2.5 sectionDivider shrink-0">
+                      <view className="flex-row items-center gap-2">
+                        <text className="text-xs font-medium text-heading">Current bottleneck</text>
+                        <text className="flex-1 min-w-0 text-xs text-muted" numberOfLines={1}>
+                          {data.direct.metrics.bottleneck}
+                        </text>
+                      </view>
+                      <view className="flex-row flex-wrap items-center gap-2">
+                        <view className="pill">
+                          <text className="text-[11px] text-heading">
+                            Avg batch {data.direct.metrics.avgBatchSize || 0}
+                          </text>
+                        </view>
+                        <view className="pill">
+                          <text className="text-[11px] text-heading">
+                            Queued {data.direct.metrics.queuedCandidates}
+                          </text>
+                        </view>
+                        <view className={data.direct.metrics.blockedCandidates ? 'pill pillBlocked' : 'pill'}>
+                          <text className={data.direct.metrics.blockedCandidates ? 'text-[11px] text-danger' : 'text-[11px] text-heading'}>
+                            Blocked {data.direct.metrics.blockedCandidates}
+                          </text>
+                        </view>
+                        <view className="pill">
+                          <text className="text-[11px] text-heading">
+                            Bisected {data.direct.metrics.bisectedBatches}
+                          </text>
+                        </view>
+                      </view>
+                      <view className="flex-row items-center gap-1.5">
+                        {gateOrder.map((g) => {
+                          const stat = data.direct.metrics.gates[g]
+                          const tone = stat.waiting > 0 ? 'pill pillActive' : stat.active > 0 ? 'pill pillPass' : 'pill'
+                          return (
+                            <view key={g} className={tone + ' flex-1 min-w-0'}>
+                              <text className="text-[11px] font-medium text-heading" numberOfLines={1}>
+                                {g}
+                              </text>
+                              <text className="text-[11px] text-muted" numberOfLines={1}>
+                                {stat.waiting}w · {stat.active}a{stat.slots !== undefined ? ' · ' + stat.slots + 's' : ''}
+                              </text>
+                            </view>
+                          )
+                        })}
+                      </view>
+                    </view>
+
+                    <view className="flex-row items-center gap-2 section shrink-0">
+                      <Icon name="branch" />
+                      <text className="font-medium flex-1">
+                        Speculative batches · {data.direct.batches.length}
+                      </text>
+                      {data.direct.pendingBisects > 0 && (
+                        <text className="text-xs text-pending">
+                          {data.direct.pendingBisects} bisect pending
+                        </text>
+                      )}
+                    </view>
+                    {data.direct.batches.length ? (
+                      data.direct.batches.map((batch, index) => (
+                        <BatchRow
+                          key={batch.id}
+                          batch={batch}
+                          allBatches={data.direct.batches}
+                          mainSha={data.main.sha}
+                          index={index}
+                          narrow={narrow}
+                        />
+                      ))
+                    ) : (
+                      <text className="notice">No active verification batches. Submit scoped commits to start batching.</text>
+                    )}
+
+                    {!!data.direct.candidates.length && (
+                      <>
+                        <view className="flex-row items-center gap-2 section shrink-0">
+                          <Icon name="check" />
+                          <text className="font-medium flex-1">
+                            Direct candidates · {data.direct.candidates.length}
+                          </text>
+                        </view>
+                        {data.direct.candidates.map((c) => {
+                          const linkedIssue =
+                            [...data.ready, ...data.held].find((i) => i.number === c.number) ??
+                            ({ repo, number: c.number, url: 'https://github.com/' + repo + '/issues/' + c.number } as Ticket)
+                          const icon =
+                            c.state === 'landed'
+                              ? 'Done'
+                              : c.state === 'blocked'
+                                ? 'Blocked'
+                                : c.state === 'batched'
+                                  ? 'In Progress'
+                                  : 'Todo'
+                          return (
+                            <pressable
+                              key={c.id}
+                              onPress={() => select(linkedIssue)}
+                            >
+                              <view className="flex-row items-center row shrink-0">
+                                <Icon name={icon} />
+                                <text className="font-mono text-xs text-muted">#{c.number}</text>
+                                <text className="font-mono text-xs">{(c.landedSha || c.source).slice(0, 8)}</text>
+                                {c.core && (
+                                  <view className="pill">
+                                    <text className="text-[11px] text-heading">core</text>
+                                  </view>
+                                )}
+                                <text
+                                  className={'flex-1 min-w-0 text-xs ' + (c.state === 'blocked' ? 'text-danger' : 'text-muted')}
+                                  numberOfLines={1}
+                                >
+                                  {c.blockReason || c.state}
+                                </text>
+                              </view>
+                            </pressable>
+                          )
+                        })}
+                      </>
+                    )}
+
+                    <view className="flex-row items-center gap-2 section shrink-0">
+                      <Icon name="person" />
+                      <text className="font-medium flex-1">
+                        Compute fleet slots · {data.direct.slots.filter((s) => !s.revoked).length} active
+                      </text>
+                    </view>
+                    {data.direct.slots.length ? (
+                      data.direct.slots.map((slot) => {
+                        const busySlot = hasActiveSlotWork(slot) || Boolean(activeCheckForAgent(data.direct, slot.slot))
+                        const activity = slotActivityLabel(slot, data.direct)
+                        const needsStop = activity.includes('Confirm stop')
+                        return (
+                          <view key={slot.slot} className="flex-row items-center row shrink-0">
+                            <Icon
+                              name={
+                                needsStop
+                                  ? 'Blocked'
+                                  : slot.revoked
+                                    ? 'Not planned'
+                                    : busySlot
+                                      ? 'In Progress'
+                                      : 'Todo'
+                              }
+                            />
+                            <text className={slot.revoked ? 'text-xs text-muted' : 'font-medium'} numberOfLines={1}>
+                              {slot.slot.split('@')[0]}
+                            </text>
+                            <text className="text-xs text-muted flex-1 min-w-0" numberOfLines={1}>
+                              {slot.roles.join(' · ')} · {slot.auth}
+                            </text>
+                            <text
+                              className={
+                                needsStop
+                                  ? 'text-xs text-danger font-medium'
+                                  : slot.revoked
+                                    ? 'text-xs text-muted'
+                                    : 'text-xs text-heading'
+                              }
+                              numberOfLines={1}
+                            >
+                              {activity}
+                            </text>
+                          </view>
+                        )
+                      })
+                    ) : (
+                      <text className="notice">
+                        No fleet slots enrolled yet. Run bakery slot enroll on the coordinator to add machines or cloud VMs.
+                      </text>
+                    )}
+                  </>
+                )}
+              </view>
+            )}
             {data.stale === false && tab === 'Next' && !!data.team?.roster.length && (
               <view className="shrink-0">
                 <view className="flex-row section items-center gap-2">
@@ -279,16 +616,17 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
                 {data.team.roster.map(member => {
                   const claim = data.reservations.find(c=>c.owner===member.agent)
                   const check = data.team.checks.find(c=>c.agent===member.agent && c.outcome==='active')
+                  const directCheck = activeCheckForAgent(data.direct, member.agent)
                   const active = claim ?? check
                   return (
                     <view key={member.agent} className="flex-row items-center row">
-                      <Icon name={active ? 'In Progress' : 'Todo'} />
+                      <Icon name={active || directCheck ? 'In Progress' : 'Todo'} />
                       <text className="font-medium" numberOfLines={1}>{member.agent.split('@')[0]}</text>
                       <text className="text-xs text-muted flex-1 min-w-0" numberOfLines={1}>
-                        {member.role} · {member.agent.split('@')[1]?.slice(0,6)}
+                        {member.role} · {member.capabilities.join(', ')}
                       </text>
-                      <text className="text-xs text-heading">{active?.expires <= Date.now() ? 'Confirm stop' :
-                        claim ? 'Issue #' + claim.number : check ? check.check + ' · PR #' + check.number : 'No assignment'}</text>
+                      <text className="text-xs text-heading">{active?.expires <= Date.now() || directCheck?.reconcile ? 'Confirm stop' :
+                        claim ? 'Issue #' + claim.number : directCheck ? directCheck.gate + ' · #' + directCheck.issues.join(', #') : check ? check.check + ' · PR #' + check.number : 'No assignment'}</text>
                     </view>
                   )
                 })}
@@ -450,18 +788,12 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
                       </view>
                     )}
                     {items.slice(0, tab === 'Next' ? 3 : undefined).map((item) => {
-                      const reason =
-                        'reason' in item && typeof item.reason === 'string'
-                          ? item.reason === 'triage'
-                            ? 'Define work'
-                            : item.reason === 'declare_scope'
-                              ? 'Add scope'
-                              : item.reason.replaceAll('_', ' ')
-                          : ''
-                      const owner =
+                      const rawReason = 'reason' in item && typeof item.reason === 'string' ? item.reason : undefined
+                      const rawOwner =
                         ('owner' in item && typeof item.owner === 'string' && item.owner) ||
                         item.assign ||
                         item.owners.join(', ')
+                      const { reason, owner } = formatHeldMeta(rawReason, rawOwner)
                       const flag = item.priority?.includes(' / ')
                         ? '!'
                         : item.priority?.slice(-2).toUpperCase()
