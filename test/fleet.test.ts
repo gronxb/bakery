@@ -14,7 +14,7 @@ import type { FleetConfig } from '../landing.ts'
 import { reservations } from '../queue.ts'
 import { ticket } from '../src/issues.ts'
 import { capacityFull, team } from '../team.ts'
-import { acquirePoolSlot, loadSlotPool, parseCoordinatorUrl, readWorkerToken, worker } from '../worker.ts'
+import { acquirePoolSlot, loadSlotPool, parseCoordinatorUrl, postWorkerAction, readWorkerToken, worker } from '../worker.ts'
 
 const repo = 'org/repo'
 const cli = fileURLToPath(new URL('../cli/main.ts', import.meta.url))
@@ -606,6 +606,76 @@ test('worker releases leased pool slot immediately if post-acquire startup fails
   const leased = acquirePoolSlot(poolFile)
   assert.equal(leased.slot, single.slot)
   leased.release()
+})
+
+test('postWorkerAction transparently survives coordinator restarts while never retrying auth or conflict refusals', async () => {
+  const sleepCalls: number[] = []
+  const sleep = async (ms: number) => {
+    sleepCalls.push(ms)
+  }
+
+  // 1. ECONNREFUSED -> HTTP 503 (Funnel during restart) -> HTTP 200 succeeds transparently!
+  let attempts = 0
+  const flakySend = (async () => {
+    attempts++
+    if (attempts === 1) {
+      const err = new TypeError('fetch failed') as TypeError & { cause?: { code?: string } }
+      err.cause = { code: 'ECONNREFUSED' }
+      throw err
+    }
+    if (attempts === 2) return new Response('restarting', { status: 503 })
+    return new Response(JSON.stringify({ next: 'wait' }), { status: 200 })
+  }) as unknown as typeof fetch
+
+  const recovered = await postWorkerAction(
+    flakySend,
+    'http://127.0.0.1:4388/worker',
+    { 'Content-Type': 'application/json' },
+    '{"slot":"a@' + uuid1 + '","action":"work","args":{"requestId":"' + uuid1 + '"}}',
+    { retryDelaysMs: [10, 20, 40], sleep },
+  )
+  assert.equal(recovered.ok, true)
+  assert.equal(attempts, 3)
+  assert.deepEqual(sleepCalls, [10, 20])
+  assert.deepEqual(JSON.parse(recovered.text), { next: 'wait' })
+
+  // 2. HTTP 400/403/409/413 (malformed, revoked, stale_assignment, payload too large) are NEVER retried.
+  for (const status of [400, 403, 409, 413]) {
+    let calls = 0
+    const refusedSend = (async () => {
+      calls++
+      return new Response(JSON.stringify({ error: 'refused' }), { status })
+    }) as unknown as typeof fetch
+    const res = await postWorkerAction(
+      refusedSend,
+      'http://127.0.0.1:4388/worker',
+      { 'Content-Type': 'application/json' },
+      '{}',
+      { retryDelaysMs: [10, 20], sleep },
+    )
+    assert.equal(res.ok, false)
+    assert.equal(res.status, status)
+    assert.equal(calls, 1)
+  }
+
+  // 3. Exhausted transient retries return an actionable coordinator_unreachable payload.
+  let downCalls = 0
+  const downSend = (async () => {
+    downCalls++
+    const err = new TypeError('fetch failed') as TypeError & { cause?: { code?: string } }
+    err.cause = { code: 'ECONNREFUSED' }
+    throw err
+  }) as unknown as typeof fetch
+  const failed = await postWorkerAction(
+    downSend,
+    'http://127.0.0.1:4388/worker',
+    { 'Content-Type': 'application/json' },
+    '{}',
+    { retryDelaysMs: [5, 10], sleep },
+  )
+  assert.equal(failed.ok, false)
+  assert.equal(downCalls, 3)
+  assert.equal(JSON.parse(failed.text).code, 'coordinator_unreachable')
 })
 
 test('concurrent bakery worker CLI processes auto-lease distinct slots from one --slot-pool file', async (t) => {

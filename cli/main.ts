@@ -168,6 +168,18 @@ if (args.action === 'worker') {
     bind: args.bind,
     publicHost: args.publicHost,
   })
+  let closing = false
+  const shutdown = async () => {
+    if (closing) return
+    closing = true
+    try {
+      await started.close()
+    } finally {
+      process.exit(0)
+    }
+  }
+  process.once('SIGTERM', shutdown)
+  process.once('SIGINT', shutdown)
   console.log('Bakery coordinator listening on ' + started.addresses.join(', '))
 } else if (
   args.action === 'slot_enroll' ||
@@ -275,20 +287,31 @@ if (args.action === 'worker') {
   try {
     if (args.action === 'integrate' && args.watch) {
       const { setTimeout: delay } = await import('node:timers/promises')
-      while (true) {
+      const stop = new AbortController()
+      const requestStop = () => stop.abort()
+      process.once('SIGTERM', requestStop)
+      process.once('SIGINT', requestStop)
+      while (!stop.signal.aborted) {
         try {
           const result = (await coordinate('integrate', args)) as { next: string }
           console.log(JSON.stringify(result))
-          if (['idle', 'wait'].includes(result.next)) await delay(10000)
+          if (stop.signal.aborted) break
+          if (['idle', 'wait'].includes(result.next)) await delay(10000, undefined, { signal: stop.signal })
         } catch (error) {
+          if (stop.signal.aborted) break
           console.error(error instanceof Error ? error.message : 'Reconcile before retrying.')
-          await delay(30000)
+          try {
+            await delay(30000, undefined, { signal: stop.signal })
+          } catch {
+            break
+          }
         }
       }
+    } else {
+      const result = await coordinate(args.action, args)
+      console.log(JSON.stringify(result, null, 2))
+      if (result && typeof result === 'object' && 'stale' in result && result.stale) process.exitCode = 1
     }
-    const result = await coordinate(args.action, args)
-    console.log(JSON.stringify(result, null, 2))
-    if (result && typeof result === 'object' && 'stale' in result && result.stale) process.exitCode = 1
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Could not read the repository.')
     process.exitCode = 1

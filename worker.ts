@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs'
 import { isIPv4 } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 
 export const slotPattern = /^[a-z0-9][a-z0-9_-]{0,31}@[a-f0-9-]{36}$/
@@ -289,6 +290,101 @@ export function acquirePoolSlot(
   throw Error(`All ${entries.length} local worker slot(s) in pool are currently leased.`)
 }
 
+const defaultRetryDelaysMs = [300, 600, 1200, 2400, 4000, 5000] as const
+const retryableStatuses = new Set([502, 503, 504])
+
+function isTransientFetchError(error: unknown) {
+  if (!(error instanceof Error)) return false
+  if (error.name === 'AbortError' || error.name === 'TimeoutError') return false
+  const cause = (error as { cause?: { code?: string; message?: string } }).cause
+  const code = cause?.code ?? (error as NodeJS.ErrnoException).code
+  if (code && /^(ERR_TLS|CERT_|UNABLE_TO_VERIFY|DEPTH_ZERO|SELF_SIGNED|ERR_INVALID)/i.test(code)) return false
+  if (cause?.message && /redirect|certificate|tls|ssl/i.test(cause.message)) return false
+  if (
+    code &&
+    [
+      'ECONNREFUSED',
+      'ECONNRESET',
+      'EPIPE',
+      'ETIMEDOUT',
+      'EHOSTUNREACH',
+      'ENETUNREACH',
+      'UND_ERR_SOCKET',
+      'UND_ERR_CONNECT_TIMEOUT',
+      'UND_ERR_HEADERS_TIMEOUT',
+    ].includes(code)
+  )
+    return true
+  return error instanceof TypeError && /fetch failed|network|socket|connect/i.test(error.message)
+}
+
+// All worker actions carry an idempotent requestId or fence+head, so retrying transient
+// transport/502/503/504 errors during a coordinator restart never duplicates work.
+export async function postWorkerAction(
+  send: typeof fetch,
+  endpoint: string,
+  headers: Record<string, string>,
+  payload: string,
+  options?: {
+    retryDelaysMs?: readonly number[]
+    timeoutMs?: number
+    sleep?: (ms: number) => Promise<void>
+  },
+): Promise<{ ok: boolean; status: number; text: string }> {
+  const delays = options?.retryDelaysMs ?? defaultRetryDelaysMs
+  const timeoutMs = options?.timeoutMs ?? 120000
+  const sleep = options?.sleep ?? ((ms: number) => delay(ms))
+  const deadline = Date.now() + timeoutMs
+
+  for (let attempt = 0; ; attempt++) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      return {
+        ok: false,
+        status: 503,
+        text: JSON.stringify({
+          code: 'coordinator_unreachable',
+          error: 'Coordinator unreachable before request deadline. Retry with the same requestId.',
+        }),
+      }
+    }
+    try {
+      const response = await send(endpoint, {
+        method: 'POST',
+        headers,
+        body: payload,
+        redirect: 'error',
+        signal: AbortSignal.timeout(remaining),
+      })
+      if (retryableStatuses.has(response.status) && attempt < delays.length) {
+        await response.body?.cancel().catch(() => {})
+        const waitMs = Math.min(delays[attempt], Math.max(0, deadline - Date.now()))
+        if (waitMs > 0) {
+          await sleep(waitMs)
+          continue
+        }
+      }
+      return { ok: response.ok, status: response.status, text: await response.text() }
+    } catch (error) {
+      if (isTransientFetchError(error) && attempt < delays.length) {
+        const waitMs = Math.min(delays[attempt], Math.max(0, deadline - Date.now()))
+        if (waitMs > 0) {
+          await sleep(waitMs)
+          continue
+        }
+      }
+      return {
+        ok: false,
+        status: 503,
+        text: JSON.stringify({
+          code: 'coordinator_unreachable',
+          error: 'Coordinator unreachable during restart or network outage. Retry with the same requestId.',
+        }),
+      }
+    }
+  }
+}
+
 // A remote worker never opens a local coordinator database, keyring or GitHub App key.
 export async function worker(options: {
   url?: string
@@ -298,6 +394,7 @@ export async function worker(options: {
   slotPool?: string
   tokenFile?: string
   fetchImpl?: typeof fetch
+  retryDelaysMs?: readonly number[]
 }) {
   const endpoint = parseCoordinatorUrl(options)
   const poolFile = options.slotPool ?? process.env.BAKERY_WORKER_POOL
@@ -348,14 +445,10 @@ export async function worker(options: {
         async (args) => {
           const headers: Record<string, string> = { 'Content-Type': 'application/json' }
           if (token) headers.Authorization = 'Bearer ' + token
-          const response = await send(endpoint, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ slot, action, args }),
-            redirect: 'error',
-            signal: AbortSignal.timeout(120000),
+          const result = await postWorkerAction(send, endpoint, headers, JSON.stringify({ slot, action, args }), {
+            retryDelaysMs: options.retryDelaysMs,
           })
-          return { isError: !response.ok, content: [{ type: 'text' as const, text: await response.text() }] }
+          return { isError: !result.ok, content: [{ type: 'text' as const, text: result.text }] }
         },
       )
     }
