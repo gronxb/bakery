@@ -206,6 +206,15 @@ export function landingGit(
 
 export type IntegrateOptions = {
   targetChecks?: (tip: string) => Promise<{ sha: string; state: string }>
+  pendingAdvanceCheck?: (tip: string) => Promise<{
+    safeToAdvance: boolean
+    reason?: string
+    workflow?: string
+    queuedRunId?: number | null
+    queuedHead?: string | null
+    runningRunId?: number | null
+    runningHead?: string | null
+  }>
   maxBatchSize?: number
   pipelineDepth?: number
   continuousLanding?: boolean
@@ -257,6 +266,27 @@ async function cycle(
       result.state === 'pending' &&
       queue.batches().some((b) => b.state === 'landed' && b.head === tip)
     ) {
+      if (options.pendingAdvanceCheck) {
+        const guard = await options.pendingAdvanceCheck(tip)
+        if (!guard.safeToAdvance) {
+          return {
+            next: 'wait' as const,
+            head: batch.head,
+            tip,
+            reason: (guard.reason ?? 'target_ci_concurrency_queue') as
+              | 'target_ci_concurrency_queue'
+              | 'workflow_run_not_spawned'
+              | 'target_ci_concurrency_unknown'
+              | 'target_ci',
+            state: 'pending',
+            ...(guard.workflow ? { workflow: guard.workflow } : {}),
+            ...(guard.queuedRunId != null ? { queuedRunId: guard.queuedRunId } : {}),
+            ...(guard.queuedHead ? { queuedHead: guard.queuedHead } : {}),
+            ...(guard.runningRunId != null ? { runningRunId: guard.runningRunId } : {}),
+            ...(guard.runningHead ? { runningHead: guard.runningHead } : {}),
+          }
+        }
+      }
       return
     }
     if (
@@ -320,6 +350,7 @@ async function cycle(
 
   // 3. Land the front batch immediately if all gates passed on the current target tip.
   // Prioritize a 4-gate-verified repair batch so a held normal batch on red main cannot head-of-line block self-healing.
+  let deferredHold: Awaited<ReturnType<typeof publicationHold>> | undefined
   const ready =
     retry ??
     queue
@@ -371,7 +402,20 @@ async function cycle(
           hold.reason === 'target_ci' &&
           !ready.repair &&
           queue.list().some((c) => c.state === 'queued' && c.repair && c.repairBase === tip)
-        if (!pendingRepairOnTip) return hold
+        // When a checking front batch is only waiting on pending main CI / concurrency queue,
+        // hold ONLY landing and keep staging + 4-gate verification running behind it.
+        const keepStagingBehindHold =
+          !retry &&
+          !ready.repair &&
+          (hold.reason === 'target_ci_concurrency_queue' ||
+            hold.reason === 'workflow_run_not_spawned' ||
+            hold.reason === 'target_ci_concurrency_unknown' ||
+            (hold.reason === 'target_ci' && hold.state === 'pending'))
+        if (keepStagingBehindHold) {
+          deferredHold = hold
+        } else if (!pendingRepairOnTip) {
+          return hold
+        }
       } else {
         if (!retry) queue.beginBatch(ready.id, tip)
         git.advance(tip, ready.head, ready.candidateIds.length)
@@ -590,9 +634,11 @@ async function cycle(
         issues: b.issues,
         core: b.core,
       })),
+      ...(deferredHold ? { landingHold: deferredHold } : {}),
       ...(bisected ? { bisected } : {}),
     }
   }
+  if (deferredHold) return deferredHold
   const active = queue.batches().filter((b) => b.state === 'checking')
   if (active.length) return { next: 'wait' as const, head: active[0].head, batches: active.length }
   return { next: 'idle' as const, ...(bisected ? { bisected } : {}) }

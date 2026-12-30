@@ -37,7 +37,7 @@ function fixture(t: test.TestContext) {
     db.prepare('INSERT INTO candidate_checks(repo,request,payload) VALUES(?,?,?)').run(repo, gate,
       JSON.stringify({ id: 'batch', head, gate, agent: gate, outcome: 'pass', count: 1, evidence: 'checked' }))
   }
-  const run = { event: 'push', status: 'completed', head_branch: 'main', head_sha: head, path: '.github/workflows/parity.yml', conclusion: 'success' }
+  const run = { id: 101, event: 'push', status: 'completed', head_branch: 'main', head_sha: head, path: '.github/workflows/parity.yml', conclusion: 'success' }
   const io = {
     async get(path: string) {
       const local = path.replace('repos/' + repo + '/', '')
@@ -45,7 +45,9 @@ function fixture(t: test.TestContext) {
       if (local === 'branches/main') return { commit: { sha: main } }
       if (local.startsWith('compare/' + sha + '...' + head)) return { status: 'ahead', merge_base_commit: { sha } }
       if (local.startsWith('compare/' + head + '...' + main)) return { status: 'ahead', merge_base_commit: { sha: head } }
-      if (local.startsWith('actions/runs?')) return { total_count: 2, workflow_runs: [run, { ...run, path: '.github/workflows/macos.yml' }] }
+      if (local.startsWith('actions/runs?')) return { total_count: 2, workflow_runs: [run, { ...run, id: 102, path: '.github/workflows/macos.yml' }] }
+      if (local.startsWith('actions/runs/101/jobs') || local.startsWith('actions/runs/102/jobs'))
+        return { total_count: 2, jobs: [{ id: 1 }, { id: 2 }] }
       if (local.startsWith('commits/' + head + '/check-runs')) return { total_count: 1, check_runs: [{ name: 'tests', conclusion: 'success' }] }
       if (local.startsWith('commits/' + head + '/status')) return { total_count: 0, statuses: [] }
       throw Error('unexpected ' + local)
@@ -149,4 +151,81 @@ test('both mandatory main workflows must still be green when publishing', async 
     }))
     assert.deepEqual(issue.labels.map(l => l.name), ['bakery:ready','keep'])
   }
+})
+
+test('cancelled jobs=0 push workflow run cannot mark verified, while a newer approved green rerun with jobs > 0 succeeds', async (t) => {
+  const { queue, issue, io, run } = fixture(t)
+  await acceptDirect(queue, receipt, 'linux', io.get)
+
+  const parityRun = { ...run, id: 52714740001, path: '.github/workflows/parity.yml', conclusion: 'success' }
+  const evictedMacRun = {
+    ...run,
+    id: 52714740004,
+    path: '.github/workflows/macos.yml',
+    status: 'completed',
+    conclusion: 'cancelled',
+  }
+
+  // 1. Evicted cancelled run (jobs=0) MUST fail closed with exact run ID and NEVER add bakery:verified.
+  await assert.rejects(
+    verifyDirect(queue, input, {
+      ...io,
+      async get(path) {
+        if (path.includes('/actions/runs?')) return { total_count: 2, workflow_runs: [parityRun, evictedMacRun] }
+        if (path.includes('/actions/runs/52714740004/jobs')) return { total_count: 0, jobs: [] }
+        if (path.includes('/actions/runs/52714740001/jobs')) return { total_count: 5, jobs: [{ id: 1 }] }
+        return io.get(path)
+      },
+    }),
+    /52714740004.*cancelled/i,
+  )
+  assert.deepEqual(issue.labels.map((l) => l.name), ['bakery:ready', 'keep'])
+
+  // 2. Even a phantom success with 0 jobs MUST fail closed.
+  const zeroJobSuccess = { ...evictedMacRun, id: 52714740009, conclusion: 'success' }
+  await assert.rejects(
+    verifyDirect(queue, input, {
+      ...io,
+      async get(path) {
+        if (path.includes('/actions/runs?')) return { total_count: 2, workflow_runs: [parityRun, zeroJobSuccess] }
+        if (path.includes('/actions/runs/52714740009/jobs')) return { total_count: 0, jobs: [] }
+        if (path.includes('/actions/runs/52714740001/jobs')) return { total_count: 5, jobs: [{ id: 1 }] }
+        return io.get(path)
+      },
+    }),
+    /0 jobs/i,
+  )
+  assert.deepEqual(issue.labels.map((l) => l.name), ['bakery:ready', 'keep'])
+
+  // 2b. Missing or non-positive run ID MUST also fail closed (never skip jobs > 0 verification).
+  await assert.rejects(
+    verifyDirect(queue, input, {
+      ...io,
+      async get(path) {
+        if (path.includes('/actions/runs?'))
+          return {
+            total_count: 2,
+            workflow_runs: [parityRun, { ...evictedMacRun, id: undefined, conclusion: 'success' }],
+          }
+        if (path.includes('/actions/runs/52714740001/jobs')) return { total_count: 5, jobs: [{ id: 1 }] }
+        return io.get(path)
+      },
+    }),
+    /Missing numeric run ID/i,
+  )
+  assert.deepEqual(issue.labels.map((l) => l.name), ['bakery:ready', 'keep'])
+
+  // 3. Once a maintainer explicitly approves a rerun that succeeds with jobs > 0, verifyDirect succeeds.
+  const rerunMacSuccess = { ...evictedMacRun, id: 52720000000, conclusion: 'success' }
+  await verifyDirect(queue, input, {
+    ...io,
+    async get(path) {
+      if (path.includes('/actions/runs?'))
+        return { total_count: 3, workflow_runs: [parityRun, evictedMacRun, rerunMacSuccess] }
+      if (path.includes('/actions/runs/52720000000/jobs')) return { total_count: 3, jobs: [{ id: 1 }] }
+      if (path.includes('/actions/runs/52714740001/jobs')) return { total_count: 5, jobs: [{ id: 1 }] }
+      return io.get(path)
+    },
+  })
+  assert.deepEqual(issue.labels.map((l) => l.name), ['keep', 'bakery:verified'])
 })

@@ -1,4 +1,4 @@
-import type { Dashboard } from './coordinator.ts'
+import { isDirectFleet, type Dashboard } from './coordinator.ts'
 
 import type { Ticket } from './src/issues.ts'
 
@@ -57,7 +57,10 @@ export function frame(board: Dashboard, limit: number, reservationOnly = false) 
   const briefs: Brief[] = []
   if (board.stale === true) return { ...common, stale: true, truncated: false, reason: board.error, briefs }
   const { main, branch, pulls, ready, held } = board
-  if (main.state !== 'passed')
+  const mainBlocksSwarm = isDirectFleet(board.direct)
+    ? main.state !== 'passed' && main.state !== 'pending'
+    : main.state !== 'passed'
+  if (mainBlocksSwarm)
     briefs.push({
       kind: 'inspect_main',
       readOnly: true,
@@ -167,6 +170,7 @@ export function frame(board: Dashboard, limit: number, reservationOnly = false) 
     main,
     progress: board.progress,
     recovery: board.recovery,
+    saturation: board.recovery.saturation,
     approvals:board.approvals,
     awaitingMain: board.team?.awaitingMain ?? [],
     handoffs: pulls.flatMap((p) =>

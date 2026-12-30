@@ -21,7 +21,16 @@ import { runtimeStatus, type RuntimeInfo } from './runtime.ts'
 import { database } from './engine.ts'
 import { dataDir } from './paths.ts'
 import { plan, reservations, pullLinks, validClaim, matchesTask, type Claim } from './queue.ts'
-import { branchTip, checks, mainChecks, overview, gate, openPulls } from './delivery.ts'
+import {
+  branchTip,
+  checks,
+  mainChecks,
+  mainPushQueue,
+  overview,
+  gate,
+  openPulls,
+  type MainPushQueueStatus,
+} from './delivery.ts'
 import { coordinatorLabel, configuredFor } from './setup.ts'
 import { ensureLabels, designated } from './labels.ts'
 
@@ -263,7 +272,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     return candidates(db, repo).inspectRequest(actor, args.requestId)
   }
   let local: ReturnType<typeof coordinator> = null
-  async function readDirectSnapshot() {
+  async function readDirectSnapshot(liveMain?: { sha: string; branch: string }) {
     const { candidates } = await import('./candidates.ts')
     const { fleetSlots } = await import('./fleet.ts')
     let config
@@ -280,11 +289,31 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       .list(config)
       .map(({ device, ...visible }) => visible)
     const activeCaps = slots.filter((s) => !s.revoked).map((s) => s.roles)
+    let pushQueue: MainPushQueueStatus | undefined
+    if (liveMain && repo === bakeNative && liveMain.branch === 'main') {
+      const recentLanded = queue
+        .batches()
+        .filter((b) => b.state === 'landed')
+        .sort((a, b) => (b.landedAt ?? 0) - (a.landedAt ?? 0))
+        .slice(0, 10)
+        .map((b) => ({ head: b.head, issues: b.issues }))
+      try {
+        pushQueue = await mainPushQueue(get, root, liveMain.sha, repo, liveMain.branch, recentLanded)
+      } catch {
+        pushQueue = {
+          safeToAdvance: false,
+          reason: 'target_ci_concurrency_unknown',
+          workflows: [],
+          cancelledMainRuns: [],
+        }
+      }
+    }
     return {
       ...queue.status(),
       metrics: queue.metrics(activeCaps),
       slots,
       ...(config?.continuousLanding ? { continuousLanding: true } : {}),
+      ...(pushQueue ? { pushQueue } : {}),
     } as DirectSnapshot
   }
   async function readIssues() {
@@ -366,7 +395,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if ((await auth('status')).id !== id) throw Error('Account changed')
     if (local && !snapshot.delivery.truncated && maxActive !== undefined)
       team(db, repo).setCapacity(maxActive)
-    const direct = local ? await readDirectSnapshot() : null
+    const direct = local
+      ? await readDirectSnapshot({ sha: snapshot.delivery.main.sha, branch: snapshot.delivery.branch })
+      : null
     const previous = store.cached(key)?.data.approvals
     const board = dashboard(
       repo,
@@ -464,6 +495,16 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           targetChecks: repo === bakeNative && config.target === 'main'
             ? (tip) => mainChecks(get, root, tip, repo, config.target)
             : undefined,
+          pendingAdvanceCheck:
+            repo === bakeNative && config.target === 'main'
+              ? async (tip) => {
+                  try {
+                    return await mainPushQueue(get, root, tip, repo, config.target)
+                  } catch {
+                    return { safeToAdvance: false, reason: 'target_ci_concurrency_unknown' }
+                  }
+                }
+              : undefined,
         },
       )
     }
@@ -1041,6 +1082,18 @@ export type DirectSnapshot = ReturnType<ReturnType<typeof createCandidates>['sta
   metrics: ReturnType<ReturnType<typeof createCandidates>['metrics']>
   slots: Omit<ReturnType<ReturnType<typeof createFleetSlots>['list']>[number], 'device'>[]
   continuousLanding?: boolean
+  pushQueue?: MainPushQueueStatus
+}
+
+export function isDirectFleet(direct?: DirectSnapshot | null) {
+  return Boolean(
+    direct &&
+      (direct.continuousLanding ||
+        direct.slots.length ||
+        direct.batches.length ||
+        direct.candidates.length ||
+        direct.staleChecks.length),
+  )
 }
 
 export type Dashboard =
@@ -1175,39 +1228,46 @@ export function dashboard(
       (b) => b.state === 'checking' && !b.blockReason && b.parent === delivery.main.sha && !b.missing.length,
     ),
   )
+  const directFleet = isDirectFleet(direct)
   const clear = !progress.issues && !progress.pulls && !progress.awaitingMain && !progress.active && !directPending
   const next = delivery.truncated
     ? 'refresh_required'
     : main === 'failed' || main === 'cancelled'
       ? 'restore_main_ci'
-      : main !== 'passed'
-        ? 'inspect_main_ci'
-        : progress.awaitingMain || directReadyToLand
-          ? 'verify_landing'
-          : clear
-            ? roster
-              ? 'complete'
-              : 'confirm_with_coordinator'
-            : roster?.work.length
-              ? 'follow_handoff'
-              : pulls.some(
-                    (p) =>
-                      !('handoff' in p && p.handoff) &&
-                      !p.inspection &&
-                      p.nextAction !== 'Parked' &&
-                      (!p.draft ||
-                        p.blocker ||
-                        ['FAILURE', 'ERROR'].includes(p.ci) ||
-                        p.review === 'CHANGES_REQUESTED'),
-                  )
-                ? 'inspect_pull_gates'
-                : ready.length
-                  ? 'claim_scoped_work'
-                  : progress.active || directPending
-                    ? 'monitor_workers'
-                    : pulls.length
-                      ? 'reconcile_pulls'
-                      : 'triage'
+      : main === 'pending' && directFleet
+        ? ready.length
+          ? 'claim_scoped_work'
+          : progress.active || directPending
+            ? 'monitor_workers'
+            : 'inspect_main_ci'
+        : main !== 'passed'
+          ? 'inspect_main_ci'
+          : progress.awaitingMain || directReadyToLand
+            ? 'verify_landing'
+            : clear
+              ? roster
+                ? 'complete'
+                : 'confirm_with_coordinator'
+              : roster?.work.length
+                ? 'follow_handoff'
+                : pulls.some(
+                      (p) =>
+                        !('handoff' in p && p.handoff) &&
+                        !p.inspection &&
+                        p.nextAction !== 'Parked' &&
+                        (!p.draft ||
+                          p.blocker ||
+                          ['FAILURE', 'ERROR'].includes(p.ci) ||
+                          p.review === 'CHANGES_REQUESTED'),
+                    )
+                  ? 'inspect_pull_gates'
+                  : ready.length
+                    ? 'claim_scoped_work'
+                    : progress.active || directPending
+                      ? 'monitor_workers'
+                      : pulls.length
+                        ? 'reconcile_pulls'
+                        : 'triage'
   const full = roster?.maxActive != null && progress.active >= roster.maxActive
   const reservationChecks = claims.map((claim) => {
     const { fence, ...visible } = claim
@@ -1381,7 +1441,7 @@ export function dashboard(
       url: p.url,
     }))
   const primaryBlocker =
-    main !== 'passed'
+    main !== 'passed' && main !== 'pending'
       ? {
           kind: 'main_ci' as const,
           sha: delivery.main.sha,
@@ -1399,6 +1459,121 @@ export function dashboard(
       ),
   ).length
   const uncertain = Boolean(delivery.truncated || main === 'unknown')
+
+  const batchHoldReason = (
+    b: NonNullable<DirectSnapshot>['batches'][number],
+    unclaimed: string[],
+  ): 'main_ci_failed' | 'main_ci_action_required' | 'final_gate_awaits_main_ci' | 'repair_not_needed' | null => {
+    if (b.state !== 'checking' || b.blockReason || !chainedBatches.has(b.id) || !unclaimed.length) return null
+    if (b.repair) {
+      if (main === 'passed') return 'repair_not_needed'
+      if (
+        b.repairBase === delivery.main.sha &&
+        b.parent === delivery.main.sha &&
+        (main === 'failed' || main === 'cancelled')
+      )
+        return null
+      return 'final_gate_awaits_main_ci'
+    }
+    if (main === 'failed' || main === 'cancelled') return 'main_ci_failed'
+    if (main === 'action_required') return 'main_ci_action_required'
+    const ownPendingLanding =
+      Boolean(direct?.continuousLanding) &&
+      Boolean(direct?.lastLandedHead) &&
+      direct?.lastLandedHead === delivery.main.sha
+    if (main === 'pending' && !ownPendingLanding && unclaimed.length === 1) return 'final_gate_awaits_main_ci'
+    return null
+  }
+
+  const candidatesToCheck =
+    !uncertain && authority === 'local-coordinator-only' && direct
+      ? direct.batches
+          .filter((b) => b.state === 'checking' && !b.blockReason && chainedBatches.has(b.id))
+          .map((b) => {
+            const unclaimed = b.missing.filter((g) => !b.checks.some((c) => c.gate === g && c.outcome === 'active'))
+            return { batch: b, unclaimed, hold: batchHoldReason(b, unclaimed) }
+          })
+          .filter((entry) => entry.unclaimed.length > 0)
+      : []
+  const heldNormalGates = new Set(
+    candidatesToCheck.filter((entry) => entry.hold !== null && !entry.batch.repair).flatMap((entry) => entry.unclaimed),
+  )
+  const heldRepairGates = new Set(
+    candidatesToCheck.filter((entry) => entry.hold !== null && entry.batch.repair).flatMap((entry) => entry.unclaimed),
+  )
+  const actionableCandidates = candidatesToCheck
+    .filter((entry) => entry.hold === null)
+    .sort((a, b) => Number(Boolean(b.batch.repair)) - Number(Boolean(a.batch.repair)))
+    .map((entry) => ({
+      ...entry,
+      unclaimed: entry.unclaimed.filter((g) =>
+        entry.batch.repair ? !heldRepairGates.has(g) : !heldNormalGates.has(g) && !heldRepairGates.has(g),
+      ),
+    }))
+    .filter((entry) => entry.unclaimed.length > 0)
+  const actionableVerify = actionableCandidates[0]
+  const heldVerify = candidatesToCheck.find((entry) => entry.hold !== null)
+
+  const hasActiveRepairCandidate = Boolean(
+    direct?.candidates.some(
+      (c) => c.repair && c.repairBase === delivery.main.sha && (c.state === 'queued' || c.state === 'batched'),
+    ),
+  )
+  const readyRepair =
+    main === 'failed' || main === 'cancelled'
+      ? [...ready, ...held.filter((h) => h.reason === 'capacity')].find((r) => isRepairLabels(r.labels))
+      : undefined
+  const runnableVerifications = actionableCandidates.reduce((sum, entry) => sum + entry.unclaimed.length, 0)
+  const runnableBuilds =
+    !uncertain && authority === 'local-coordinator-only'
+      ? main === 'passed' || main === 'pending'
+        ? ready.length
+        : readyRepair && !hasActiveRepairCandidate
+          ? 1
+          : 0
+      : 0
+  const hasRunnableWork = runnableVerifications > 0 || runnableBuilds > 0
+  const enrolledSlots = direct ? direct.slots.filter((s) => !s.revoked).length : 0
+  const allSlotsRevoked = Boolean(direct && direct.slots.length > 0 && enrolledSlots === 0)
+  const activeSlotsCount = activeReservations.length + activeVerifications.length
+  const idleSlots = Math.max(0, enrolledSlots - activeSlotsCount)
+  const slotsExhausted = enrolledSlots > 0 && idleSlots === 0
+  const saturation = {
+    enrolledSlots,
+    activeSlots: activeSlotsCount,
+    idleSlots,
+    runnableBuilds,
+    runnableVerifications,
+    shouldDispatch:
+      !uncertain &&
+      !expiredOrStopRequired.length &&
+      !full &&
+      !allSlotsRevoked &&
+      !slotsExhausted &&
+      hasRunnableWork,
+    reason: uncertain
+      ? 'refresh_required'
+      : expiredOrStopRequired.length
+        ? 'confirm_stop_before_dispatch'
+        : full
+          ? 'capacity_full'
+          : allSlotsRevoked
+            ? 'no_enrolled_slots'
+            : slotsExhausted
+              ? 'all_slots_busy'
+              : hasRunnableWork
+                ? main === 'pending'
+                  ? 'main_ci_pending_keep_builders_and_verifiers_saturated'
+                  : main === 'failed' || main === 'cancelled'
+                    ? 'repair_lane_runnable'
+                    : 'runnable_work_available'
+                : main === 'pending'
+                  ? 'waiting_on_main_ci'
+                  : main === 'failed' || main === 'cancelled' || main === 'action_required'
+                    ? 'main_ci_blocked'
+                    : 'queue_clear',
+  }
+
   const waitingStatus = uncertain
     ? ('refresh_required' as const)
     : expiredOrStopRequired.length
@@ -1407,15 +1582,17 @@ export function dashboard(
         ? ('main_ci_blocked' as const)
         : activeReservations.length || activeVerifications.length
           ? ('active_work' as const)
-          : main === 'pending'
-            ? ('main_ci_pending' as const)
-            : externalApprovalCount && !ready.length && !directPending
-              ? ('awaiting_external_approval' as const)
-              : clear
-                ? roster
-                  ? ('complete' as const)
-                  : ('confirm_with_coordinator' as const)
-                : ('ready' as const)
+          : hasRunnableWork
+            ? ('ready' as const)
+            : main === 'pending'
+              ? ('main_ci_pending' as const)
+              : externalApprovalCount && !ready.length && !directPending
+                ? ('awaiting_external_approval' as const)
+                : clear
+                  ? roster
+                    ? ('complete' as const)
+                    : ('confirm_with_coordinator' as const)
+                  : ('ready' as const)
 
   const nextPermittedActions: { action: string; reason: string; readOnly: boolean; ref?: string }[] = []
   if (uncertain) {
@@ -1432,6 +1609,46 @@ export function dashboard(
         'Confirm expired or superseded workers have stopped before releasing; never force-reclaim live work.',
       readOnly: false,
       ref: expiredOrStopRequired[0].ref,
+    })
+  }
+  // Put runnable verification, repair, and build actions FIRST so a pending main CI run
+  // never causes orchestrators to pause idle builders or verifiers.
+  if (actionableVerify) {
+    nextPermittedActions.push({
+      action: 'verify_candidate',
+      reason:
+        (actionableVerify.batch.repair ? 'Priority repair batch: claim ' : 'Claim ') +
+        'an unclaimed independent gate (' +
+        actionableVerify.unclaimed.join(', ') +
+        ') via bakery_candidate_take; do not duplicate active work.',
+      readOnly: false,
+      ref: actionableVerify.batch.issues.map((n) => '#' + n).join(', '),
+    })
+  }
+  if (!uncertain && readyRepair && !hasActiveRepairCandidate && authority === 'local-coordinator-only') {
+    nextPermittedActions.push({
+      action: 'claim_repair_work',
+      reason:
+        'Claim scoped repair issue #' +
+        readyRepair.number +
+        ' on failing ' +
+        delivery.branch +
+        ' ' +
+        delivery.main.sha.slice(0, 7) +
+        ' via bakery_work; normal work stays held.',
+      readOnly: false,
+      ref: '#' + readyRepair.number,
+    })
+  }
+  if (!uncertain && (main === 'passed' || main === 'pending') && ready.length && authority === 'local-coordinator-only') {
+    nextPermittedActions.push({
+      action: 'claim_scoped_work',
+      reason:
+        main === 'pending'
+          ? 'Main CI is pending; keep all idle builders saturated via bakery_work({ waitSeconds: 25 }) (only final main push waits for concurrency slot).'
+          : 'Reserve one independent ready issue via bakery_work/bakery_take with a stable requestId.',
+      readOnly: false,
+      ref: '#' + ready[0].number,
     })
   }
   if (primaryBlocker && (main === 'failed' || main === 'cancelled')) {
@@ -1457,133 +1674,56 @@ export function dashboard(
       readOnly: true,
       ref: delivery.main.sha.slice(0, 7),
     })
-  } else if (primaryBlocker && main === 'pending') {
+  } else if (main === 'pending') {
     nextPermittedActions.push({
       action: 'wait_main_ci',
-      reason: 'Main CI is running on ' + delivery.main.sha.slice(0, 7) + '; hold merges until green.',
+      reason:
+        direct?.pushQueue && !direct.pushQueue.safeToAdvance
+          ? 'Main CI concurrency slot busy on ' +
+            delivery.main.sha.slice(0, 7) +
+            '; only final main push waits while builders, staging, and 4-gate verification continue.'
+          : 'Main CI is running on ' +
+            delivery.main.sha.slice(0, 7) +
+            '; keep builders and verifiers running while landings follow CI policy.',
       readOnly: true,
       ref: delivery.main.sha.slice(0, 7),
     })
   }
-  const batchHoldReason = (
-    b: NonNullable<DirectSnapshot>['batches'][number],
-    unclaimed: string[],
-  ): 'main_ci_failed' | 'main_ci_action_required' | 'final_gate_awaits_main_ci' | 'repair_not_needed' | null => {
-    if (b.state !== 'checking' || b.blockReason || !chainedBatches.has(b.id) || !unclaimed.length) return null
-    if (b.repair) {
-      if (main === 'passed') return 'repair_not_needed'
-      if (
-        b.repairBase === delivery.main.sha &&
-        b.parent === delivery.main.sha &&
-        (main === 'failed' || main === 'cancelled')
-      )
-        return null
-      return 'final_gate_awaits_main_ci'
-    }
-    if (main === 'failed' || main === 'cancelled') return 'main_ci_failed'
-    if (main === 'action_required') return 'main_ci_action_required'
-    const ownPendingLanding =
-      Boolean(direct?.continuousLanding) &&
-      Boolean(direct?.lastLandedHead) &&
-      direct?.lastLandedHead === delivery.main.sha
-    if (main === 'pending' && !ownPendingLanding && unclaimed.length === 1) return 'final_gate_awaits_main_ci'
-    return null
-  }
-  if (!uncertain && authority === 'local-coordinator-only' && direct) {
-    const candidatesToCheck = direct.batches
-      .filter((b) => b.state === 'checking' && !b.blockReason && chainedBatches.has(b.id))
-      .map((b) => {
-        const unclaimed = b.missing.filter((g) => !b.checks.some((c) => c.gate === g && c.outcome === 'active'))
-        return { batch: b, unclaimed, hold: batchHoldReason(b, unclaimed) }
-      })
-      .filter((entry) => entry.unclaimed.length > 0)
-    const heldNormalGates = new Set(
-      candidatesToCheck.filter((entry) => entry.hold !== null && !entry.batch.repair).flatMap((entry) => entry.unclaimed),
-    )
-    const heldRepairGates = new Set(
-      candidatesToCheck.filter((entry) => entry.hold !== null && entry.batch.repair).flatMap((entry) => entry.unclaimed),
-    )
-    const actionable = candidatesToCheck
-      .filter((entry) => entry.hold === null)
-      .sort((a, b) => Number(Boolean(b.batch.repair)) - Number(Boolean(a.batch.repair)))
-      .map((entry) => ({
-        ...entry,
-        unclaimed: entry.unclaimed.filter((g) =>
-          entry.batch.repair ? !heldRepairGates.has(g) : !heldNormalGates.has(g) && !heldRepairGates.has(g),
-        ),
-      }))
-      .find((entry) => entry.unclaimed.length > 0)
-    const held = candidatesToCheck.find((entry) => entry.hold !== null)
-    if (actionable) {
-      nextPermittedActions.push({
-        action: 'verify_candidate',
-        reason:
-          (actionable.batch.repair ? 'Priority repair batch: claim ' : 'Claim ') +
-          'an unclaimed independent gate (' +
-          actionable.unclaimed.join(', ') +
-          ') via bakery_candidate_take; do not duplicate active work.',
-        readOnly: false,
-        ref: actionable.batch.issues.map((n) => '#' + n).join(', '),
-      })
-    }
-    if (held) {
-      const ref = held.batch.issues.map((n) => '#' + n).join(', ')
-      nextPermittedActions.push({
-        action: 'wait_main_ci_before_final_gate',
-        reason:
-          held.unclaimed.length === 1
-            ? 'Final unclaimed gate (' +
-              held.unclaimed[0] +
-              ') held until ' +
-              delivery.branch +
-              ' CI passes (current state: ' +
-              main +
-              ').'
-            : 'Remaining gates (' +
-              held.unclaimed.join(', ') +
-              ') held while ' +
-              delivery.branch +
-              ' CI is ' +
-              main +
-              '.',
-        readOnly: true,
-        ref,
-      })
-    }
-  }
-  const hasActiveRepairCandidate = Boolean(
-    direct?.candidates.some(
-      (c) => c.repair && c.repairBase === delivery.main.sha && (c.state === 'queued' || c.state === 'batched'),
-    ),
-  )
-  const readyRepair =
-    main === 'failed' || main === 'cancelled'
-      ? [...ready, ...held.filter((h) => h.reason === 'capacity')].find((r) => isRepairLabels(r.labels))
-      : undefined
-  if (!uncertain && readyRepair && !hasActiveRepairCandidate && authority === 'local-coordinator-only') {
+  if (heldVerify) {
+    const ref = heldVerify.batch.issues.map((n) => '#' + n).join(', ')
     nextPermittedActions.push({
-      action: 'claim_repair_work',
+      action: 'wait_main_ci_before_final_gate',
       reason:
-        'Claim scoped repair issue #' +
-        readyRepair.number +
-        ' on failing ' +
-        delivery.branch +
-        ' ' +
-        delivery.main.sha.slice(0, 7) +
-        ' via bakery_work; normal work stays held.',
-      readOnly: false,
-      ref: '#' + readyRepair.number,
+        heldVerify.unclaimed.length === 1
+          ? 'Final unclaimed gate (' +
+            heldVerify.unclaimed[0] +
+            ') held until ' +
+            delivery.branch +
+            ' CI passes (current state: ' +
+            main +
+            ').'
+          : 'Remaining gates (' +
+            heldVerify.unclaimed.join(', ') +
+            ') held while ' +
+            delivery.branch +
+            ' CI is ' +
+            main +
+            '.',
+      readOnly: true,
+      ref,
     })
   }
-  if (!uncertain && (main === 'passed' || main === 'pending') && ready.length && authority === 'local-coordinator-only') {
+  const cancelledMainRuns = direct?.pushQueue?.cancelledMainRuns ?? []
+  for (const run of cancelledMainRuns) {
     nextPermittedActions.push({
-      action: 'claim_scoped_work',
+      action: 'recover_cancelled_main_ci',
       reason:
-        main === 'pending'
-          ? 'Main CI is running; keep builders busy by reserving an independent ready issue via bakery_work/bakery_take (merges stay held until main turns green).'
-          : 'Reserve one independent ready issue via bakery_take/bakery_claim with a stable requestId.',
-      readOnly: false,
-      ref: '#' + ready[0].number,
+        `Main push CI run ${run.runId} (${run.workflow}) for ${run.head.slice(0, 7)} (` +
+        `${run.issues.map((n) => '#' + n).join(', ')}) was cancelled` +
+        `${run.jobsCount === 0 ? ' with 0 jobs (concurrency eviction)' : ''}; ` +
+        'do not mark verified. Explicit maintainer approval required before rerun.',
+      readOnly: true,
+      ref: `run:${run.runId} ${run.head.slice(0, 7)}`,
     })
   }
   if (!uncertain && externalApprovalCount) {
@@ -1603,6 +1743,19 @@ export function dashboard(
       sha: delivery.main.sha,
       state: main,
       primaryBlocker,
+      ...(direct?.pushQueue
+        ? {
+            concurrencyQueue: {
+              safeToAdvance: direct.pushQueue.safeToAdvance,
+              ...(direct.pushQueue.reason ? { reason: direct.pushQueue.reason } : {}),
+              ...(direct.pushQueue.workflow ? { workflow: direct.pushQueue.workflow } : {}),
+              ...(direct.pushQueue.queuedRunId != null ? { queuedRunId: direct.pushQueue.queuedRunId } : {}),
+              ...(direct.pushQueue.queuedHead ? { queuedHead: direct.pushQueue.queuedHead } : {}),
+              workflows: direct.pushQueue.workflows,
+            },
+          }
+        : {}),
+      ...(cancelledMainRuns.length ? { cancelledMainRuns } : {}),
     },
     candidates: {
       queued: direct?.metrics.queuedCandidates ?? 0,
@@ -1637,6 +1790,7 @@ export function dashboard(
       explicitStopCount: expiredOrStopRequired.length,
       externalApprovalCount,
     },
+    saturation,
     nextPermittedActions,
   }
 

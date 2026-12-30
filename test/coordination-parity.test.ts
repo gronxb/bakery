@@ -1046,4 +1046,273 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   assert.equal(sqliteOverlay[999], undefined)
   assert.equal(sqliteOverlay[13], undefined)
   void c11
+
+  // mainPushQueue detects concurrency-group queued slot (preventing jobs=0 eviction) and surfaces cancelled exact-SHA runs in recovery queue.
+  const { mainPushQueue } = await import('../delivery.ts')
+  const shaRun = 'd'.repeat(40)
+  const shaQueued = '9'.repeat(40)
+  const shaNext = 'e'.repeat(40)
+  const busyQueue = await mainPushQueue(
+    async (path: string) => {
+      if (path.includes('/actions/runs?')) {
+        return {
+          total_count: 3,
+          workflow_runs: [
+            { id: 52714740001, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success', html_url: 'https://github.com/gronxb/bake-native/actions/runs/52714740001' },
+            { id: 52714740004, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'queued', conclusion: null, html_url: 'https://github.com/gronxb/bake-native/actions/runs/52714740004' },
+            { id: 52710920937, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaRun, status: 'in_progress', conclusion: null, html_url: 'https://github.com/gronxb/bake-native/actions/runs/52710920937' },
+          ],
+        }
+      }
+      throw Error('unexpected ' + path)
+    },
+    'repos/gronxb/bake-native',
+    shaQueued,
+    'gronxb/bake-native',
+    'main',
+  )
+  assert.equal(busyQueue.safeToAdvance, false)
+  assert.equal(busyQueue.reason, 'target_ci_concurrency_queue')
+  assert.equal(busyQueue.workflow, '.github/workflows/macos.yml')
+  assert.equal(busyQueue.queuedRunId, 52714740004)
+  assert.equal(busyQueue.queuedHead, shaQueued)
+
+  // Once shaRun finishes and shaQueued moves to in_progress (0 queued runs), advancing into the pending slot is safe.
+  const freeQueue = await mainPushQueue(
+    async (path: string) => {
+      if (path.includes('/actions/runs?')) {
+        return {
+          total_count: 3,
+          workflow_runs: [
+            { id: 52714740001, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success', html_url: '' },
+            { id: 52714740004, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'in_progress', conclusion: null, html_url: '' },
+            { id: 52710920937, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaRun, status: 'completed', conclusion: 'success', html_url: '' },
+          ],
+        }
+      }
+      throw Error('unexpected ' + path)
+    },
+    'repos/gronxb/bake-native',
+    shaQueued,
+    'gronxb/bake-native',
+    'main',
+  )
+  assert.equal(freeQueue.safeToAdvance, true)
+
+  // Evicted cancelled run (jobs=0) on a landed batch is exposed in recovery queue with exact runId and readOnly=true (no auto-rerun).
+  const evictedQueue = await mainPushQueue(
+    async (path: string) => {
+      if (path.includes('/actions/runs?')) {
+        return {
+          total_count: 3,
+          workflow_runs: [
+            { id: 52716071780, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaNext, status: 'in_progress', conclusion: null, html_url: 'https://github.com/gronxb/bake-native/actions/runs/52716071780' },
+            { id: 52716071779, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: shaNext, status: 'completed', conclusion: 'success', html_url: '' },
+            { id: 52714740004, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'cancelled', html_url: 'https://github.com/gronxb/bake-native/actions/runs/52714740004' },
+          ],
+        }
+      }
+      if (path.includes('/actions/runs/52714740004/jobs')) return { total_count: 0, jobs: [] }
+      throw Error('unexpected ' + path)
+    },
+    'repos/gronxb/bake-native',
+    shaNext,
+    'gronxb/bake-native',
+    'main',
+    [{ head: shaQueued, issues: [1633, 1632] }],
+  )
+  assert.equal(evictedQueue.cancelledMainRuns.length, 1)
+  assert.equal(evictedQueue.cancelledMainRuns[0].runId, 52714740004)
+  assert.equal(evictedQueue.cancelledMainRuns[0].jobsCount, 0)
+  assert.equal(evictedQueue.cancelledMainRuns[0].evicted, true)
+  assert.equal(evictedQueue.cancelledMainRuns[0].requiresApproval, true)
+
+  const evictedBoard = dashboard(
+    'gronxb/bake-native',
+    'local-coordinator-only',
+    { ...delivery, main: { sha: shaNext, state: 'pending', count: 1, problems: [] } },
+    rowsFull,
+    [],
+    4,
+    [],
+    emptyTeam,
+    [],
+    { ...direct, pushQueue: evictedQueue },
+  )
+  assert.equal(evictedBoard.recovery.main.cancelledMainRuns?.[0].runId, 52714740004)
+  const recoverAction = evictedBoard.recovery.nextPermittedActions.find((a) => a.action === 'recover_cancelled_main_ci')
+  assert.ok(recoverAction)
+  assert.equal(recoverAction.readOnly, true)
+  assert.ok(recoverAction.reason.includes('52714740004'))
+  assert.ok(recoverAction.reason.includes('0 jobs'))
+
+  // Fail-closed concurrency checks: truncated page, malformed null runs, unspawned tip run, and >1 running runs.
+  const truncatedQueue = await mainPushQueue(
+    async () => ({
+      total_count: 5,
+      workflow_runs: [
+        { id: 1, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success' },
+      ],
+    }),
+    'repos/gronxb/bake-native',
+    shaQueued,
+    'gronxb/bake-native',
+    'main',
+  )
+  assert.equal(truncatedQueue.safeToAdvance, false)
+  assert.equal(truncatedQueue.reason, 'target_ci_concurrency_unknown')
+
+  const malformedQueue = await mainPushQueue(
+    async () => ({ workflow_runs: null }),
+    'repos/gronxb/bake-native',
+    shaQueued,
+    'gronxb/bake-native',
+    'main',
+  )
+  assert.equal(malformedQueue.safeToAdvance, false)
+  assert.equal(malformedQueue.reason, 'target_ci_concurrency_unknown')
+
+  const unspawnedQueue = await mainPushQueue(
+    async () => ({
+      total_count: 1,
+      workflow_runs: [
+        { id: 1, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success' },
+      ],
+    }),
+    'repos/gronxb/bake-native',
+    shaQueued,
+    'gronxb/bake-native',
+    'main',
+  )
+  assert.equal(unspawnedQueue.safeToAdvance, false)
+  assert.equal(unspawnedQueue.reason, 'workflow_run_not_spawned')
+
+  const multiRunningQueue = await mainPushQueue(
+    async () => ({
+      total_count: 3,
+      workflow_runs: [
+        { id: 1, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success' },
+        { id: 2, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'in_progress', conclusion: null },
+        { id: 3, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaRun, status: 'in_progress', conclusion: null },
+      ],
+    }),
+    'repos/gronxb/bake-native',
+    shaQueued,
+    'gronxb/bake-native',
+    'main',
+  )
+  assert.equal(multiRunningQueue.safeToAdvance, false)
+  assert.equal(multiRunningQueue.reason, 'target_ci_concurrency_queue')
+
+  // System-enforced zero-idle saturation: on pending main with ready issues, primaryBlocker is null,
+  // waiting.status is 'ready' (NOT 'main_ci_pending'), saturation.shouldDispatch is true,
+  // runnable work comes FIRST in nextPermittedActions, and direct-mode swarm frame does not block on inspect_main.
+  const pendingSaturatedBoard = dashboard(
+    'gronxb/bake-native',
+    'local-coordinator-only',
+    { ...delivery, main: { sha: shaNext, state: 'pending', count: 1, problems: [] } },
+    rowsFull,
+    [],
+    4,
+    [],
+    emptyTeam,
+    [],
+    { ...direct, batches: [], candidates: [] },
+  )
+  assert.equal(pendingSaturatedBoard.next, 'claim_scoped_work')
+  assert.equal(pendingSaturatedBoard.recovery.main.primaryBlocker, null)
+  assert.equal(pendingSaturatedBoard.recovery.waiting.status, 'ready')
+  assert.equal(pendingSaturatedBoard.recovery.saturation.shouldDispatch, true)
+  assert.ok(pendingSaturatedBoard.recovery.saturation.runnableBuilds > 0)
+  assert.equal(pendingSaturatedBoard.recovery.nextPermittedActions[0]?.action, 'claim_scoped_work')
+  const directWave = frame(pendingSaturatedBoard, 4)
+  assert.equal(directWave.stale, false)
+  assert.equal(directWave.next, 'claim_scoped_work')
+  assert.ok(!directWave.briefs.some((b) => b.kind === 'inspect_main'))
+  assert.equal('saturation' in directWave && directWave.saturation?.shouldDispatch, true)
+
+  // Empty direct board on pending main keeps next === 'inspect_main_ci' and waiting.status === 'main_ci_pending'.
+  const emptyDirectPending = dashboard(
+    'gronxb/bake-native',
+    'local-coordinator-only',
+    { ...delivery, main: { sha: shaNext, state: 'pending', count: 1, problems: [] } },
+    [],
+    [],
+    4,
+    [],
+    zeroTeam,
+    [],
+    {
+      ...direct,
+      batches: [],
+      candidates: [],
+      staleChecks: [],
+      metrics: { ...direct.metrics, queuedCandidates: 0, activeBatches: 0, blockedCandidates: 0 },
+    },
+  )
+  assert.equal(emptyDirectPending.next, 'inspect_main_ci')
+  assert.equal(emptyDirectPending.recovery.waiting.status, 'main_ci_pending')
+  assert.equal(emptyDirectPending.recovery.saturation.shouldDispatch, false)
+
+  // Saturation respects both zero idle slots (all_slots_busy) and operator maxActive ceiling (capacity_full).
+  const oneSlot = direct.slots.filter((s) => !s.revoked).slice(0, 1)
+  const activeClaimForBusy = {
+    generation: 1,
+    number: rowsFull[0].number,
+    owner: oneSlot[0].slot,
+    revision: rowsFull[0].revision,
+    scope: rowsFull[0].scope,
+    parentUrl: null,
+    assignment: null,
+    fence: 'f-busy',
+    expires: Date.now() + 600000,
+  }
+  const allBusyBoard = dashboard(
+    'gronxb/bake-native',
+    'local-coordinator-only',
+    { ...delivery, main: { sha: shaNext, state: 'pending', count: 1, problems: [] } },
+    rowsFull,
+    [activeClaimForBusy],
+    4,
+    [],
+    emptyTeam,
+    [],
+    { ...direct, slots: oneSlot, batches: [], candidates: [] },
+  )
+  assert.equal(allBusyBoard.recovery.saturation.idleSlots, 0)
+  assert.equal(allBusyBoard.recovery.saturation.shouldDispatch, false)
+  assert.equal(allBusyBoard.recovery.saturation.reason, 'all_slots_busy')
+
+  const cappedTeam = { ...emptyTeam, maxActive: 1 }
+  const capacityFullBoard = dashboard(
+    'gronxb/bake-native',
+    'local-coordinator-only',
+    { ...delivery, main: { sha: shaNext, state: 'pending', count: 1, problems: [] } },
+    rowsFull,
+    [activeClaimForBusy],
+    4,
+    [],
+    cappedTeam,
+    [],
+    { ...direct, batches: [], candidates: [] },
+  )
+  assert.equal(capacityFullBoard.next, 'monitor_workers')
+  assert.equal(capacityFullBoard.recovery.saturation.shouldDispatch, false)
+  assert.equal(capacityFullBoard.recovery.saturation.reason, 'capacity_full')
+
+  // Live PR-mode coordinator with empty DirectSnapshot still emits inspect_main on pending main.
+  const prModeEmptyDirect = dashboard(
+    'gronxb/bake-native',
+    'local-coordinator-only',
+    { ...delivery, main: { sha: shaNext, state: 'pending', count: 1, problems: [] } },
+    rowsFull,
+    [],
+    4,
+    [],
+    emptyTeam,
+    [],
+    { ...direct, continuousLanding: undefined, slots: [], batches: [], candidates: [], staleChecks: [] },
+  )
+  assert.equal(prModeEmptyDirect.next, 'inspect_main_ci')
+  assert.ok(frame(prModeEmptyDirect, 4).briefs.some((b) => b.kind === 'inspect_main'))
 })

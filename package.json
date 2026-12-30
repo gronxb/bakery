@@ -4,7 +4,9 @@
   "private": true,
   "packageManager": "pnpm@11.25.0",
   "type": "module",
-  "bin": { "bakery": "./cli/main.ts" },
+  "bin": {
+    "bakery": "./cli/main.ts"
+  },
   "scripts": {
     "test": "node --test test/*.test.ts",
     "build": "pnpm run build:auth && bake package desktop --target mac --viewport 1280x800 --no-sign --no-notarize",
@@ -19,6 +21,7 @@
     "build:auth": "mkdir -p dist && swiftc shared/GitHubSession.swift macos/Auth.swift -o dist/BakeryAuth",
     "build:windows": "bake package desktop --target windows --viewport 1280x800 --no-sign",
     "typecheck": "tsc --noEmit",
+    "verify:tla": "tla specs/continuous-landing.tla.ts && tla specs/worker-recovery.tla.ts",
     "mcp:setup": "node setup.ts"
   },
   "dependencies": {
@@ -44,6 +47,7 @@
     "@types/react": "^19.3.4",
     "postcss": "8.5.35",
     "tailwindcss": "4.3.5",
+    "tla": "^0.0.35",
     "typescript": "5.9.3"
   }
 }

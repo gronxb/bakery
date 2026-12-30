@@ -11,5 +11,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["*.ts", "src", "cli", "test", "migration", "windows"]
+  "include": ["*.ts", "src", "cli", "test", "migration", "windows", "specs"]
 }

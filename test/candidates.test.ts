@@ -1039,3 +1039,92 @@ test('continuousLanding advances speculative batches on own pending landed tip, 
   assert.equal(woken, true)
   assert.ok(Date.now() - t0 < 1500)
 })
+
+test('continuousLanding holds landing when concurrency group already has a queued run, keeps staging & verification running behind it, and lands once queued slot clears', async (t) => {
+  const { remote, git, queue, writer, submit, passBatch, base } = fixture(t, 4)
+  const validate = async () => {}
+
+  // Batch 1 lands on green main.
+  submit(1, { owner: 'b1@11111111-1111-4111-8111-111111111111' })
+  await integrate(queue, writer, validate, { maxBatchSize: 1, pipelineDepth: 4, continuousLanding: true })
+  const b1 = queue.batches().find((b) => b.state === 'checking')!
+  passBatch(b1.head)
+  const land1 = await integrate(queue, writer, validate, {
+    maxBatchSize: 1,
+    pipelineDepth: 4,
+    continuousLanding: true,
+    targetChecks: async (tip) => ({ sha: tip, state: 'passed' }),
+  })
+  assert.equal(land1.next, 'landed')
+  const tip1 = writer.tip()
+
+  // Batch 2 is staged and passes all 4 gates while tip1 is pending on main.
+  git('fetch', remote, 'main')
+  submit(2, { fromBase: tip1, owner: 'b2@22222222-2222-4222-8222-222222222222' })
+  await integrate(queue, writer, validate, { maxBatchSize: 1, pipelineDepth: 4, continuousLanding: true })
+  const b2 = queue.batches().find((b) => b.state === 'checking')!
+  passBatch(b2.head)
+
+  // Simulate GitHub Actions macos.yml concurrency group: older SHA running + tip1 queued (run 52714740004).
+  // Submit candidate 3 while landing is held: landing MUST hold (no eviction!) AND candidate 3 MUST still stage behind b2!
+  submit(3, { fromBase: tip1, owner: 'b3@33333333-3333-4333-8333-333333333333' })
+  let concurrencySafe = false
+  const opts = {
+    maxBatchSize: 1,
+    pipelineDepth: 4,
+    continuousLanding: true,
+    targetChecks: async (tip: string) => ({ sha: tip, state: 'pending' }),
+    pendingAdvanceCheck: async (tip: string) =>
+      concurrencySafe
+        ? { safeToAdvance: true }
+        : {
+            safeToAdvance: false,
+            reason: 'target_ci_concurrency_queue',
+            workflow: '.github/workflows/macos.yml',
+            queuedRunId: 52714740004,
+            queuedHead: tip,
+            runningRunId: 52710920937,
+            runningHead: base,
+          },
+  }
+  const duringHold = await integrate(queue, writer, validate, opts)
+  // Landing did NOT advance main (preventing GitHub Actions from cancelling run 52714740004),
+  // yet candidate 3 was STILL staged speculatively behind b2 for immediate 4-gate verification!
+  assert.equal(writer.tip(), tip1)
+  assert.equal(duringHold.next, 'verify')
+  const landingHold = 'landingHold' in duringHold ? duringHold.landingHold : undefined
+  assert.equal(landingHold?.reason, 'target_ci_concurrency_queue')
+  assert.equal(landingHold && 'queuedRunId' in landingHold ? landingHold.queuedRunId : undefined, 52714740004)
+  const b3 = queue.batches().find((b) => b.state === 'checking' && b.parent === b2.head)!
+  assert.ok(b3, 'candidate 3 should stage speculatively behind held front batch b2')
+
+  // Next tick with nothing new to stage reports explicit concurrency queue hold with exact queuedRunId.
+  const waitingHold = await integrate(queue, writer, validate, opts)
+  assert.equal(waitingHold.next, 'wait')
+  assert.equal('reason' in waitingHold ? waitingHold.reason : undefined, 'target_ci_concurrency_queue')
+  assert.equal('queuedRunId' in waitingHold ? waitingHold.queuedRunId : undefined, 52714740004)
+  assert.equal(writer.tip(), tip1)
+
+  // Meanwhile verification on b3 keeps progressing while b2 waits on concurrency slot.
+  passBatch(b3.head)
+
+  // Once older run completes and tip1 moves from queued -> in_progress (0 queued runs), b2 lands immediately!
+  concurrencySafe = true
+  const land2 = await integrate(queue, writer, validate, opts)
+  assert.equal(land2.next, 'landed')
+  assert.equal(land2.head, b2.head)
+  assert.equal(writer.tip(), b2.head)
+
+  // Interrupted publishing ('retry') held on target_ci_concurrency_queue MUST return wait directly
+  // and MUST NOT stage a competing batch on tip bypassing the publishing batch.
+  const tip2 = writer.tip()
+  queue.beginBatch(b3.id, tip2)
+  git('fetch', remote, 'main')
+  submit(4, { fromBase: tip2, owner: 'b4@44444444-4444-4444-8444-444444444444' })
+  concurrencySafe = false
+  const retryHold = await integrate(queue, writer, validate, opts)
+  assert.equal(retryHold.next, 'wait')
+  assert.equal('reason' in retryHold ? retryHold.reason : undefined, 'target_ci_concurrency_queue')
+  assert.equal(queue.batches().filter((b) => b.state === 'checking').length, 0)
+  assert.equal(writer.tip(), tip2)
+})

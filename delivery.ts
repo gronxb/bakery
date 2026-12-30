@@ -142,6 +142,202 @@ export async function mainChecks(get: Get, root: string, sha: string, repo: stri
   return { ...base, state, problems }
 }
 
+export type CancelledMainRun = {
+  runId: number
+  workflow: string
+  head: string
+  issues: number[]
+  conclusion: 'cancelled'
+  jobsCount: number | null
+  evicted: boolean
+  url: string
+  requiresApproval: true
+  nextAction: 'approve_ci_rerun_or_reverify'
+}
+
+export type MainWorkflowQueueState = {
+  workflow: string
+  safeToAdvance: boolean
+  reason?: 'target_ci_concurrency_queue' | 'workflow_run_not_spawned' | 'target_ci'
+  tipRunId: number | null
+  tipStatus: string | null
+  tipConclusion: string | null
+  runningRunId: number | null
+  runningHead: string | null
+  queuedRunId: number | null
+  queuedHead: string | null
+}
+
+export type MainPushQueueStatus = {
+  safeToAdvance: boolean
+  reason?: 'target_ci_concurrency_queue' | 'workflow_run_not_spawned' | 'target_ci_concurrency_unknown' | 'target_ci'
+  workflow?: string
+  queuedRunId?: number | null
+  queuedHead?: string | null
+  runningRunId?: number | null
+  runningHead?: string | null
+  workflows: MainWorkflowQueueState[]
+  cancelledMainRuns: CancelledMainRun[]
+}
+
+// Inspect active GitHub Actions push runs on main across all SHAs so continuousLanding never pushes
+// while a mandatory workflow's concurrency group already has a queued/pending run (which causes
+// GitHub Actions to cancel the queued run with jobs=0 and destroy exact-SHA main CI evidence).
+// Also surfaces cancelled/evicted exact-SHA runs on recently landed batches for read-only recovery.
+export async function mainPushQueue(
+  get: Get,
+  root: string,
+  tipSha: string,
+  repo: string,
+  branch: string,
+  landedBatches: readonly { head: string; issues: readonly number[] }[] = [],
+): Promise<MainPushQueueStatus> {
+  if (repo.toLowerCase() !== bakeNative || branch !== 'main') {
+    return { safeToAdvance: true, workflows: [], cancelledMainRuns: [] }
+  }
+  const runs = await get(root + '/actions/runs?event=push&branch=main&per_page=100')
+  const workflowRuns: {
+    id?: number
+    path?: string
+    event?: string
+    head_branch?: string
+    head_sha?: string
+    status?: string
+    conclusion?: string | null
+    html_url?: string
+  }[] | null = Array.isArray(runs?.workflow_runs) ? runs.workflow_runs : null
+  if (!workflowRuns) {
+    return {
+      safeToAdvance: false,
+      reason: 'target_ci_concurrency_unknown',
+      workflows: [],
+      cancelledMainRuns: [],
+    }
+  }
+  const totalCount = Number(runs?.total_count ?? workflowRuns.length)
+  const oldestOnPage = workflowRuns[workflowRuns.length - 1]
+  if (
+    !Number.isFinite(totalCount) ||
+    (workflowRuns.length < 100 && totalCount > workflowRuns.length) ||
+    (workflowRuns.length >= 100 &&
+      totalCount > workflowRuns.length &&
+      (!oldestOnPage || oldestOnPage.status !== 'completed'))
+  ) {
+    return {
+      safeToAdvance: false,
+      reason: 'target_ci_concurrency_unknown',
+      workflows: [],
+      cancelledMainRuns: [],
+    }
+  }
+
+  const workflows: MainWorkflowQueueState[] = []
+  let blocker:
+    | {
+        reason: 'target_ci_concurrency_queue' | 'workflow_run_not_spawned' | 'target_ci'
+        workflow: string
+        queuedRunId: number | null
+        queuedHead: string | null
+        runningRunId: number | null
+        runningHead: string | null
+      }
+    | undefined
+
+  for (const wf of REQUIRED_MAIN_WORKFLOWS) {
+    const wfRuns = workflowRuns
+      .filter((r) => r.path === wf && r.event === 'push' && r.head_branch === 'main')
+      .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
+    const tipRun = wfRuns.find((r) => r.head_sha === tipSha)
+    const active = wfRuns.filter((r) => r.status !== 'completed')
+    const running = active.filter((r) => r.status === 'in_progress')
+    const queued = active.filter((r) => r.status !== 'in_progress')
+
+    let safe = true
+    let reason: MainWorkflowQueueState['reason']
+    if (!tipRun) {
+      safe = false
+      reason = 'workflow_run_not_spawned'
+    } else if (queued.length > 0 || running.length > 1) {
+      safe = false
+      reason = 'target_ci_concurrency_queue'
+    } else if (tipRun.status === 'completed' && tipRun.conclusion !== 'success') {
+      safe = false
+      reason = 'target_ci'
+    }
+    const wfState: MainWorkflowQueueState = {
+      workflow: wf,
+      safeToAdvance: safe,
+      ...(reason ? { reason } : {}),
+      tipRunId: tipRun?.id ? Number(tipRun.id) : null,
+      tipStatus: tipRun?.status ?? null,
+      tipConclusion: tipRun?.conclusion ?? null,
+      runningRunId: running[0]?.id ? Number(running[0].id) : null,
+      runningHead: running[0]?.head_sha ?? null,
+      queuedRunId: queued[0]?.id ? Number(queued[0].id) : null,
+      queuedHead: queued[0]?.head_sha ?? null,
+    }
+    workflows.push(wfState)
+    if (!safe && !blocker && reason) {
+      blocker = {
+        reason,
+        workflow: wf,
+        queuedRunId: wfState.queuedRunId,
+        queuedHead: wfState.queuedHead,
+        runningRunId: wfState.runningRunId,
+        runningHead: wfState.runningHead,
+      }
+    }
+  }
+
+  const cancelledMainRuns: CancelledMainRun[] = []
+  const seenHeads = new Set<string>()
+  const recentLanded = landedBatches.filter((b) => {
+    if (!b.head || seenHeads.has(b.head)) return false
+    seenHeads.add(b.head)
+    return true
+  }).slice(0, 10)
+
+  for (const landed of recentLanded) {
+    for (const wf of REQUIRED_MAIN_WORKFLOWS) {
+      const matching = workflowRuns
+        .filter((r) => r.path === wf && r.event === 'push' && r.head_branch === 'main' && r.head_sha === landed.head)
+        .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
+      if (!matching.length) continue
+      const hasSuccess = matching.some((r) => r.status === 'completed' && r.conclusion === 'success')
+      const hasActive = matching.some((r) => r.status !== 'completed')
+      const latest = matching[0]
+      if (!hasSuccess && !hasActive && latest.status === 'completed' && latest.conclusion === 'cancelled' && latest.id) {
+        let jobsCount: number | null = null
+        try {
+          const jobs = await get(root + '/actions/runs/' + latest.id + '/jobs?per_page=1')
+          jobsCount = Number(jobs?.total_count ?? (Array.isArray(jobs?.jobs) ? jobs.jobs.length : 0))
+        } catch {
+          jobsCount = null
+        }
+        cancelledMainRuns.push({
+          runId: Number(latest.id),
+          workflow: wf,
+          head: landed.head,
+          issues: [...landed.issues],
+          conclusion: 'cancelled',
+          jobsCount,
+          evicted: jobsCount === 0,
+          url: latest.html_url || '',
+          requiresApproval: true,
+          nextAction: 'approve_ci_rerun_or_reverify',
+        })
+      }
+    }
+  }
+
+  return {
+    safeToAdvance: !blocker,
+    ...(blocker ?? {}),
+    workflows,
+    cancelledMainRuns,
+  }
+}
+
 export async function branchTip(get: Get, root: string, branch: string): Promise<string> {
   const ref = await get(root + '/branches/' + encodeURIComponent(branch))
   const sha = ref?.commit?.sha

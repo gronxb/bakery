@@ -70,11 +70,63 @@ export async function verifyDirect(queue: Queue, input: Landing, io: StageIO) {
       checks(io.get, root, head),
       io.get(root + '/actions/runs?event=push&branch=main&head_sha=' + head + '&per_page=100'),
     ])
-    if (ci.state !== 'passed' || runs.total_count !== runs.workflow_runs.length ||
-        !REQUIRED_MAIN_WORKFLOWS.every(path => runs.workflow_runs.some(r => r.path === path)) ||
-        !runs.workflow_runs.every(r => r.event === 'push' && r.head_branch === 'main' &&
-          r.head_sha === head && r.status === 'completed' && r.conclusion === 'success'))
+    const workflowRuns: {
+      id?: number
+      path?: string
+      event?: string
+      head_branch?: string
+      head_sha?: string
+      status?: string
+      conclusion?: string | null
+    }[] = Array.isArray(runs?.workflow_runs) ? runs.workflow_runs : []
+    if (ci.state !== 'passed' || runs.total_count !== workflowRuns.length)
       throw Error('Successful main push CI required for the exact batch.')
+    const winningRuns: typeof workflowRuns = []
+    for (const path of REQUIRED_MAIN_WORKFLOWS) {
+      const wfRuns = workflowRuns
+        .filter((r) => r.path === path && r.event === 'push' && r.head_branch === 'main' && r.head_sha === head)
+        .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
+      const latest = wfRuns[0]
+      if (!latest) throw Error(`Missing main push CI workflow ${path} for ${head.slice(0, 7)}.`)
+      if (latest.status === 'completed' && latest.conclusion === 'cancelled') {
+        throw Error(
+          `Main push CI workflow ${path} run ${latest.id ?? 'unknown'} was cancelled for ${head.slice(0, 7)}; never mark verified without an approved rerun.`,
+        )
+      }
+      if (latest.status !== 'completed' || latest.conclusion !== 'success') {
+        throw Error('Successful main push CI required for the exact batch.')
+      }
+      winningRuns.push(latest)
+    }
+    const otherOk = workflowRuns.every((r) => {
+      if (r.event !== 'push' || r.head_branch !== 'main' || r.head_sha !== head) return false
+      if (r.status === 'completed' && r.conclusion === 'success') return true
+      // Allow a superseded older cancelled attempt ONLY when a newer run for the exact same mandatory workflow succeeded.
+      if (
+        r.status === 'completed' &&
+        r.conclusion === 'cancelled' &&
+        REQUIRED_MAIN_WORKFLOWS.includes(r.path as (typeof REQUIRED_MAIN_WORKFLOWS)[number]) &&
+        winningRuns.some((w) => w.path === r.path && Number(w.id ?? 0) > Number(r.id ?? 0))
+      ) {
+        return true
+      }
+      return false
+    })
+    if (!otherOk) throw Error('Successful main push CI required for the exact batch.')
+    for (const latest of winningRuns) {
+      if (!(typeof latest.id === 'number' && latest.id > 0)) {
+        throw Error(
+          `Missing numeric run ID for main push CI workflow ${latest.path} on ${head.slice(0, 7)}; cannot verify jobs > 0.`,
+        )
+      }
+      const jobs = await io.get(root + '/actions/runs/' + latest.id + '/jobs?per_page=1')
+      const totalJobs = Number(jobs?.total_count ?? (Array.isArray(jobs?.jobs) ? jobs.jobs.length : 0))
+      if (!(totalJobs > 0)) {
+        throw Error(
+          `Main push CI workflow ${latest.path} run ${latest.id} had 0 jobs for ${head.slice(0, 7)}; cannot mark verified.`,
+        )
+      }
+    }
   }
   await confirmCI()
   await moveStage(number, 'ready', 'verified', {
