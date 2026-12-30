@@ -29,3 +29,19 @@ The current Bakery train command is a preview. It passes no trusted approvals to
 - Demonstrate competing writers, approval withdrawal, moving base, restart during publication and rollback in a sandbox. Drain the incumbent before enabling the replacement. A rollback stops the new writer and reconciles any in-flight train first.
 
 Measure verified landings per day, review wait, time from approval to green main, duplicate starts, invalidated checks and regressions. Compare similar risk and size cohorts. A single queue snapshot can expose missed work but cannot establish a throughput improvement.
+
+## Direct-to-main comparison
+
+[Poteto's coordinator diagram](https://x.com/poteto/status/2137749795133354178/photo/1) separates direction, feature work and performance work. The sole writer lands a linear history without PRs. The [verification diagram](https://x.com/poteto/status/2137749795133354178/photo/5) shows independent builders and reviewers, batches of at most three, core work alone, and Linux, macOS and Windows gating the exact proposed commit. The [setup guide](https://x.com/poteto/status/2137749795133354178/photo/9) also evaluates changes to skills against a baseline.
+
+Bakery currently anchors verification to a PR. The handoff, evidence and recovery records use a PR number and a head/base pair. The train planner returns a preview of up to eight riders. A GitHub installation token with write permission would leave these differences intact.
+
+For a no-PR pilot, use a separate sandbox branch and the following acceptance criteria.
+
+1. Identify an immutable submission by repository, issue, base, candidate SHA and worker. Keep an optional PR link for existing work. Reserve the same issue and paths across both intake methods.
+2. Build a linear candidate on the observed base before testing. Start with one change. Test independent batches of two or three only after single-change recovery works. Isolate core and performance-sensitive changes. Do not rewrite or squash the tested commit after collecting evidence.
+3. Require independent review and completed, nonempty test receipts on all three operating systems for the exact candidate. Reject missing, skipped, withdrawn or stale evidence. Compare platform results by candidate, never by branch name.
+4. Advance the target only from the expected old tip to the tested descendant. If the response is lost, inspect ancestry and the recorded receipt. A moved base requires a new candidate and fresh results.
+5. On failure, isolate subsets and retest each rebuilt candidate. If both halves pass separately, quarantine the interaction. Do not infer a single faulty change or publish an untested combination.
+
+BakeNative currently requires a PR and named checks on main. Its heavy Linux jobs recognize train branches and macOS normally runs after landing. Keep the protected writer in place during the pilot. A PR-free cutover needs a separately reviewed repository policy and equivalent pre-landing workflows. A temporary integration PR can remove manual PR handling from workers while preserving existing branch rules, but remains a PR-based workflow.

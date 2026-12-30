@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import { plan, reservations } from '../queue.ts'
+import { plan, pullLinks, reservations } from '../queue.ts'
 import { ticket } from '../src/issues.ts'
 import { designated, ensureLabels, definitions } from '../labels.ts'
 import { gate } from '../delivery.ts'
@@ -302,7 +302,7 @@ test('a newly opened PR holds overlapping claims, retries and renewals while unr
   const queue = reservations(db, 'org/repo')
   const rows = [task(1, 'src/a'), task(2, 'docs'), task(3, 'src')]
   const first = queue.claim(rows, 1, 'agent', 'request', 'r1', rows[0].scope)
-  const linked = new Map([[3, { direct: true, prs: [101] }]])
+  const linked = new Map([[3, { direct: [101], possible: [] }]])
   assert.throws(() => queue.claim(rows, 1, 'agent', 'request', 'r1', rows[0].scope, linked), /conflicted/)
   assert.throws(() => queue.finish(1, first.fence, false, rows, linked), /conflicted/)
   queue.finish(1, first.fence, true)
@@ -330,4 +330,15 @@ test('a stack target advancing during review invalidates the gate even on a stab
   )
   assert.equal(result.target.sha, 'a')
   assert.equal(result.next, 'refresh')
+})
+
+test('a PR touching a shared declaration holds the issue without claiming to implement it', () => {
+  const rows = [task(1, 'src/index.d.ts')]
+  const overlap = { number: 12, issues: [], files: ['src/index.d.ts'] }
+  const linked = { number: 15, issues: [1], files: ['src/index.d.ts'] }
+  const board = plan(rows, [], 2, pullLinks([overlap], rows))
+  assert.deepEqual(board.ready, [])
+  assert.equal(board.held[0].reason, 'Check overlap with PR #12')
+  assert.equal(plan(rows, [], 2, pullLinks([overlap, linked], rows)).held[0].reason,
+    'PR #15 · Check overlap with PR #12')
 })

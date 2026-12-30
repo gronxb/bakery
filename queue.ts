@@ -44,7 +44,7 @@ function overlaps(a: Scope, b: Scope) {
   )
 }
 
-type Links = Map<number, { direct: boolean; prs: number[] }>
+type Links = Map<number, { direct: number[]; possible: number[] }>
 export function pullLinks(pulls: { number: number; issues: number[]; files?: string[] }[], rows: Ticket[]) {
   const linked: Links = new Map()
   for (const pull of pulls) {
@@ -55,11 +55,10 @@ export function pullLinks(pulls: { number: number; issues: number[]; files?: str
       if (row.scope && (unknown || (files && overlaps(row.scope, files)))) touched.add(row.number)
     }
     for (const n of touched) {
-      const prior = linked.get(n)
-      linked.set(n, {
-        direct: prior?.direct || pull.issues.includes(n),
-        prs: [...(prior?.prs ?? []), pull.number],
-      })
+      const refs = linked.get(n) ?? { direct: [], possible: [] }
+      const group = pull.issues.includes(n) ? refs.direct : refs.possible
+      group.push(pull.number)
+      linked.set(n, refs)
     }
   }
   return linked
@@ -71,7 +70,7 @@ export function plan(rows: Ticket[], claims: Claim[], limit: number, linked: Lin
   const busy = rows.filter(
     (r) =>
       r.group !== 'Closed' &&
-      ((linked.get(r.number)?.direct && !!r.scope) ||
+      ((linked.get(r.number)?.direct.length && !!r.scope) ||
         (r.group === 'Active' && r.stage !== 'Blocked' && (r.scope || r.workflow !== 'unplanned')) ||
         ['running', 'review', 'train', 'verify', 'conflict'].includes(r.workflow) ||
         r.owners.length > 0),
@@ -88,8 +87,13 @@ export function plan(rows: Ticket[], claims: Claim[], limit: number, linked: Lin
     const wait = (reason: string) =>
       held.push({ number, reason, owner: claim?.owner || row.owners.join(',') || undefined })
     if (claim) wait(claim.expires <= Date.now() ? 'confirm_worker_stopped' : 'claimed')
-    else if (linked.has(number)) wait('PR #' + linked.get(number).prs.join(', #'))
-    else if (row.priority?.includes(' / ')) wait('conflicting_priorities')
+    else if (linked.has(number)) {
+      const { direct, possible } = linked.get(number)
+      wait([
+        direct.length && 'PR #' + direct.join(', #'),
+        possible.length && 'Check overlap with PR #' + possible.join(', #'),
+      ].filter(Boolean).join(' · '))
+    } else if (row.priority?.includes(' / ')) wait('conflicting_priorities')
     else if (row.children) wait('split_into_children')
     else if (workflow === 'unplanned' && row.group === 'Active') wait('check_status_or_owner')
     else if (workflow !== 'ready') wait(workflow === 'unplanned' ? 'triage' : workflow)

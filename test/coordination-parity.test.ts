@@ -203,7 +203,7 @@ test('an unscoped parent with an open PR holds only files the PR changes, includ
   )
   assert.deepEqual(
     board.held.map((i) => i.reason),
-    ['PR #501', 'PR #501'],
+    ['PR #501', 'Check overlap with PR #501'],
   )
 })
 
