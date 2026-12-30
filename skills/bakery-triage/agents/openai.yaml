@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bakery Triage"
+  short_description: "Turn GitHub issues into scoped, non-overlapping work"
+  default_prompt: "Use $bakery-triage to classify open issues and propose independent native sub-issues without dispatching work."

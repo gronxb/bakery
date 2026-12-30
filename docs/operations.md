@@ -4,6 +4,8 @@ The lead owns the objective. Keep one accountable worker on each implementation.
 
 ## Why this shape
 
+See the [orchestration review](orchestration-review.md) for scheduler tradeoffs and merge-writer replacement criteria.
+
 - [Linear delegation](https://linear.app/docs/assigning-issues) separates responsibility from delegated execution. Bakery keeps GitHub assignees distinct from worker reservations.
 - [pstack autopilot](https://github.com/cursor/plugins/blob/main/pstack/skills/poteto-mode/playbooks/autopilot-full.md) and [swarm](https://github.com/cursor/plugins/blob/main/pstack/skills/swarm/SKILL.md) inform the one-owner rule and separate, revision-specific verification slices.
 - [Ready PRs](https://github.com/okwasniewski/skills/blob/15eb7be9c60a955424d3ab7642eecc2e9bf88d3f/skills/ready-prs/SKILL.md) motivates prioritizing work one check from completion. Bakery ranks handed-off PRs that unblock others first, then those with one missing check, then older handoffs. Both the plan and the actual reservation use this order.

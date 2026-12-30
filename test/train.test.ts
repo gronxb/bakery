@@ -144,3 +144,46 @@ test('observed approval wait orders peers and resets after head, target or gate 
   assert.deepEqual(held.approvals,[])
   assert.equal(snapshot([second],held.approvals).approvals[0].minutes,0)
 })
+
+test('pending main does not hide independent review or reset its age, but cannot authorize a train', async t => {
+  const { dashboard } = await import('../coordinator.ts')
+  const { orderPulls } = await import('../delivery.ts')
+  const { frame } = await import('../swarm.ts')
+  t.mock.timers.enable({ apis: ['Date'], now: 10000 })
+  const candidate = { ...pull(10), labels: [] }
+  const parent = { ...pull(20), labels: [] }
+  const child = { ...pull(21), target: parent.source, base: parent.head }
+  const conflict = { ...pull(1), labels: [], mergeable: 'CONFLICTING' }
+  const rows = [conflict, candidate, parent, child]
+  const delivery = { branch: 'main', main: { ...base, state: 'pending', count: 1, problems: [] },
+    truncated: false, pulls: orderPulls(rows, 'main', base.sha) }
+  const board = dashboard('o/r', 'local-coordinator-only', delivery, [], [], 4)
+  assert.deepEqual(board.approvals.map(p => p.number), [20, 10])
+  const wave = frame(board, 3)
+  assert.deepEqual(wave.briefs.map(b => b.kind === 'inspect_pull' ? b.number : b.kind), ['inspect_main', 20, 10])
+  assert.equal(wave.canMerge, false)
+  assert.deepEqual(plan([pull(30)]), [[30]])
+  assert.deepEqual(plan([pull(30)], undefined, 'pending'), [])
+  t.mock.timers.tick(120000)
+  const green = dashboard('o/r', 'local-coordinator-only',
+    { ...delivery, main: { ...delivery.main, state: 'passed' } }, [], [], 4, [], null, board.approvals)
+  assert.deepEqual(green.approvals.map(p => p.minutes), [2, 2])
+  assert.deepEqual(dashboard('o/r', 'local-coordinator-only',
+    { ...delivery, truncated: true }, [], [], 4).approvals, [])
+})
+
+test('limited inspection slots preserve overlapping conflict and approved head checks ahead of new reviews', async () => {
+  const { dashboard } = await import('../coordinator.ts')
+  const { orderPulls } = await import('../delivery.ts')
+  const { frame } = await import('../swarm.ts')
+  const rows = [
+    { ...pull(1, 'shared.ts'), labels: [] },
+    { ...pull(2, 'shared.ts'), labels: [], mergeable: 'CONFLICTING' },
+    pull(3),
+  ]
+  const delivery = { branch: 'main', main: { ...base, count: 1, problems: [] },
+    truncated: false, pulls: orderPulls(rows, 'main', base.sha) }
+  const board = dashboard('o/r', 'local-coordinator-only', delivery, [], [], 2)
+  assert.deepEqual(board.approvals.map(p => p.number), [1])
+  assert.deepEqual(frame(board, 2).briefs.map(b => b.kind === 'inspect_pull' && b.number), [2, 3])
+})

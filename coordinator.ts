@@ -650,7 +650,7 @@ export function dashboard(
   const pending = pulls.filter(
     (p) =>
       !delivery.truncated &&
-      delivery.main.state === 'passed' &&
+      (delivery.main.state === 'passed' || delivery.main.state === 'pending') &&
       p.nextAction === 'Request independent queue approval' &&
       p.head &&
       p.base === delivery.main.sha &&

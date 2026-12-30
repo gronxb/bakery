@@ -12,6 +12,7 @@ Use this as the GitHub work source for the installed `swarm` skill. Keep its fou
 - Resolve the repository from the user's scope or the checkout's GitHub origin. Do not run a wave against an ambiguous target. Declare the outcome, available slots and done condition. Track the four phases.
 - Call `bakery_swarm({repo, limit})`. Pass total authorized slots. Bakery subtracts tracked reservations. Deduct any externally occupied slots yourself. If the tool is missing, check the Bakery MCP connection and the desktop's Settings → Skills, MCP & CLI → Bakery MCP server → Set up. Never invent claims.
 - If stale, stop scheduling and report the error. If main is unhealthy, prioritize its diagnostic brief and block integration. Use `bakery_next` for ownership and waits. Honor read-only briefs on every host. Recommendations do not confer ownership.
+- For unclassified trackers or missing scope, use `bakery-triage` if installed. Keep proposals out of dispatch until the live board confirms eligibility.
 - Give each PR inspection to one worker per repository, PR number, head SHA and target SHA. Check the target returned by `bakery_gate`, including stacked branches. A CI failure can be a policy gate. Inspect the evidence and never infer a product failure or a pass from a label. Skip repeated inspections already assigned by this lead.
 - Partition by scope. For an explicitly requested race, choose first pass, rank all or best-of before launch. Race only isolated, read-only attempts under one lead. Keep one writer per issue and exclusive resource.
 

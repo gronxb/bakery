@@ -153,6 +153,12 @@ On Windows use `node cli/main.ts` in place of `bakery`. Run `pnpm mcp:setup` for
 
 For BakeNative, `bakery train gronxb/bake-native --if-approved 42 --if-approved 43` simulates independent approval of two open PRs. It reads fresh GitHub evidence and returns proposed batches, excluded PRs and each deferral reason. This preview never grants approval or merges. A label alone cannot prove who approved which commit.
 
+Use [bakery-triage](skills/bakery-triage/SKILL.md) to review a backlog before running a swarm. It identifies existing PRs, proposes native sub-issues and keeps acceptance checks in the issue body. It works with any agent that can read Bakery MCP. Try “Triage this tracker, reuse existing issues and show the first independent wave without publishing.”
+
+```sh
+npx skills add gronxb/bakery --skill bakery-triage
+```
+
 For manual setup, install [bakery-swarm](skills/bakery-swarm/SKILL.md) alongside [pstack swarm](https://github.com/cursor/plugins/blob/main/pstack/skills/swarm/SKILL.md). For Codex on macOS, link the skill once from the checkout.
 
 ```sh
