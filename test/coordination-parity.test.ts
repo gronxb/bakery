@@ -1449,3 +1449,233 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   const perShaNanFallback = await mainPushQueue(perShaGet, 'repos/gronxb/bake-native', perShaTip, 'gronxb/bake-native', 'main', [], { maxConcurrentMainRuns: Number.NaN })
   assert.equal(perShaNanFallback.safeToAdvance, true)
 })
+
+test('full-fleet multi-host saturation isolates one stale slot and fans out dispatchPlan across all 4 hosts', () => {
+  const mainSha = 'a'.repeat(40)
+  const batchHead = 'b'.repeat(40)
+  const now = Date.now()
+  const makeSlot = (slot: string, roles: ('build' | 'review' | 'linux' | 'macos' | 'windows')[]) => ({
+    slot,
+    roles,
+    source: 'enrolled' as const,
+    revoked: false,
+    enrolledAt: now - 60000,
+    active: { reservations: 0, candidateChecks: 0, slices: 0, inspections: 0 },
+  })
+  const fleet14 = [
+    makeSlot('macmini-1@11111111-1111-4111-8111-111111111111', ['build', 'macos', 'review']),
+    makeSlot('macmini-2@11111111-1111-4111-8111-111111111112', ['build', 'macos', 'review']),
+    makeSlot('macmini-3@11111111-1111-4111-8111-111111111113', ['build', 'macos', 'review']),
+    makeSlot('macmini-4@11111111-1111-4111-8111-111111111114', ['build', 'macos', 'review']),
+    makeSlot('win-sgkang-1@22222222-2222-4222-8222-222222222221', ['build', 'windows', 'review']),
+    makeSlot('win-sgkang-2@22222222-2222-4222-8222-222222222222', ['build', 'windows', 'review']),
+    makeSlot('win-sgkang-3@22222222-2222-4222-8222-222222222223', ['build', 'windows', 'review']),
+    makeSlot('win-sgkang-4@22222222-2222-4222-8222-222222222224', ['build', 'windows', 'review']),
+    makeSlot('boat-linux-1@33333333-3333-4333-8333-333333333331', ['build', 'linux', 'review']),
+    makeSlot('boat-linux-2@33333333-3333-4333-8333-333333333332', ['build', 'linux', 'review']),
+    makeSlot('boat-linux-3@33333333-3333-4333-8333-333333333333', ['build', 'linux', 'review']),
+    makeSlot('boat-linux-4@33333333-3333-4333-8333-333333333334', ['build', 'linux', 'review']),
+    makeSlot('air-macbook-1@44444444-4444-4444-8444-444444444441', ['build', 'macos', 'review']),
+    makeSlot('air-macbook-2@44444444-4444-4444-8444-444444444442', ['build', 'macos', 'review']),
+  ]
+  const readyIssues = Array.from({ length: 12 }, (_, idx) => ({
+    repo: 'gronxb/bake-native',
+    number: 1641 + idx,
+    url: `https://github.com/gronxb/bake-native/issues/${1641 + idx}`,
+    title: `Independent task ${idx + 1}`,
+    group: 'Open' as const,
+    stage: 'Todo' as const,
+    workflow: 'ready' as const,
+    revision: `rev-${idx + 1}`,
+    labels: ['bakery:ready'],
+    owners: [] as string[],
+    assign: null,
+    priority: 'P1',
+    parent: null,
+    children: 0,
+    scope: { paths: [`packages/mod-${idx + 1}/src/index.ts`], devices: [] as string[], dependsOn: [] as number[] },
+  }))
+  const delivery = {
+    branch: 'main',
+    truncated: false,
+    main: { sha: mainSha, state: 'pending' as const, count: 1, problems: [] },
+    pulls: [],
+  }
+  const direct = {
+    continuousLanding: true,
+    lastLandedHead: mainSha,
+    batches: [
+      {
+        id: 'batch-1',
+        candidateIds: ['cand-1'],
+        authors: ['macmini-1'],
+        issues: [1640],
+        core: false,
+        parent: mainSha,
+        head: batchHead,
+        ref: 'refs/heads/bakery/check/' + batchHead,
+        state: 'checking' as const,
+        missing: ['macos', 'linux'] as ('macos' | 'linux')[],
+        checks: [],
+      },
+    ],
+    staleChecks: [
+      {
+        id: 'old-batch',
+        head: 'c'.repeat(40),
+        gate: 'windows' as const,
+        agent: 'win-sgkang-1@22222222-2222-4222-8222-222222222221',
+        expires: now - 60000,
+        outcome: 'active' as const,
+        issues: [1639],
+        reconcile: true as const,
+      },
+    ],
+    candidates: [],
+    pendingBisects: 0,
+    metrics: {
+      landedCandidates: 5,
+      landedBatches: 3,
+      avgBatchSize: 1.67,
+      bisectedBatches: 0,
+      supersededBatches: 0,
+      activeBatches: 1,
+      queuedCandidates: 0,
+      blockedCandidates: 0,
+      pendingBisects: 0,
+      gates: {
+        review: { waiting: 0, active: 0, slots: 14 },
+        linux: { waiting: 1, active: 0, slots: 4 },
+        macos: { waiting: 1, active: 0, slots: 6 },
+        windows: { waiting: 0, active: 0, slots: 4 },
+      },
+      bottleneck: 'macos verification (1 batch waiting)',
+    },
+    slots: fleet14,
+  }
+  const teamSummary = {
+    roster: [],
+    work: [],
+    checks: [],
+    awaitingMain: [],
+    activeCandidateChecks: 0,
+    maxActive: null,
+  }
+
+  const board = dashboard(
+    'gronxb/bake-native',
+    'local-coordinator-only',
+    delivery,
+    readyIssues as never,
+    [],
+    14,
+    [],
+    teamSummary as never,
+    [],
+    direct as never,
+  )
+
+  // Stale win-sgkang-1 still surfaces explicit_stop_required & confirm_stop,
+  // YET the 13 healthy idle slots across all 4 hosts remain fully dispatchable!
+  assert.equal(board.recovery.waiting.status, 'explicit_stop_required')
+  assert.ok(board.recovery.nextPermittedActions.some((a) => a.action === 'confirm_stop'))
+  assert.equal(board.recovery.saturation.shouldDispatch, true)
+  assert.equal(board.recovery.saturation.enrolledSlots, 14)
+  assert.equal(board.recovery.saturation.staleSlots, 1)
+  assert.equal(board.recovery.saturation.idleSlots, 13)
+
+  const byHost = board.recovery.saturation.byHost ?? []
+  assert.deepEqual(
+    byHost.map((h) => [h.host, h.enrolled, h.stale, h.idle]),
+    [
+      ['macmini', 4, 0, 4],
+      ['win-sgkang', 4, 1, 3],
+      ['boat-linux', 4, 0, 4],
+      ['air-macbook', 2, 0, 2],
+    ],
+  )
+
+  const plan = board.recovery.saturation.dispatchPlan ?? []
+  assert.equal(plan.length, 13, 'all 13 healthy idle slots receive a planned verify or build assignment')
+  assert.ok(!plan.some((p) => p.slot === 'win-sgkang-1'), 'stale slot must be excluded from dispatchPlan')
+  assert.ok(plan.some((p) => p.action === 'verify' && p.gate === 'macos' && p.slot !== 'macmini-1'), 'respects zero self-review')
+  assert.ok(plan.some((p) => p.action === 'verify' && p.gate === 'linux' && p.host === 'boat-linux'))
+  assert.deepEqual(
+    new Set(plan.map((p) => p.host)),
+    new Set(['macmini', 'win-sgkang', 'boat-linux', 'air-macbook']),
+    'fan-out covers ALL 4 hosts simultaneously',
+  )
+
+  // If ALL enrolled slots are stale (0 healthy idle), shouldDispatch flips false with confirm_stop_before_dispatch.
+  const onlyStaleBoard = dashboard(
+    'gronxb/bake-native',
+    'local-coordinator-only',
+    delivery,
+    readyIssues as never,
+    [],
+    14,
+    [],
+    teamSummary as never,
+    [],
+    { ...direct, slots: [fleet14[4]] } as never,
+  )
+  assert.equal(onlyStaleBoard.recovery.saturation.shouldDispatch, false)
+  assert.equal(onlyStaleBoard.recovery.saturation.reason, 'confirm_stop_before_dispatch')
+
+  // If only an idle macOS-only slot exists and only a windows gate is waiting (0 builds), report no_matching_idle_slot.
+  const mismatchBoard = dashboard(
+    'gronxb/bake-native',
+    'local-coordinator-only',
+    delivery,
+    [],
+    [],
+    14,
+    [],
+    teamSummary as never,
+    [],
+    {
+      ...direct,
+      staleChecks: [],
+      batches: [{ ...direct.batches[0], missing: ['windows'] }],
+      slots: [makeSlot('air-macbook-1@44444444-4444-4444-8444-444444444441', ['macos'])],
+    } as never,
+  )
+  assert.equal(mismatchBoard.recovery.saturation.shouldDispatch, false)
+  assert.equal(mismatchBoard.recovery.saturation.reason, 'no_matching_idle_slot')
+
+  // When an expired writable reservation on macmini-1 blocks overlapping #1642 while macmini-2 is idle
+  // (0 runnable work), saturation.reason must report confirm_stop_before_dispatch (NEVER queue_clear).
+  const sharedPath = 'packages/shared/src/core.ts'
+  const overlappingIssues = [
+    { ...readyIssues[0], number: 1641, scope: { paths: [sharedPath], devices: [], dependsOn: [] } },
+    { ...readyIssues[1], number: 1642, scope: { paths: [sharedPath], devices: [], dependsOn: [] } },
+  ]
+  const expiredWritableClaim = {
+    generation: 1,
+    number: 1641,
+    owner: fleet14[0].slot,
+    revision: overlappingIssues[0].revision,
+    scope: overlappingIssues[0].scope,
+    parentUrl: null,
+    assignment: null,
+    fence: 'f-expired-write',
+    expires: now - 60000,
+  }
+  const staleBlocksAllBoard = dashboard(
+    'gronxb/bake-native',
+    'local-coordinator-only',
+    { ...delivery, main: { sha: mainSha, state: 'passed' as const, count: 1, problems: [] } },
+    overlappingIssues as never,
+    [expiredWritableClaim],
+    14,
+    [],
+    teamSummary as never,
+    [],
+    { ...direct, batches: [], staleChecks: [], slots: [fleet14[0], fleet14[1]] } as never,
+  )
+  assert.equal(staleBlocksAllBoard.recovery.waiting.status, 'explicit_stop_required')
+  assert.equal(staleBlocksAllBoard.recovery.saturation.idleSlots, 1)
+  assert.equal(staleBlocksAllBoard.recovery.saturation.staleSlots, 1)
+  assert.equal(staleBlocksAllBoard.recovery.saturation.shouldDispatch, false)
+  assert.equal(staleBlocksAllBoard.recovery.saturation.reason, 'confirm_stop_before_dispatch')
+})

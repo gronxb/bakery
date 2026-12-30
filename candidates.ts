@@ -94,12 +94,45 @@ export type Receipt = {
   evidence?: string
 }
 
+export type ReworkRecord = {
+  number: number
+  attempts: number
+  lastHead: string
+  lastCategory: string
+  updatedAt: number
+}
+
+// Strict enum categorization so raw worker evidence (which could include local paths or logs)
+// is never echoed into rework state, telemetry, or builder hints.
+export function categorizeBlockReason(reason?: string): string {
+  const raw = (reason ?? '').trim()
+  if (!raw) return 'blocked'
+  if (raw.startsWith('interaction_conflict:')) {
+    const inner = raw.slice('interaction_conflict:'.length).trim()
+    const gate = inner.split(':', 1)[0].trim()
+    return (gates as readonly string[]).includes(gate) ? `interaction_conflict:${gate}` : 'interaction_conflict'
+  }
+  const prefix = raw.split(':', 1)[0].trim()
+  if ((gates as readonly string[]).includes(prefix)) return `gate_blocked:${prefix}`
+  const lower = raw.toLowerCase()
+  if (
+    lower.includes('merge_conflict') ||
+    lower.includes('out-of-scope') ||
+    lower.includes('not an ancestor')
+  )
+    return 'merge_conflict'
+  if (lower.includes('changed') || lower.includes('invalid') || lower.includes('revision') || lower.includes('scope'))
+    return 'candidate_invalid'
+  return 'blocked'
+}
+
 export function candidates(db: DatabaseSync, repository: string) {
   const repo = repository.toLowerCase()
   const jobs = reservations(db, repo)
   team(db, repo)
   db.exec(`CREATE TABLE IF NOT EXISTS candidate_batches(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id));
-    CREATE TABLE IF NOT EXISTS candidate_bisects(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id));`)
+    CREATE TABLE IF NOT EXISTS candidate_bisects(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id));
+    CREATE TABLE IF NOT EXISTS candidate_rework(repo TEXT NOT NULL, number INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(repo,number));`)
   ensureTelemetryTable(db)
 
   let pendingWake = false
@@ -144,6 +177,31 @@ export function candidates(db: DatabaseSync, repository: string) {
       .prepare('SELECT payload FROM candidate_checks WHERE repo=? ORDER BY rowid')
       .all(repo)
       .map((row) => JSON.parse(String(row.payload)))
+
+  const reworkList = (): ReworkRecord[] =>
+    db
+      .prepare('SELECT payload FROM candidate_rework WHERE repo=? ORDER BY number ASC')
+      .all(repo)
+      .map((row) => JSON.parse(String(row.payload)))
+
+  const reworkInfo = (number: number): ReworkRecord | null => {
+    const row = db
+      .prepare('SELECT payload FROM candidate_rework WHERE repo=? AND number=?')
+      .get(repo, number) as { payload: string } | undefined
+    return row ? (JSON.parse(String(row.payload)) as ReworkRecord) : null
+  }
+
+  function saveRework(record: ReworkRecord) {
+    db.prepare(
+      'INSERT INTO candidate_rework(repo,number,payload) VALUES(?,?,?) ON CONFLICT(repo,number) DO UPDATE SET payload=excluded.payload',
+    ).run(repo, record.number, JSON.stringify(record))
+  }
+
+  function clearRework(numbers: readonly number[]) {
+    for (const number of numbers) {
+      db.prepare('DELETE FROM candidate_rework WHERE repo=? AND number=?').run(repo, number)
+    }
+  }
 
   function saveCandidate(c: Candidate) {
     db.prepare('UPDATE candidates SET payload=? WHERE repo=? AND id=?').run(JSON.stringify(c), repo, c.id)
@@ -266,6 +324,7 @@ export function candidates(db: DatabaseSync, repository: string) {
       })),
       staleChecks,
       ...(lastLandedHead ? { lastLandedHead } : {}),
+      ...(reworkList().length ? { rework: reworkList() } : {}),
       candidates: activeCandidates.map((c) => ({
         id: c.id,
         number: c.claim.number,
@@ -574,6 +633,7 @@ export function candidates(db: DatabaseSync, repository: string) {
       const r = records.find((x) => x.fence === fence && x.agent === agent && x.head === head)
       if (!r) throw Error('Wrong worker or candidate.')
       if (r.outcome !== 'active') {
+        if (r.outcome === 'released' && outcome === 'released') return 'released'
         if (r.outcome === outcome && r.count === count && r.evidence === evidence) return outcome
         throw Error('Report changed.')
       }
@@ -761,7 +821,134 @@ export function candidates(db: DatabaseSync, repository: string) {
   }
 
   function operatorWithdraw(id: string) {
-    return atomic(() => withdrawLocked(id))
+    return atomic(() => {
+      const prior = list().find((c) => c.id === id)
+      const res = withdrawLocked(id)
+      // Explicit operator withdrawal of a blocked candidate resets auto-rework attempts for a fresh retry.
+      if (prior && prior.state === 'blocked') clearRework([prior.claim.number])
+      return res
+    })
+  }
+
+  // Strictly read-only self-healing: auto-reap expired verification receipts in candidate_checks
+  // (immediately after expiry on inactive/blocked/superseded batches, or after graceMs on checking batches).
+  // NEVER touches writable build reservations.
+  function reapStaleChecks(now = Date.now(), graceMs = 120_000) {
+    return atomic(() => {
+      const batchById = new Map(batches().map((b) => [b.id, b]))
+      const reaped: {
+        batchId: string
+        head: string
+        gate: Gate
+        agent: string
+        reason: 'inactive_batch_expired' | 'grace_elapsed'
+      }[] = []
+      for (const r of receipts()) {
+        if (r.outcome !== 'active' || r.expires > now) continue
+        const b = batchById.get(r.id)
+        const inactiveBatch = !b || b.state !== 'checking' || b.head !== r.head || Boolean(b.blockReason)
+        const graceElapsed = r.expires + graceMs <= now
+        if (!inactiveBatch && !graceElapsed) continue
+        const updated: Receipt = {
+          ...r,
+          outcome: 'released',
+          count: 0,
+          evidence: 'Auto-reaped expired read-only verification lease',
+        }
+        db.prepare('UPDATE candidate_checks SET payload=? WHERE repo=? AND request=?').run(
+          JSON.stringify(updated),
+          repo,
+          r.request,
+        )
+        const reason = inactiveBatch ? 'inactive_batch_expired' : 'grace_elapsed'
+        recordEvent(
+          db,
+          repo,
+          'check_auto_reaped',
+          { batchId: r.id, head: r.head, gate: r.gate, slotLabel: slotLabel(r.agent), reason },
+          now,
+        )
+        pendingWake = true
+        reaped.push({ batchId: r.id, head: r.head, gate: r.gate, agent: slotLabel(r.agent), reason })
+      }
+      return reaped
+    })
+  }
+
+  // Bounded autonomous rework: withdraw blocked non-repair candidates up to maxAttempts once zero
+  // active checks remain on their batches, so the issue immediately re-enters ready for a builder to fix.
+  // Once attempts >= maxAttempts, leave blocked in Needs you for human attention (no infinite rework loop).
+  function requeueBlocked(maxAttempts = 2, now = Date.now()) {
+    if (maxAttempts <= 0) return [] as {
+      candidateId: string
+      number: number
+      attempt: number
+      maxAttempts: number
+      category: string
+    }[]
+    return atomic(() => {
+      const allCandidates = list()
+      const allBatches = batches()
+      const allReceipts = receipts()
+      const activeReservations = jobs.list().filter((j) => !j.candidate)
+      const activeIssues = new Set<number>([
+        ...activeReservations.map((j) => j.number),
+        ...allCandidates
+          .filter((c) => c.state === 'queued' || c.state === 'batched' || c.state === 'landed')
+          .map((c) => c.claim.number),
+      ])
+      const requeued: {
+        candidateId: string
+        number: number
+        attempt: number
+        maxAttempts: number
+        category: string
+      }[] = []
+      for (const c of allCandidates) {
+        if (c.state !== 'blocked' || c.repair) continue
+        if (c.blockReason === 'main_already_passed' || c.blockReason === 'repair_base_moved') continue
+        if (activeIssues.has(c.claim.number)) continue
+        const candidateBatchIds = new Set(
+          allBatches.filter((b) => b.candidateIds.includes(c.id)).map((b) => b.id),
+        )
+        if (allReceipts.some((r) => r.outcome === 'active' && candidateBatchIds.has(r.id))) continue
+        const prior = reworkInfo(c.claim.number)
+        const priorAttempts = prior?.attempts ?? 0
+        if (priorAttempts >= maxAttempts) continue
+        const attempt = priorAttempts + 1
+        const category = categorizeBlockReason(c.blockReason)
+        for (const g of bisects()) {
+          if (!g.candidateIds.includes(c.id)) continue
+          const remaining = g.candidateIds.filter((cid) => cid !== c.id)
+          if (remaining.length)
+            db.prepare('UPDATE candidate_bisects SET payload=? WHERE repo=? AND id=?').run(
+              JSON.stringify({ ...g, candidateIds: remaining }),
+              repo,
+              g.id,
+            )
+          else db.prepare('DELETE FROM candidate_bisects WHERE repo=? AND id=?').run(repo, g.id)
+        }
+        saveCandidate({ ...c, state: 'withdrawn', batchId: undefined })
+        saveRework({
+          number: c.claim.number,
+          attempts: attempt,
+          lastHead: c.source,
+          lastCategory: category,
+          updatedAt: now,
+        })
+        activeIssues.add(c.claim.number)
+        recordEvent(
+          db,
+          repo,
+          'candidate_auto_requeued',
+          { candidateId: c.id, issue: c.claim.number, attempt, maxAttempts, category },
+          now,
+        )
+        pendingWake = true
+        requeued.push({ candidateId: c.id, number: c.claim.number, attempt, maxAttempts, category })
+      }
+      return requeued
+    })
   }
 
   function beginBatch(id: string, tip: string) {
@@ -804,6 +991,7 @@ export function candidates(db: DatabaseSync, repository: string) {
         })
       }
       if (!wasLanded) {
+        clearRework(b.issues)
         recordEvent(
           db,
           repo,
@@ -1023,6 +1211,9 @@ export function candidates(db: DatabaseSync, repository: string) {
     blockCandidate,
     withdraw,
     operatorWithdraw,
+    reapStaleChecks,
+    requeueBlocked,
+    reworkInfo,
     beginBatch,
     landBatch,
     pendingCount,

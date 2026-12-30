@@ -100,6 +100,8 @@ export type CoordinationEventKind =
   | 'batch_bisected'
   | 'batch_landed'
   | 'integration_hold'
+  | 'check_auto_reaped'
+  | 'candidate_auto_requeued'
 
 export type CoordinationEvent = {
   id: number
@@ -256,6 +258,8 @@ export function summarizeTelemetry(
   const holdsByReason: Record<string, number> = {}
   const holdStartByBatch = new Map<string, number>()
   let estimatedHoldMs = 0
+  let reapedChecks = 0
+  let requeuedCandidates = 0
 
   for (const ev of events) {
     const p = ev.payload
@@ -316,6 +320,10 @@ export function summarizeTelemetry(
         estimatedHoldMs += ev.ts - holdStart
         holdStartByBatch.delete(batchId)
       }
+    } else if (ev.kind === 'check_auto_reaped') {
+      reapedChecks++
+    } else if (ev.kind === 'candidate_auto_requeued') {
+      requeuedCandidates++
     }
   }
   // Include ongoing unresolved holds up to `now`.
@@ -383,6 +391,9 @@ export function summarizeTelemetry(
       byReason: holdsByReason,
       estimatedHoldMs: Math.round(estimatedHoldMs),
     },
+    ...(reapedChecks || requeuedCandidates
+      ? { autoRecovered: { reapedChecks, requeuedCandidates } }
+      : {}),
     bottlenecks: rankedFindings.slice(0, 3).map((f) => f.text),
     ...(limit > 0 ? { recentEvents: events.slice(-limit) } : {}),
   }

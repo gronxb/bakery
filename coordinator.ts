@@ -333,13 +333,14 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if (!cache?.data?.delivery || !Array.isArray(cache.data.rows)) return null
     const useLocal = Boolean(configured && cache.data.designated !== false)
     const direct = useLocal ? await readDirectSnapshot() : null
+    const enrolledDefault = direct ? direct.slots.filter((s) => !s.revoked).length : 0
     const board = dashboard(
       repo,
       useLocal ? 'local-coordinator-only' : 'recommendation-only',
       cache.data.delivery,
       cache.data.rows,
       useLocal ? configured.list() : [],
-      args.limit ?? 8,
+      args.limit ?? (enrolledDefault > 8 ? Math.min(32, enrolledDefault) : 8),
       useLocal ? inspections(db, repo).list() : [],
       useLocal ? team(db, repo).summary(cache.data.delivery.pulls) : null,
       cache.data.approvals,
@@ -402,13 +403,16 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       ? await readDirectSnapshot({ sha: snapshot.delivery.main.sha, branch: snapshot.delivery.branch })
       : null
     const previous = store.cached(key)?.data.approvals
+    const enrolledDefault = direct ? direct.slots.filter((s) => !s.revoked).length : 0
     const board = dashboard(
       repo,
       local ? 'local-coordinator-only' : 'recommendation-only',
       snapshot.delivery,
       snapshot.rows,
       local?.list() ?? [],
-      action === 'take' ? snapshot.rows.length : (args.limit ?? 8),
+      action === 'take'
+        ? snapshot.rows.length
+        : (args.limit ?? (enrolledDefault > 8 ? Math.min(32, enrolledDefault) : 8)),
       local ? inspections(db, repo).list() : [],
       local ? team(db, repo).summary(snapshot.delivery.pulls) : null,
       previous,
@@ -419,7 +423,10 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
   }
   if (action === 'next' || action === 'swarm') {
     const board = await loadBoard()
-    return action === 'next' ? board : frame(board, args.limit ?? 6, readOnly)
+    const enrolledDefault =
+      board.stale === false && board.direct ? board.direct.slots.filter((s) => !s.revoked).length : 0
+    const frameLimit = args.limit ?? (enrolledDefault > 6 ? Math.min(32, enrolledDefault) : 6)
+    return action === 'next' ? board : frame(board, frameLimit, readOnly)
   }
   const stopping = action === 'candidate_recover' || (action === 'candidate_report' && args.verdict === 'released') || action === 'recover' || (action === 'report_check' && args.verdict === 'released')
   const releasingPull = action === 'finish_pull' && args.outcome === 'released'
@@ -494,6 +501,8 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           maxBatchSize: config.maxBatchSize,
           pipelineDepth: config.pipelineDepth,
           continuousLanding: config.continuousLanding,
+          autoReapExpiredChecks: config.autoReapExpiredChecks,
+          maxAutoRework: config.maxAutoRework,
           activeSlots,
           targetChecks: repo === bakeNative && config.target === 'main'
             ? (tip) => mainChecks(get, root, tip, repo, config.target)
@@ -856,8 +865,10 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         if (board.stale === true || board.truncated || !board.team)
           throw Error('Refresh after reconciliation.')
       }
+      const enrolledDefault = board.direct ? board.direct.slots.filter((s) => !s.revoked).length : 0
+      const frameLimit = args.limit ?? (enrolledDefault > 6 ? Math.min(32, enrolledDefault) : 6)
       return {
-        ...frame(board, args.limit ?? 6, readOnly),
+        ...frame(board, frameLimit, readOnly),
         cursor,
         deliveries,
         maxActive: board.team.maxActive,
@@ -962,7 +973,18 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             owner: agent,
             requestId: args.requestId,
           })
-          return { ...implementationStep(readOnly && !directLanding), repo, issue, claim, base: board.main.sha }
+          const rework =
+            action === 'take_build'
+              ? (await import('./candidates.ts')).candidates(db, repo).reworkInfo(issue.number)
+              : null
+          return {
+            ...implementationStep(readOnly && !directLanding),
+            repo,
+            issue,
+            claim,
+            base: board.main.sha,
+            ...(rework ? { rework } : {}),
+          }
         } catch (error) {
           if (error.message === capacityFull) return { next: 'wait', reason: capacityFull }
           if (current || !local.list().some((c) => c.number === issue.number && c.owner !== agent))
@@ -1559,27 +1581,165 @@ export function dashboard(
           : 0
       : 0
   const hasRunnableWork = runnableVerifications > 0 || runnableBuilds > 0
-  const enrolledSlots = direct ? direct.slots.filter((s) => !s.revoked).length : 0
+  const activeEnrolled = direct ? direct.slots.filter((s) => !s.revoked) : []
+  const enrolledSlots = activeEnrolled.length
   const allSlotsRevoked = Boolean(direct && direct.slots.length > 0 && enrolledSlots === 0)
+  const sameOwner = (a: string, b: string) => a === b || a.split('@', 1)[0] === b.split('@', 1)[0]
+  const hostBySlot = (() => {
+    const bases = activeEnrolled.map((s) => s.slot.split('@', 1)[0])
+    const stemCounts = new Map<string, number>()
+    for (const base of bases) {
+      const stem = base.replace(/[-_]\d+$/, '')
+      if (stem && stem !== base) stemCounts.set(stem, (stemCounts.get(stem) ?? 0) + 1)
+    }
+    const map = new Map<string, string>()
+    for (const s of activeEnrolled) {
+      const base = s.slot.split('@', 1)[0]
+      const stem = base.replace(/[-_]\d+$/, '')
+      map.set(s.slot, stem && stem !== base && (stemCounts.get(stem) ?? 0) >= 2 ? stem : base)
+    }
+    return map
+  })()
+
+  // Per-slot fault isolation: one stale slot never freezes healthy sibling slots across the fleet.
+  const isStaleSlot = (slotId: string) => expiredOrStopRequired.some((e) => sameOwner(e.owner, slotId))
+  const isActiveSlot = (slotId: string) =>
+    !isStaleSlot(slotId) &&
+    (activeReservations.some((r) => sameOwner(r.owner, slotId)) ||
+      activeVerifications.some((v) => sameOwner(v.owner, slotId)))
+
+  const staleSlots = activeEnrolled.filter((s) => isStaleSlot(s.slot)).length
   const activeSlotsCount = activeReservations.length + activeVerifications.length
-  const idleSlots = Math.max(0, enrolledSlots - activeSlotsCount)
+  const healthyIdleList = activeEnrolled.filter((s) => !isStaleSlot(s.slot) && !isActiveSlot(s.slot))
+  const idleSlots = enrolledSlots
+    ? Math.min(healthyIdleList.length, Math.max(0, enrolledSlots - activeSlotsCount))
+    : 0
   const slotsExhausted = enrolledSlots > 0 && idleSlots === 0
+
+  const byHostMap = new Map<
+    string,
+    { host: string; enrolled: number; active: number; stale: number; idle: number }
+  >()
+  for (const s of activeEnrolled) {
+    const host = hostBySlot.get(s.slot) ?? s.slot.split('@', 1)[0]
+    const entry = byHostMap.get(host) ?? { host, enrolled: 0, active: 0, stale: 0, idle: 0 }
+    entry.enrolled++
+    if (isStaleSlot(s.slot)) entry.stale++
+    else if (isActiveSlot(s.slot)) entry.active++
+    else entry.idle++
+    byHostMap.set(host, entry)
+  }
+  const byHost = [...byHostMap.values()]
+
+  // Read-only non-binding parallel fan-out preview across ALL healthy idle slots on ALL hosts.
+  // Never confers ownership; workers still claim atomically via bakery_work / bakery_candidate_take.
+  const dispatchPlan: { slot: string; host: string; action: 'verify' | 'build'; ref: string; gate?: string }[] = []
+  if (!uncertain && !full && authority === 'local-coordinator-only' && idleSlots > 0) {
+    const maxBudget =
+      roster?.maxActive != null ? Math.min(idleSlots, Math.max(0, roster.maxActive - progress.active)) : idleSlots
+    const usedSlots = new Set<string>()
+    const hostLoad = new Map<string, number>()
+    for (const h of byHost) hostLoad.set(h.host, h.active)
+    const pickIdleSlot = (predicate: (s: (typeof activeEnrolled)[number]) => boolean) => {
+      if (dispatchPlan.length >= maxBudget) return null
+      const candidatesForSlot = healthyIdleList
+        .map((s, idx) => ({ s, idx, host: hostBySlot.get(s.slot) ?? s.slot.split('@', 1)[0] }))
+        .filter(({ s }) => !usedSlots.has(s.slot) && predicate(s))
+        .sort((a, b) => (hostLoad.get(a.host) ?? 0) - (hostLoad.get(b.host) ?? 0) || a.idx - b.idx)
+      const chosen = candidatesForSlot[0]
+      if (!chosen) return null
+      usedSlots.add(chosen.s.slot)
+      hostLoad.set(chosen.host, (hostLoad.get(chosen.host) ?? 0) + 1)
+      return chosen
+    }
+    const planBatches = actionableCandidates.map((entry) => ({
+      batch: entry.batch,
+      unclaimed: [...entry.unclaimed],
+    }))
+    // Pass 1a: Scarce OS gates first across every eligible batch.
+    for (const item of planBatches) {
+      const ref = item.batch.issues.map((n) => '#' + n).join(', ')
+      for (const gate of [...item.unclaimed]) {
+        if (gate === 'review') continue
+        const chosen = pickIdleSlot(
+          (s) =>
+            s.roles.includes(gate as 'linux' | 'macos' | 'windows') &&
+            !item.batch.authors.includes(s.slot.split('@', 1)[0]),
+        )
+        if (!chosen) continue
+        item.unclaimed = item.unclaimed.filter((g) => g !== gate)
+        dispatchPlan.push({
+          slot: chosen.s.slot.split('@', 1)[0],
+          host: chosen.host,
+          action: 'verify',
+          ref,
+          gate,
+        })
+      }
+    }
+    // Pass 1b: Review gates across remaining idle slots (balanced across hosts).
+    for (const item of planBatches) {
+      if (!item.unclaimed.includes('review')) continue
+      const ref = item.batch.issues.map((n) => '#' + n).join(', ')
+      const chosen = pickIdleSlot(
+        (s) => s.roles.includes('review') && !item.batch.authors.includes(s.slot.split('@', 1)[0]),
+      )
+      if (!chosen) continue
+      item.unclaimed = item.unclaimed.filter((g) => g !== 'review')
+      dispatchPlan.push({
+        slot: chosen.s.slot.split('@', 1)[0],
+        host: chosen.host,
+        action: 'verify',
+        ref,
+        gate: 'review',
+      })
+    }
+    // Pass 2: Ready builds spread across ALL hosts with healthy idle build slots.
+    const buildCandidates =
+      main === 'passed' || main === 'pending'
+        ? ready
+        : (main === 'failed' || main === 'cancelled') && readyRepair && !hasActiveRepairCandidate
+          ? [readyRepair]
+          : []
+    for (const issue of buildCandidates) {
+      const chosen = pickIdleSlot(
+        (s) =>
+          s.roles.includes('build') &&
+          (!issue.assign || s.roles.includes(issue.assign as 'build' | 'review' | 'linux' | 'macos' | 'windows')) &&
+          issue.scope.devices.every((d) =>
+            s.roles.includes(d as 'build' | 'review' | 'linux' | 'macos' | 'windows'),
+          ),
+      )
+      if (!chosen) continue
+      dispatchPlan.push({
+        slot: chosen.s.slot.split('@', 1)[0],
+        host: chosen.host,
+        action: 'build',
+        ref: '#' + issue.number,
+      })
+    }
+  }
+
+  const fleetHasDispatchableWork = enrolledSlots > 0 ? dispatchPlan.length > 0 : hasRunnableWork
+  const blockedByGlobalStop = enrolledSlots === 0 && expiredOrStopRequired.length > 0
+  const allRemainingSlotsStale = enrolledSlots > 0 && idleSlots === 0 && staleSlots > 0
   const saturation = {
     enrolledSlots,
     activeSlots: activeSlotsCount,
+    staleSlots,
     idleSlots,
     runnableBuilds,
     runnableVerifications,
     shouldDispatch:
       !uncertain &&
-      !expiredOrStopRequired.length &&
+      !blockedByGlobalStop &&
       !full &&
       !allSlotsRevoked &&
       !slotsExhausted &&
-      hasRunnableWork,
+      fleetHasDispatchableWork,
     reason: uncertain
       ? 'refresh_required'
-      : expiredOrStopRequired.length
+      : blockedByGlobalStop || allRemainingSlotsStale
         ? 'confirm_stop_before_dispatch'
         : full
           ? 'capacity_full'
@@ -1587,17 +1747,23 @@ export function dashboard(
             ? 'no_enrolled_slots'
             : slotsExhausted
               ? 'all_slots_busy'
-              : hasRunnableWork
+              : fleetHasDispatchableWork
                 ? main === 'pending'
                   ? 'main_ci_pending_keep_builders_and_verifiers_saturated'
                   : main === 'failed' || main === 'cancelled'
                     ? 'repair_lane_runnable'
                     : 'runnable_work_available'
-                : main === 'pending'
-                  ? 'waiting_on_main_ci'
-                  : main === 'failed' || main === 'cancelled' || main === 'action_required'
-                    ? 'main_ci_blocked'
-                    : 'queue_clear',
+                : hasRunnableWork && enrolledSlots > 0
+                  ? 'no_matching_idle_slot'
+                  : expiredOrStopRequired.length
+                    ? 'confirm_stop_before_dispatch'
+                    : main === 'pending'
+                      ? 'waiting_on_main_ci'
+                      : main === 'failed' || main === 'cancelled' || main === 'action_required'
+                        ? 'main_ci_blocked'
+                        : 'queue_clear',
+    ...(byHost.length ? { byHost } : {}),
+    ...(dispatchPlan.length ? { dispatchPlan } : {}),
   }
 
   const waitingStatus = uncertain

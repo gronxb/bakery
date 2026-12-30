@@ -21,7 +21,7 @@
     "build:auth": "mkdir -p dist && swiftc shared/GitHubSession.swift macos/Auth.swift -o dist/BakeryAuth",
     "build:windows": "bake package desktop --target windows --viewport 1280x800 --no-sign",
     "typecheck": "tsc --noEmit",
-    "verify:tla": "tla specs/continuous-landing.tla.ts && tla specs/worker-recovery.tla.ts",
+    "verify:tla": "tla specs/continuous-landing.tla.ts && tla specs/worker-recovery.tla.ts && tla specs/self-healing.tla.ts",
     "mcp:setup": "node setup.ts"
   },
   "dependencies": {

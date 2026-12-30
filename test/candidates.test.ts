@@ -1148,3 +1148,196 @@ test('continuousLanding holds landing when concurrency group already has a queue
   assert.equal(capHold.next, 'wait')
   assert.equal('reason' in capHold ? capHold.reason : undefined, 'target_ci_inflight_cap')
 })
+
+test('opt-in autoReapExpiredChecks and bounded maxAutoRework self-heal read-only checks and blocked candidates without touching writable leases', async (t) => {
+  const { db, dir, queue, jobs, rows, base, writer, git, remote } = fixture(t, 6)
+  let submitSeq = 0
+  const submitAttempt = (n: number, owner: string, content: string) => {
+    git('switch', '--detach', base)
+    writeFileSync(join(dir, 'file' + n), content)
+    git('add', 'file' + n)
+    git('commit', '-m', `change ${n} attempt ${++submitSeq}`)
+    const source = git('rev-parse', 'HEAD')
+    git('push', remote, `HEAD:refs/heads/input/${n}-${submitSeq}`)
+    const claim = jobs.claim(rows, n, owner, `req-build-${n}-${submitSeq}`, 'r1', rows[n - 1].scope)
+    writer.inspect(source, claim, base)
+    return queue.submit(claim, source, base)
+  }
+
+  // 1. Submit #1, stage it, and hold active read-only verification checks + an expired WRITABLE build reservation on #2.
+  const id1a = submitAttempt(1, 'macmini-1@11111111-1111-4111-8111-111111111111', 'attempt 1')
+  await integrate(queue, writer, validate, { maxBatchSize: 1, pipelineDepth: 3 })
+  const winCheck = queue.take('win-sgkang-1@22222222-2222-4222-8222-222222222222', 'req-win-1', ['windows'])!
+  const macCheck = queue.take('air-macbook-1@33333333-3333-4333-8333-333333333333', 'req-mac-1', ['macos'])!
+
+  // Reserve writable build #2 and force-expire it in SQLite to prove reapStaleChecks NEVER touches writable reservations.
+  const writableClaim = jobs.claim(
+    rows,
+    2,
+    'macmini-2@44444444-4444-4444-8444-444444444444',
+    'req-write-2',
+    'r1',
+    rows[1].scope,
+  )
+  db.prepare("UPDATE reservations SET payload=json_set(payload,'$.expires',?) WHERE request=?").run(
+    Date.now() - 600_000,
+    'req-write-2',
+  )
+
+  // Unexpired checks are NEVER reaped; expired check on an active batch within 2m grace is NOT reaped either.
+  assert.equal(queue.reapStaleChecks(Date.now(), 120_000).length, 0)
+  db.prepare("UPDATE candidate_checks SET payload=json_set(payload,'$.expires',?) WHERE request=?").run(
+    Date.now() - 30_000,
+    'req-win-1',
+  )
+  assert.equal(queue.reapStaleChecks(Date.now(), 120_000).length, 0, 'within 2m grace on active checking batch')
+
+  // Once 2m grace elapses on active batch, reapStaleChecks frees win-sgkang-1's read-only check cleanly.
+  db.prepare("UPDATE candidate_checks SET payload=json_set(payload,'$.expires',?) WHERE request=?").run(
+    Date.now() - 180_000,
+    'req-win-1',
+  )
+  const reapedGrace = queue.reapStaleChecks(Date.now(), 120_000)
+  assert.equal(reapedGrace.length, 1)
+  assert.equal(reapedGrace[0].gate, 'windows')
+  assert.equal(reapedGrace[0].reason, 'grace_elapsed')
+  // Writable build reservation #2 is STILL untouched!
+  assert.ok(jobs.list().some((j) => j.number === 2 && j.fence === writableClaim.fence))
+  // Late pass/blocked reports from the auto-reaped verifier fail closed, while stop-confirmation
+  // released retries succeed idempotently so worker journals clear cleanly without 409 deadlocks.
+  assert.throws(
+    () => queue.report(winCheck.agent, winCheck.fence, winCheck.head, 'pass', 10, 'late pass'),
+    /Report changed/,
+  )
+  assert.throws(
+    () => queue.report(winCheck.agent, winCheck.fence, winCheck.head, 'blocked', 1, 'late block'),
+    /Report changed/,
+  )
+  assert.equal(
+    queue.report(winCheck.agent, winCheck.fence, winCheck.head, 'released', 0, 'Worker confirmed stop'),
+    'released',
+  )
+  const reconciled = queue.inspectRequest(winCheck.agent, 'req-win-1')
+  assert.equal(reconciled.status, 'completed')
+  assert.equal('outcome' in reconciled ? reconciled.outcome : undefined, 'released')
+
+  // 2. Another healthy Windows slot claims the freed gate and reports blocked with a raw private path in evidence.
+  const winCheck2 = queue.take('win-sgkang-2@55555555-5555-4555-8555-555555555555', 'req-win-2', ['windows'])!
+  queue.report(
+    winCheck2.agent,
+    winCheck2.fence,
+    winCheck2.head,
+    'blocked',
+    1,
+    'Failed at /Users/secret/private/src/a.rs:42',
+  )
+
+  // While macCheck is still live/unexpired on the batch, integrate bisects batch -> candidate #1 blocked,
+  // but auto-rework MUST wait until macCheck is no longer active!
+  await integrate(queue, writer, validate, {
+    maxBatchSize: 1,
+    pipelineDepth: 3,
+    autoReapExpiredChecks: true,
+    maxAutoRework: 2,
+  })
+  assert.equal(queue.list().find((c) => c.id === id1a)?.state, 'blocked', 'do not requeue while live check remains')
+
+  // Once macCheck expires on the now-bisected (inactive) batch, integrate immediately reaps it (no 2m grace needed
+  // on dead batch) AND auto-requeues #1 (attempt 1/2) with strictly sanitized category (no raw path leak!).
+  db.prepare("UPDATE candidate_checks SET payload=json_set(payload,'$.expires',?) WHERE request=?").run(
+    Date.now() - 1000,
+    'req-mac-1',
+  )
+  const healed1 = await integrate(queue, writer, validate, {
+    maxBatchSize: 1,
+    pipelineDepth: 3,
+    autoReapExpiredChecks: true,
+    maxAutoRework: 2,
+  })
+  assert.equal(healed1.next, 'recovered_queue')
+  assert.equal('autoReaped' in healed1 ? healed1.autoReaped?.length : 0, 1)
+  assert.equal('autoRequeued' in healed1 ? healed1.autoRequeued?.length : 0, 1)
+  assert.equal(queue.list().find((c) => c.id === id1a)?.state, 'withdrawn')
+  const rw1 = queue.reworkInfo(1)
+  assert.equal(rw1?.attempts, 1)
+  assert.equal(rw1?.lastCategory, 'gate_blocked:windows')
+  assert.ok(!JSON.stringify(rw1).includes('/Users/secret/private'), 'rework record must never echo raw local paths')
+
+  // 3. Builder re-claims #1 (now unlocked!), submits attempt 2, fails again -> auto-requeued (attempt 2/2).
+  const id1b = submitAttempt(1, 'macmini-1@11111111-1111-4111-8111-111111111111', 'attempt 2')
+  await integrate(queue, writer, validate, {
+    maxBatchSize: 1,
+    pipelineDepth: 3,
+    autoReapExpiredChecks: true,
+    maxAutoRework: 2,
+  })
+  const w2 = queue.take('win-sgkang-2@55555555-5555-4555-8555-555555555555', 'req-win-3', ['windows'])!
+  queue.report(w2.agent, w2.fence, w2.head, 'blocked', 1, 'still failing')
+  const healed2 = await integrate(queue, writer, validate, {
+    maxBatchSize: 1,
+    pipelineDepth: 3,
+    autoReapExpiredChecks: true,
+    maxAutoRework: 2,
+  })
+  assert.equal(healed2.next, 'recovered_queue')
+  assert.equal(queue.list().find((c) => c.id === id1b)?.state, 'withdrawn')
+  assert.equal(queue.reworkInfo(1)?.attempts, 2)
+
+  // 4. Attempt 3 fails -> attempts (2) >= maxAutoRework (2), so #1 stays BLOCKED in Needs you (bounded, no loop!).
+  const id1c = submitAttempt(1, 'macmini-1@11111111-1111-4111-8111-111111111111', 'attempt 3')
+  await integrate(queue, writer, validate, {
+    maxBatchSize: 1,
+    pipelineDepth: 3,
+    autoReapExpiredChecks: true,
+    maxAutoRework: 2,
+  })
+  const w3 = queue.take('win-sgkang-2@55555555-5555-4555-8555-555555555555', 'req-win-4', ['windows'])!
+  queue.report(w3.agent, w3.fence, w3.head, 'blocked', 1, 'persistent failure')
+  const escalated = await integrate(queue, writer, validate, {
+    maxBatchSize: 1,
+    pipelineDepth: 3,
+    autoReapExpiredChecks: true,
+    maxAutoRework: 2,
+  })
+  assert.equal(escalated.next, 'idle')
+  assert.equal(queue.list().find((c) => c.id === id1c)?.state, 'blocked')
+
+  // Telemetry surfaces autoRecovered counts cleanly without leaking private paths.
+  const metrics = queue.telemetry({ sinceHours: 24, limit: 20 })
+  assert.equal(metrics.autoRecovered?.reapedChecks, 2)
+  assert.equal(metrics.autoRecovered?.requeuedCandidates, 2)
+  assert.ok(!JSON.stringify(metrics).includes('/Users/secret/private'))
+
+  // Operator withdrawal of blocked candidate resets rework counter.
+  queue.operatorWithdraw(id1c)
+  assert.equal(queue.reworkInfo(1), null)
+
+  // A historical 'complete' candidate row for a previously closed & reopened issue MUST NOT suppress auto-rework.
+  db.prepare('INSERT INTO candidates VALUES(?,?,?)').run(
+    repo,
+    'historical-complete-3',
+    JSON.stringify({
+      id: 'historical-complete-3',
+      claim: { number: 3, scope: rows[2].scope, parentUrl: null, assignment: null, generation: 1, owner: 'old', fence: 'f-old', expires: 1, revision: 'r0' },
+      source: base,
+      base,
+      head: base,
+      core: false,
+      state: 'complete',
+      submittedAt: 1,
+    }),
+  )
+  const id3 = submitAttempt(3, 'macmini-1@11111111-1111-4111-8111-111111111111', 'reopened attempt 1')
+  await integrate(queue, writer, validate, { maxBatchSize: 1, pipelineDepth: 3, autoReapExpiredChecks: true, maxAutoRework: 2 })
+  const w3reopen = queue.take('win-sgkang-2@55555555-5555-4555-8555-555555555555', 'req-win-reopen', ['windows'])!
+  queue.report(w3reopen.agent, w3reopen.fence, w3reopen.head, 'blocked', 1, 'reopened failure')
+  const reopenedHealed = await integrate(queue, writer, validate, {
+    maxBatchSize: 1,
+    pipelineDepth: 3,
+    autoReapExpiredChecks: true,
+    maxAutoRework: 2,
+  })
+  assert.equal(reopenedHealed.next, 'recovered_queue')
+  assert.equal(queue.list().find((c) => c.id === id3)?.state, 'withdrawn')
+  assert.equal(queue.reworkInfo(3)?.attempts, 1)
+})

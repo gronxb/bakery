@@ -28,6 +28,8 @@ const config = z.object({
   maxPendingCandidates: z.number().int().min(1).max(64).optional(),
   maxConcurrentMainRuns: z.number().int().min(1).max(20).optional(),
   continuousLanding: z.boolean().optional(),
+  autoReapExpiredChecks: z.boolean().optional(),
+  maxAutoRework: z.number().int().min(0).max(3).optional(),
   corePaths: z.array(z.string().min(1)).optional(),
   devices: z.record(z.string(), z.string().min(1)).optional(),
   tokens: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)).optional(),
@@ -219,6 +221,8 @@ export type IntegrateOptions = {
   maxBatchSize?: number
   pipelineDepth?: number
   continuousLanding?: boolean
+  autoReapExpiredChecks?: boolean
+  maxAutoRework?: number
   activeSlots?: readonly { slot: string; roles: readonly FleetRole[] }[]
 }
 
@@ -348,6 +352,17 @@ async function cycle(
   }
   for (const failedSpec of queue.batches().filter((b) => b.state === 'checking' && b.blockReason && b.parent !== tip)) {
     for (const h of queue.supersedeDownstream(failedSpec.head)) git.prune(h)
+  }
+
+  // 2b. Optional autonomous self-healing (opt-in via FleetConfig):
+  // Reap expired read-only verification leases (never writable build reservations), then
+  // requeue blocked non-repair candidates up to maxAutoRework bounded attempts.
+  const autoReaped = options?.autoReapExpiredChecks ? queue.reapStaleChecks() : []
+  const autoRequeued =
+    options?.maxAutoRework && options.maxAutoRework > 0 ? queue.requeueBlocked(options.maxAutoRework) : []
+  const healingMeta = {
+    ...(autoReaped.length ? { autoReaped } : {}),
+    ...(autoRequeued.length ? { autoRequeued } : {}),
   }
 
   // 3. Land the front batch immediately if all gates passed on the current target tip.
@@ -639,10 +654,14 @@ async function cycle(
       })),
       ...(deferredHold ? { landingHold: deferredHold } : {}),
       ...(bisected ? { bisected } : {}),
+      ...healingMeta,
     }
   }
-  if (deferredHold) return deferredHold
+  if (deferredHold) return { ...deferredHold, ...healingMeta }
   const active = queue.batches().filter((b) => b.state === 'checking')
-  if (active.length) return { next: 'wait' as const, head: active[0].head, batches: active.length }
+  if (active.length) return { next: 'wait' as const, head: active[0].head, batches: active.length, ...healingMeta }
+  if (autoReaped.length || autoRequeued.length) {
+    return { next: 'recovered_queue' as const, ...healingMeta, ...(bisected ? { bisected } : {}) }
+  }
   return { next: 'idle' as const, ...(bisected ? { bisected } : {}) }
 }

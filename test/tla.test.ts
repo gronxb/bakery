@@ -6,6 +6,7 @@ import { check, compile } from 'tla'
 
 const landingSpecPath = fileURLToPath(new URL('../specs/continuous-landing.tla.ts', import.meta.url))
 const workerSpecPath = fileURLToPath(new URL('../specs/worker-recovery.tla.ts', import.meta.url))
+const selfHealingSpecPath = fileURLToPath(new URL('../specs/self-healing.tla.ts', import.meta.url))
 
 test('TLA-ts formally verifies Bakery continuousLanding concurrency guard and reproduces 52714740004 eviction when unguarded', async () => {
   const source = readFileSync(landingSpecPath, 'utf8')
@@ -155,4 +156,37 @@ test('TLA-ts formally verifies 2-slot per-slot worker recovery journal and catch
   const badResult = await check({ ...badCompiled })
   assert.equal(badResult.status, 'invariant-violation')
   assert.equal(badResult.violation?.name, 'noDuplicateTakeWhileUnresolved')
+})
+
+test('TLA-ts formally verifies bounded auto-rework and read-only check reaping safety', async () => {
+  const source = readFileSync(selfHealingSpecPath, 'utf8')
+  const compiled = await compile({ source, fileName: 'self-healing.tla.ts' })
+  const result = await check({ ...compiled })
+  assert.equal(result.status, 'success', `Expected TLA-ts success, got ${result.status}: ${result.violation?.name}`)
+  assert.ok(result.distinctStates > 30, 'Self-healing model should explore non-trivial state graph')
+  assert.equal(result.queuedStates, 0, 'Model checking must finish completely')
+
+  // Mutation 1: removing the MAX_AUTO_REWORK bound MUST violate noInfiniteReworkLoop.
+  const unbounded = source.replace('if (reworkAttempts >= MAX_AUTO_REWORK) return', '// unbounded!')
+  assert.notEqual(unbounded, source, 'Mutation 1 must alter rework bound')
+  const bad1 = await check({ ...(await compile({ source: unbounded, fileName: 'self-healing-unbounded.tla.ts' })) })
+  assert.equal(bad1.status, 'invariant-violation')
+  assert.equal(bad1.violation?.name, 'noInfiniteReworkLoop')
+
+  // Mutation 2: allowing reapExpiredCheck to reap a live unexpired check MUST violate noLiveUnexpiredCheckReaped.
+  const eagerReap = source.replace(
+    'checkState === \'expired_past_grace\' || (checkState === \'expired_in_grace\' && inactiveBatch)',
+    'checkState === \'live\' || checkState === \'expired_past_grace\'',
+  )
+  assert.notEqual(eagerReap, source, 'Mutation 2 must alter reap guard')
+  const bad2 = await check({ ...(await compile({ source: eagerReap, fileName: 'self-healing-eager.tla.ts' })) })
+  assert.equal(bad2.status, 'invariant-violation')
+  assert.equal(bad2.violation?.name, 'noLiveUnexpiredCheckReaped')
+
+  // Mutation 3: removing the active-check guard before auto-requeue MUST violate noRequeueWithActiveCheck.
+  const prematureRequeue = source.replace('if (hasActiveCheck) return', '// premature requeue!')
+  assert.notEqual(prematureRequeue, source, 'Mutation 3 must alter active-check guard')
+  const bad3 = await check({ ...(await compile({ source: prematureRequeue, fileName: 'self-healing-premature.tla.ts' })) })
+  assert.equal(bad3.status, 'invariant-violation')
+  assert.equal(bad3.violation?.name, 'noRequeueWithActiveCheck')
 })
