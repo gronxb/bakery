@@ -335,8 +335,17 @@ async function runCli() {
         execFileSync('ditto', [opts.appPath, stagedApp], { stdio: 'inherit' })
         copyFileSync(launcherBin, join(stagedApp, 'Contents/MacOS/BakeryLauncher'))
         chmodSync(join(stagedApp, 'Contents/MacOS/BakeryLauncher'), 0o755)
-        copyFileSync('dist/standalone/Bakery.app/Contents/MacOS/Bakery', join(stagedApp, 'Contents/MacOS/Bakery'))
-        chmodSync(join(stagedApp, 'Contents/MacOS/Bakery'), 0o755)
+        if (!opts.skipBuild) {
+          copyFileSync('dist/standalone/Bakery.app/Contents/MacOS/Bakery', join(stagedApp, 'Contents/MacOS/Bakery'))
+          chmodSync(join(stagedApp, 'Contents/MacOS/Bakery'), 0o755)
+          const builtRes = 'dist/standalone/Bakery.app/Contents/Resources'
+          const stagedRes = join(stagedApp, 'Contents/Resources')
+          rmSync(join(stagedRes, 'Bundle'), { recursive: true, force: true })
+          execFileSync('ditto', [join(builtRes, 'Bundle'), join(stagedRes, 'Bundle')], { stdio: 'inherit' })
+          for (const asset of ['BakeNativePackage.json', 'Shell.json', 'AppIcon.icns']) {
+            if (existsSync(join(builtRes, asset))) copyFileSync(join(builtRes, asset), join(stagedRes, asset))
+          }
+        }
         copyFileSync('dist/BakeryAuth', join(stagedApp, 'Contents/Helpers/BakeryAuth'))
         chmodSync(join(stagedApp, 'Contents/Helpers/BakeryAuth'), 0o755)
 

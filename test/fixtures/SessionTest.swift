@@ -17,8 +17,16 @@ func SecItemDelete(_ query: CFDictionary) -> OSStatus { fatalError("unexpected d
 actor StubAPI {
   var refreshes = 0
   var reads = 0
+  var polls = 0
+  var delayStart = false
+  var delayPoll = false
+  func configure(delayStart: Bool = false, delayPoll: Bool = false) {
+    self.delayStart = delayStart
+    self.delayPoll = delayPoll
+  }
   func call(_ request: URLRequest) async throws -> Data {
     if request.url?.path == "/login/device/code" {
+      if delayStart { try await Task.sleep(nanoseconds: 80_000_000) }
       return Data(#"{"device_code":"test","user_code":"demo","expires_in":60,"interval":5}"#.utf8)
     }
     if request.url?.path == "/user" {
@@ -28,6 +36,11 @@ actor StubAPI {
     }
     if request.url?.host == "github.com" {
       if String(data: request.httpBody!, encoding: .utf8)!.contains("device_code=test") {
+        polls += 1
+        if delayPoll {
+          try await Task.sleep(nanoseconds: 80_000_000)
+          return Data(#"{"error":"authorization_pending"}"#.utf8)
+        }
         return Data(#"{"access_token":"late"}"#.utf8)
       }
       refreshes += 1
@@ -54,16 +67,44 @@ struct URLSession {
 @main struct Probe {
   static func main() async throws {
     let a = GitHubSession(), b = GitHubSession()
+    // Single-actor and cross-actor concurrency: 401 rotation + instant status check on the same actor.
     async let first = a.get("repos/org/demo/issues",account:"42")
+    async let sameActorSecond = a.get("repos/org/demo/issues",account:"42")
+    async let sameActorStatus = a.auth("status")
     async let second = b.get("repos/org/demo/issues",account:"42")
-    let results = try await [first,second]
+    let results = try await [first, sameActorSecond, second]
+    let statusDuringRefresh = try await sameActorStatus
     let rotations=await api.refreshes, reads=await api.reads
-    precondition(rotations==1 && reads==2 && results==["[]","[]"])
+    precondition(rotations==1 && reads==3 && results==["[]","[]","[]"])
+    precondition(statusDuringRefresh.contains("\"id\":\"42\"") && !statusDuringRefresh.contains("after"))
     let status = try await b.auth("status")
     precondition(!status.contains("after") && !status.contains("rotated"))
     precondition(String(data:stored!,encoding:.utf8)!.contains("rotated"))
+
+    // Single-actor start + cancel race must not resurrect a cancelled login challenge.
     stored = nil
+    await api.configure(delayStart: true)
+    let cancelledStart = Task { try await a.auth("start") }
+    try await Task.sleep(nanoseconds: 20_000_000)
+    _ = try await a.auth("cancel")
+    do {
+      _ = try await cancelledStart.value
+      fatalError("cancelled start succeeded")
+    } catch let error as URLError where error.code == .cancelled {}
+    let afterCancel = try await a.auth("poll")
+    precondition(afterCancel.contains("\"configured\":true"))
+
+    // Concurrent poll on the same actor must coalesce instead of double-hitting GitHub.
+    await api.configure(delayStart: false, delayPoll: true)
     _ = try await a.auth("start")
+    try await Task.sleep(nanoseconds: 5_050_000_000)
+    async let p1 = a.auth("poll")
+    async let p2 = a.auth("poll")
+    let pollResults = try await [p1, p2]
+    let pollCount = await api.polls
+    precondition(pollCount == 1 && pollResults.allSatisfy { $0.contains("\"delay\":") })
+
+    await api.configure(delayStart: false, delayPoll: false)
     try await Task.sleep(nanoseconds: 5_050_000_000)
     do {
       _ = try await a.auth("poll")

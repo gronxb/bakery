@@ -19,37 +19,112 @@ if (!machine && process.platform === 'win32') {
   mkdirSync(dataDir, { recursive: true })
   windows = windowsSession(id, id && new AsyncEntry('dev.bakery.preview', id), fetch, join(dataDir, 'github.lock.sqlite'))
 }
-let helper
-const queue = []
-function start() {
-  helper = spawn(authHelper, [config], {
-    stdio: ['pipe', 'pipe', 'inherit'],
-  })
-  createInterface({ input: helper.stdout }).on('line', (line) => {
-    const { resolve, reject } = queue.shift()
-    try {
-      const { result, failure } = JSON.parse(line)
-      if (failure) throw Error(failure)
-      resolve(JSON.parse(result))
-    } catch (error) {
-      reject(error)
-    }
-  })
-  helper.once('error', () => {})
-  helper.once('close', () => {
-    helper = null
-    for (const { reject } of queue.splice(0))
-      reject(Error('Build the macOS login helper with pnpm run build.'))
-  })
+type HelperProcess = {
+  stdin: { write: (chunk: string) => unknown; end: () => unknown; on: (event: string, listener: (...args: any[]) => void) => unknown }
+  stdout: NodeJS.ReadableStream
+  kill?: () => unknown
+  once: (event: string, listener: (...args: any[]) => void) => unknown
 }
+
+export function createHelperClient(spawnHelper: () => HelperProcess) {
+  let active: {
+    child: HelperProcess
+    pending: Map<number, { resolve: (value: any) => void; reject: (error: unknown) => void }>
+    nextId: number
+  } | null = null
+
+  function rejectAll(
+    conn: NonNullable<typeof active>,
+    error: Error,
+  ) {
+    if (active === conn) active = null
+    const entries = [...conn.pending.values()]
+    conn.pending.clear()
+    for (const { reject } of entries) reject(error)
+  }
+
+  function start() {
+    const child = spawnHelper()
+    const conn = {
+      child,
+      pending: new Map<number, { resolve: (value: any) => void; reject: (error: unknown) => void }>(),
+      nextId: 1,
+    }
+    active = conn
+    child.stdin.on('error', () => {
+      rejectAll(conn, Error('GitHub helper connection closed.'))
+    })
+    createInterface({ input: child.stdout }).on('line', (line) => {
+      let parsed: { id?: unknown; result?: unknown; failure?: unknown }
+      try {
+        const raw = JSON.parse(line)
+        if (!raw || typeof raw !== 'object') throw Error('Non-object frame')
+        parsed = raw
+      } catch {
+        rejectAll(conn, Error('Malformed response from GitHub helper.'))
+        child.kill?.()
+        return
+      }
+      const key =
+        typeof parsed.id === 'number'
+          ? parsed.id
+          : conn.pending.size === 1
+            ? conn.pending.keys().next().value
+            : undefined
+      if (key === undefined) {
+        rejectAll(conn, Error('Unmatched response from GitHub helper.'))
+        child.kill?.()
+        return
+      }
+      const entry = conn.pending.get(key)
+      if (!entry) return
+      conn.pending.delete(key)
+      try {
+        if (typeof parsed.failure === 'string' && parsed.failure) throw Error(parsed.failure)
+        if (typeof parsed.result !== 'string') throw Error('Invalid response from GitHub helper.')
+        entry.resolve(JSON.parse(parsed.result))
+      } catch (error) {
+        entry.reject(error)
+      }
+    })
+    child.once('error', () => {})
+    child.once('close', () => {
+      rejectAll(conn, Error('Build the macOS login helper with pnpm run build.'))
+    })
+    return conn
+  }
+
+  return {
+    send(request: Record<string, unknown>) {
+      const conn = active ?? start()
+      const id = conn.nextId++
+      return new Promise((resolve, reject) => {
+        conn.pending.set(id, { resolve, reject })
+        try {
+          conn.child.stdin.write(JSON.stringify({ ...request, id }) + '\n')
+        } catch (error) {
+          conn.pending.delete(id)
+          reject(error)
+        }
+      })
+    },
+    close() {
+      const current = active
+      active = null
+      current?.child.stdin.end()
+    },
+  }
+}
+
+const helperClient = createHelperClient(() =>
+  spawn(authHelper, [config], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+  }),
+)
 function send(request) {
   if (machine) return machine(request)
   if (windows) return windows(request)
-  if (!helper) start()
-  return new Promise((resolve, reject) => {
-    queue.push({ resolve, reject })
-    helper.stdin.write(JSON.stringify(request) + '\n')
-  })
+  return helperClient.send(request)
 }
 export const auth = (action, repo?: string) => send(repo ? { action, repo } : { action })
 export const api = (account: string, path: string, query?: string) => send({ account, path, query })
@@ -58,7 +133,7 @@ export function createLabel(account: string, path: string, label: object) {
   return send({account, path, label: JSON.stringify(label)})
 }
 export function closeAuth() {
-  helper?.stdin.end()
+  helperClient.close()
 }
 
 export function removePriority(account:string,path:string,name:string) {

@@ -33,6 +33,8 @@ actor GitHubSession {
   private var challenge: Challenge?
   private var challengeAccount: String?
   private var challengeDenied: String?
+  private var challengeEpoch = 0
+  private var polling = false
   private var deniedAccount: String?
   private var expires = Date.distantPast
   private var nextPoll = Date.distantPast
@@ -190,7 +192,9 @@ actor GitHubSession {
 
   func auth(_ action: String) async throws -> String {
     if action == "signOut" || action == "cancel" {
+      challengeEpoch += 1
       challenge = nil
+      polling = false
       if action == "signOut" {
         let fd = try await lockSession()
         defer { close(fd) }
@@ -202,11 +206,18 @@ actor GitHubSession {
       return try json(["id": String(current.id), "login": current.login])
     }
     if action == "start" && !clientID.isEmpty {
-      challengeAccount = accountKey
-      challengeDenied = deniedAccount
+      challengeEpoch += 1
+      let epoch = challengeEpoch
+      challenge = nil
+      polling = false
+      let startedAccount = accountKey
+      let startedDenied = deniedAccount
       let data = try await send(URL(string: "https://github.com/login/device/code")!,
                                 body: form(["client_id": clientID]))
+      guard epoch == challengeEpoch else { throw URLError(.cancelled) }
       let code = try JSONDecoder().decode(Challenge.self, from: data)
+      challengeAccount = startedAccount
+      challengeDenied = startedDenied
       challenge = code
       delay = max(5, code.interval)
       expires = Date().addingTimeInterval(Double(code.expires_in))
@@ -214,27 +225,36 @@ actor GitHubSession {
       return try json(["code": code.user_code, "delay": delay])
     }
     if action == "poll", let code = challenge {
-      guard Date() < expires else { challenge = nil; return try json(["error": "Code expired. Try again."]) }
-      if Date() < nextPoll { return try json(["delay": delay]) }
+      guard Date() < expires else {
+        if challenge?.device_code == code.device_code { challenge = nil }
+        return try json(["error": "Code expired. Try again."])
+      }
+      if polling || Date() < nextPoll { return try json(["delay": delay]) }
+      polling = true
+      let epoch = challengeEpoch
+      defer { if epoch == challengeEpoch { polling = false } }
       nextPoll = Date().addingTimeInterval(Double(delay))
       let fields = ["client_id": clientID, "device_code": code.device_code,
                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code"]
       let data = try await send(URL(string: "https://github.com/login/oauth/access_token")!,
                                 body: form(fields))
+      guard epoch == challengeEpoch, challenge?.device_code == code.device_code else {
+        throw URLError(.cancelled)
+      }
       let grant = try JSONDecoder().decode(Grant.self, from: data)
       if grant.error == "slow_down" { delay += 5 }
       if grant.error == "authorization_pending" || grant.error == "slow_down" {
         return try json(["delay": delay])
       }
       guard let token = grant.access_token else {
-        challenge = nil
+        if challenge?.device_code == code.device_code { challenge = nil }
         return try json(["error": "GitHub did not approve the sign-in. Try again."])
       }
       let profile = try await send(URL(string: "https://api.github.com/user")!, token: token)
       let user = try JSONDecoder().decode(User.self, from: profile)
       let fd = try await lockSession()
       defer { close(fd) }
-      guard challenge?.device_code == code.device_code, accountKey == challengeAccount,
+      guard epoch == challengeEpoch, challenge?.device_code == code.device_code, accountKey == challengeAccount,
             try login() == nil else { throw URLError(.cancelled) }
       challenge = nil
       try save(Login(id: user.id, login: user.login, token: token, refresh: grant.refresh_token), replacing: challengeDenied)

@@ -78,9 +78,10 @@ export async function liveIssues(root: string, get: (path: string) => Promise<an
   const missing = new Set([...held, ...rows.flatMap((r) => r.scope?.dependsOn ?? [])])
   for (const item of rows) missing.delete(item.number)
   if (missing.size > 100) throw Error('Too many unresolved dependencies. Split the queue.')
-  for (const n of missing) {
-    const issue = await get(root + '/issues/' + n)
-    if (!issue.pull_request) rows.push(row(issue))
+  const missingList = [...missing]
+  for (let i = 0; i < missingList.length; i += 8) {
+    const fetched = await Promise.all(missingList.slice(i, i + 8).map((n) => get(root + '/issues/' + n)))
+    for (const issue of fetched) if (!issue.pull_request) rows.push(row(issue))
   }
   return rows
 }
