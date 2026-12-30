@@ -344,3 +344,145 @@ body {
   background-color: #eceef3;
   overflow: hidden;
 }
+
+/* Software Factory dark workspace (Factory map & Build loop) */
+.factoryShell {
+  background-color: #0c0d11;
+  color: #e6e8f0;
+}
+.factoryBar {
+  background-color: #111319;
+  border-bottom: 1px solid #222530;
+  padding: 0 16px;
+  min-height: 46px;
+}
+.factorySubBar {
+  background-color: #0f1117;
+  border-bottom: 1px solid #222530;
+}
+.factoryRail {
+  background-color: #0f1117;
+  border-right: 1px solid #222530;
+}
+.factoryCard {
+  background-color: #141720;
+  border: 1px solid #252936;
+  border-radius: 12px;
+}
+.factoryCardHover {
+  background-color: #141720;
+  border: 1px solid #252936;
+  border-radius: 12px;
+  transition: background-color 120ms ease-out;
+}
+.factoryCardHover:hover {
+  background-color: #1a1e2a;
+}
+.factoryCardGreen {
+  background-color: #111d18;
+  border: 1px solid #23533d;
+  border-radius: 12px;
+}
+.factoryCol {
+  background-color: #12141b;
+  border: 1px solid #222530;
+  border-radius: 12px;
+}
+.factoryNeedsCol {
+  background-color: #1e150c;
+  border: 1px solid #6b4214;
+  border-radius: 12px;
+}
+.factoryTask {
+  background-color: #1a1d27;
+  border: 1px solid #2a2f3d;
+  border-radius: 10px;
+  transition: background-color 120ms ease-out;
+}
+.factoryTask:hover {
+  background-color: #212533;
+}
+.factoryNeedsTask {
+  background-color: #2a1d10;
+  border: 1px solid #5e3b15;
+  border-radius: 10px;
+  transition: background-color 120ms ease-out;
+}
+.factoryNeedsTask:hover {
+  background-color: #352514;
+}
+.factoryComputerFrame {
+  background-color: #162238;
+  border: 2px solid #2e4c7d;
+  border-radius: 12px;
+  padding: 6px;
+}
+.factoryComputerScreen {
+  background-color: #0d0f15;
+  border: 1px solid #1e2432;
+  border-radius: 8px;
+}
+.factoryPill {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background-color: #1b1e28;
+  border: 1px solid #2b3040;
+}
+.factoryPillGreen {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background-color: #10241c;
+  border: 1px solid #21543d;
+}
+.factoryPillAmber {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background-color: #2a1d0d;
+  border: 1px solid #6b4214;
+}
+.factoryPillRed {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background-color: #2d1316;
+  border: 1px solid #6e2229;
+}
+.factoryTab {
+  padding: 5px 10px;
+  border-radius: 8px;
+  background-color: transparent;
+  transition: background-color 120ms ease-out;
+}
+.factoryTab:hover {
+  background-color: #1c202b;
+}
+.factoryTabActive {
+  padding: 5px 10px;
+  border-radius: 8px;
+  background-color: #242836;
+  border: 1px solid #353b4f;
+}
+.factoryProgressTrack {
+  height: 3px;
+  border-radius: 999px;
+  background-color: #262a37;
+  overflow: hidden;
+}
+.factoryStatusBar {
+  background-color: #0f1117;
+  border-top: 1px solid #222530;
+  padding: 0 16px;
+  height: 32px;
+}
+.factoryCacheBanner {
+  background-color: #1d170c;
+  border-bottom: 1px solid #4a3210;
+}
+.factoryConnectorH {
+  height: 1px;
+  background-color: #272c3a;
+}
+.factoryConnectorV {
+  width: 1px;
+  height: 14px;
+  background-color: #272c3a;
+}

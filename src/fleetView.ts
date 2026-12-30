@@ -553,6 +553,11 @@ export function groupSlotsByMachine(data: LiveDashboard, now = Date.now()): { gr
       .map(([role, count]) => count + ' ' + (role === 'build' ? 'Build' : humanGateLabel(role as GateName)))
       .join(' · ')
     const auths = [...new Set(activeRaw.map((s) => s.auth))]
+    const baseCounts = new Map<string, number>()
+    for (const s of list) {
+      const b = s.slot.split('@')[0]
+      baseCounts.set(b, (baseCounts.get(b) ?? 0) + 1)
+    }
     const mapped = list.map((slot) => {
       const check = activeCheckForAgent(direct, slot.slot)
       const claim = data.reservations.find(
@@ -572,9 +577,12 @@ export function groupSlotsByMachine(data: LiveDashboard, now = Date.now()): { gr
       } else if (!slot.revoked && claim) {
         activity = (claimExpired ? 'Confirm stop · ' : '') + 'Building #' + claim.number
       }
+      const [baseName, suffix = ''] = slot.slot.split('@')
+      const displayName =
+        (baseCounts.get(baseName) ?? 0) > 1 && suffix ? baseName + ' · ' + suffix.slice(0, 4) : baseName
       return {
         slot: slot.slot,
-        name: slot.slot.split('@')[0],
+        name: displayName,
         busy,
         needsStop,
         revoked: slot.revoked,
@@ -754,5 +762,305 @@ export function queueOverview(data: LiveDashboard, now = Date.now()) {
     landed,
     readyNext,
     waiting,
+  }
+}
+
+export type BotTone = {
+  bg: string
+  soft: string
+  text: string
+  bar: string
+}
+
+const TONE_PALETTE: readonly BotTone[] = [
+  { bg: '#22c55e', soft: '#11291d', text: '#4ade80', bar: '#22c55e' }, // emerald (macmini)
+  { bg: '#eab308', soft: '#2a220e', text: '#facc15', bar: '#eab308' }, // amber/gold (windows)
+  { bg: '#3b82f6', soft: '#11203a', text: '#60a5fa', bar: '#3b82f6' }, // sky blue (boat/linux)
+  { bg: '#a855f7', soft: '#231438', text: '#c084fc', bar: '#a855f7' }, // violet (macbook air)
+  { bg: '#f43f5e', soft: '#2e121b', text: '#fb7185', bar: '#f43f5e' }, // rose
+  { bg: '#14b8a6', soft: '#0f2826', text: '#2dd4bf', bar: '#14b8a6' }, // teal
+]
+
+export function slotTone(name: string): BotTone {
+  const lower = name.toLowerCase()
+  if (lower.includes('macmini') || lower.includes('mini') || lower.includes('lead') || lower.includes('coord'))
+    return TONE_PALETTE[0]
+  if (lower.includes('win')) return TONE_PALETTE[1]
+  if (lower.includes('boat') || lower.includes('linux')) return TONE_PALETTE[2]
+  if (lower.includes('air') || lower.includes('macbook')) return TONE_PALETTE[3]
+  let hash = 0
+  for (let i = 0; i < lower.length; i++) hash = (hash * 31 + lower.charCodeAt(i)) >>> 0
+  return TONE_PALETTE[hash % TONE_PALETTE.length]
+}
+
+export type KanbanCard = {
+  key: string
+  title: string
+  refLabel: string
+  worker: string
+  workerState?: 'active' | 'predicted' | 'done' | 'warn'
+  statusText: string
+  progress?: number // 0..1
+  core?: boolean
+  positionLabel?: string
+  gates?: ReturnType<typeof gateCells>
+  issue?: Ticket
+  url?: string
+  tab?: string
+}
+
+export function buildLoopColumns(data: LiveDashboard, repo: string, now = Date.now()) {
+  const issues = issueByNumber(data)
+  const direct = data.direct
+  const verifySlotsNeeded = (direct?.batches.length ?? 0) * gateOrder.length
+  const predictions = predictedNextAssignments(data, now, Math.max(12, verifySlotsNeeded + data.ready.length))
+  const alerts = fleetAlerts(data, repo, now)
+  const activeItems = parallelWorkItems(data, now)
+
+  // 1. Planned: queued candidates waiting to batch + ready independent issues (with predicted builder).
+  const planned: KanbanCard[] = []
+  const seenPlanned = new Set<number>()
+  if (direct) {
+    for (const cand of direct.candidates) {
+      if (cand.state !== 'queued') continue
+      seenPlanned.add(cand.number)
+      const ticket = issues.get(cand.number)
+      planned.push({
+        key: 'plan-cand-' + cand.id,
+        title: ticket?.title ?? 'Issue #' + cand.number,
+        refLabel: '#' + cand.number,
+        worker: 'Merge queue',
+        workerState: 'predicted',
+        statusText: 'Queued for merge batch · ' + cand.source.slice(0, 7),
+        core: cand.core,
+        issue: ticket,
+      })
+    }
+  }
+  for (const pred of predictions) {
+    if (pred.kind !== 'build') continue
+    const num = pred.issue?.number
+    if (num && seenPlanned.has(num)) continue
+    if (num) seenPlanned.add(num)
+    planned.push({
+      key: pred.key,
+      title: pred.title,
+      refLabel: pred.refLabel,
+      worker: pred.assignee,
+      workerState: 'predicted',
+      statusText: pred.assigneeState === 'idle_slot' ? 'Next up · ' + pred.detail : 'Waiting for slot · ' + pred.detail,
+      issue: pred.issue,
+    })
+  }
+
+  // 2. Building: active non-expired issue builders (no fabricated progress percentage).
+  const building: KanbanCard[] = activeItems
+    .filter((item) => item.kind === 'build' && !item.needsStop)
+    .map((item) => ({
+      key: item.key,
+      title: item.title,
+      refLabel: item.refLabel,
+      worker: item.worker,
+      workerState: 'active',
+      statusText: item.detail,
+      issue: item.issue,
+      url: item.url,
+    }))
+
+  // 3. Proving: active non-blocked merge queue batches + active PR check/inspection workers.
+  const proving: KanbanCard[] = []
+  const blockedBatches: DirectSnapshot['batches'][number][] = []
+  if (direct) {
+    direct.batches.forEach((batch, index) => {
+      if (batch.blockReason) {
+        blockedBatches.push(batch)
+        return
+      }
+      const cells = gateCells(batch)
+      const passedCount = cells.filter((c) => c.state === 'pass').length
+      const activeGate = cells.find((c) => c.state === 'active')
+      const nextPred = predictions.find((p) => p.kind === 'verify' && p.key.startsWith('pred:verify:' + batch.id + ':'))
+      const firstNum = batch.issues[0]
+      const firstIssue = firstNum ? issues.get(firstNum) : undefined
+      const title = firstIssue
+        ? firstIssue.title + (batch.issues.length > 1 ? ' (+' + (batch.issues.length - 1) + ' more)' : '')
+        : batch.issues.map((n) => 'Issue #' + n).join(', ')
+      proving.push({
+        key: 'prove-' + batch.id,
+        title,
+        refLabel: batch.issues.map((n) => '#' + n).join(', '),
+        worker: activeGate?.worker ?? nextPred?.assignee ?? 'Merge queue',
+        workerState: activeGate ? 'active' : 'predicted',
+        statusText: humanBatchStatus(batch, data.main.sha, index, direct.batches),
+        progress: Math.max(0.12, passedCount / 4),
+        core: batch.core,
+        positionLabel: batchPositionLabel(batch, data.main.sha, index, direct.batches),
+        gates: cells,
+        issue: firstIssue,
+      })
+    })
+  }
+  for (const item of activeItems) {
+    if (item.kind !== 'pr' || item.needsStop) continue
+    proving.push({
+      key: item.key,
+      title: item.title,
+      refLabel: item.refLabel,
+      worker: item.worker,
+      workerState: 'active',
+      statusText: item.detail,
+      issue: item.issue,
+      url: item.url,
+    })
+  }
+
+  // 4. Needs you: blocked batches (with per-gate breakdown), alerts, or PRs waiting on human approval.
+  const needsYou: KanbanCard[] = []
+  for (const batch of blockedBatches) {
+    const firstNum = batch.issues[0]
+    const firstIssue = firstNum ? issues.get(firstNum) : undefined
+    const title = firstIssue
+      ? firstIssue.title + (batch.issues.length > 1 ? ' (+' + (batch.issues.length - 1) + ' more)' : '')
+      : batch.issues.map((n) => 'Issue #' + n).join(', ')
+    needsYou.push({
+      key: 'need-batch-' + batch.id,
+      title,
+      refLabel: batch.issues.map((n) => '#' + n).join(', '),
+      worker: 'Merge queue',
+      workerState: 'warn',
+      statusText:
+        (batch.blockReason || 'Verification failed') +
+        (batch.candidateIds.length > 1 ? ' · bisecting' : ''),
+      core: batch.core,
+      gates: gateCells(batch),
+      issue: firstIssue,
+    })
+  }
+  for (const alert of alerts) {
+    if (alert.id === 'blocked-batches' && blockedBatches.length > 0) continue
+    needsYou.push({
+      key: 'need-alert-' + alert.id,
+      title: alert.title,
+      refLabel: alert.severity === 'danger' ? 'Action' : 'Check',
+      worker: 'Gatekeeper',
+      workerState: 'warn',
+      statusText: alert.detail,
+      issue: alert.issue,
+      url: alert.url,
+      tab: alert.tab,
+    })
+  }
+  for (const pull of data.pulls) {
+    if (needsYou.length >= 8) break
+    if (
+      pull.nextAction === 'Request independent queue approval' ||
+      pull.nextAction === 'Verify approval on head' ||
+      pull.nextAction === 'Verify impact before approval'
+    ) {
+      needsYou.push({
+        key: 'need-pr-' + pull.number,
+        title: pull.title,
+        refLabel: 'PR #' + pull.number,
+        worker: pull.author || 'PR',
+        workerState: 'warn',
+        statusText: pull.nextAction,
+        url: pull.url,
+      })
+    }
+  }
+
+  // 5. Merged: landed candidates on main (most recent first).
+  const merged: KanbanCard[] = []
+  if (direct) {
+    const landedCands = direct.candidates
+      .filter((c) => c.state === 'landed' || c.state === 'complete')
+      .slice(-12)
+      .reverse()
+    for (const cand of landedCands) {
+      const ticket = issues.get(cand.number)
+      merged.push({
+        key: 'merged-' + cand.id,
+        title: ticket?.title ?? 'Issue #' + cand.number,
+        refLabel: '#' + cand.number,
+        worker: 'Bakery',
+        workerState: 'done',
+        statusText:
+          'Landed ' +
+          (cand.landedSha ? cand.landedSha.slice(0, 7) : cand.source.slice(0, 7)) +
+          ' on ' +
+          data.branch +
+          ', 4-gate verified',
+        issue: ticket,
+      })
+    }
+  }
+  if (!merged.length && data.main.sha) {
+    merged.push({
+      key: 'merged-tip-' + data.main.sha,
+      title: data.branch + ' tip · ' + data.main.sha.slice(0, 7),
+      refLabel: data.branch,
+      worker: 'Bakery',
+      workerState: data.main.state === 'passed' ? 'done' : 'warn',
+      statusText:
+        data.main.state === 'passed'
+          ? 'CI passed on ' + data.branch
+          : data.main.state === 'pending'
+            ? 'CI running on ' + data.branch
+            : 'CI ' + data.main.state + ' on ' + data.branch,
+      url: 'https://github.com/' + repo + '/commit/' + data.main.sha + '/checks',
+    })
+  }
+
+  return { planned, building, proving, needsYou, merged }
+}
+
+export type FactoryHealth = {
+  tone: 'ok' | 'active' | 'warn'
+  attentionCount: number
+  label: string
+  shortLabel: string
+}
+
+export function factoryHealth(data: LiveDashboard, repo: string, now = Date.now()): FactoryHealth {
+  const overview = queueOverview(data, now)
+  const cols = buildLoopColumns(data, repo, now)
+  const attentionCount = cols.needsYou.length
+  if (attentionCount > 0) {
+    return {
+      tone: 'warn',
+      attentionCount,
+      label: '• ' + attentionCount + ' need your attention',
+      shortLabel: '• ' + attentionCount + ' need you',
+    }
+  }
+  if (overview.batches > 0) {
+    return {
+      tone: 'active',
+      attentionCount: 0,
+      label: '• Proving ' + overview.batches + (overview.batches === 1 ? ' batch' : ' batches'),
+      shortLabel: '• ' + overview.batches + ' proving',
+    }
+  }
+  if (data.main.state === 'pending') {
+    return {
+      tone: 'active',
+      attentionCount: 0,
+      label: '• ' + data.branch + ' CI running',
+      shortLabel: '• ' + data.branch + ' pending',
+    }
+  }
+  if (data.main.state !== 'passed') {
+    return {
+      tone: 'warn',
+      attentionCount: 0,
+      label: '• ' + data.branch + ' CI ' + data.main.state,
+      shortLabel: '• ' + data.branch + ' ' + data.main.state,
+    }
+  }
+  return {
+    tone: 'ok',
+    attentionCount: 0,
+    label: '✓ Everything verified & clear',
+    shortLabel: '✓ All clear',
   }
 }

@@ -293,6 +293,8 @@ import { fleetSlots } from '../fleet.ts'
 import {
   activeCheckForAgent,
   batchPositionLabel,
+  buildLoopColumns,
+  factoryHealth,
   fleetAlerts,
   formatHeldMeta,
   gateCells,
@@ -305,6 +307,7 @@ import {
   predictedNextAssignments,
   queueOverview,
   slotActivityLabel,
+  slotTone,
 } from '../src/fleetView.ts'
 
 test('dashboard exposes direct merge queue, fleet slots and UI helpers without leaking secrets or false completion', (t) => {
@@ -500,4 +503,79 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   assert.equal(humanWaitReason('confirm_worker_stopped', 'mac-1@uuid'), 'Lease expired · confirm mac-1 stopped')
   assert.equal(humanWaitReason('declare_scope'), 'Add file scope & bakery:ready to run in parallel')
   assert.equal(humanWaitReason('candidate ' + sha, 'candidate/' + cid1), 'In merge queue (verifying to land)')
+
+  // Software Factory helpers: deterministic slotTone, 5-column buildLoopColumns, and unified factoryHealth.
+  assert.equal(slotTone('macmini-1').bg, '#22c55e')
+  assert.equal(slotTone('win-builder-2').bg, '#eab308')
+  assert.equal(slotTone('boat-linux-1').bg, '#3b82f6')
+  assert.equal(slotTone('macbook-air-1').bg, '#a855f7')
+  assert.equal(slotTone('custom-node').bg, slotTone('custom-node').bg)
+
+  const loopCols = buildLoopColumns(preBisectBoard, repo, Date.now())
+  assert.ok(loopCols.planned.some((c) => c.refLabel === '#4'))
+  assert.equal(loopCols.building.length, 1)
+  assert.equal(loopCols.building[0].refLabel, '#3')
+  assert.equal(loopCols.building[0].progress, undefined)
+  assert.ok(!loopCols.building.some((c) => c.worker.startsWith('candidate/')))
+  assert.equal(loopCols.proving.length, 1)
+  assert.equal(loopCols.proving[0].gates?.length, 4)
+  assert.ok(loopCols.needsYou.some((c) => c.title.includes('Review')))
+  assert.equal(loopCols.merged.length, 1)
+  assert.equal(loopCols.merged[0].refLabel, 'main')
+  assert.equal(loopCols.merged[0].workerState, 'done')
+
+  // Failing main tip fallback must be workerState 'warn' (never false-green 'done') and factoryHealth must warn.
+  const failingMainBoard = {
+    ...preBisectBoard,
+    main: { ...preBisectBoard.main, state: 'failed' as const },
+  }
+  const failingMainCols = buildLoopColumns(failingMainBoard, repo, Date.now())
+  assert.equal(failingMainCols.merged[0].workerState, 'warn')
+  assert.equal(factoryHealth(failingMainBoard, repo, Date.now()).tone, 'warn')
+
+  // Active PR workers appear in Proving (never silently dropped while counted in overview.running).
+  const prWorkBoard = {
+    ...preBisectBoard,
+    team: {
+      ...preBisectBoard.team,
+      checks: [
+        {
+          number: 77,
+          check: 'macos-host',
+          head: sha,
+          base: 'base',
+          agent: 'mac-2@uuid',
+          expires: Date.now() + 60000,
+          outcome: 'active' as const,
+        },
+      ],
+    },
+  }
+  const prCols = buildLoopColumns(prWorkBoard, repo, Date.now())
+  assert.ok(prCols.proving.some((c) => c.refLabel === 'PR #77'))
+
+  // >=12 waiting batch gates must NEVER starve Planned ready issues.
+  const manyBatchesDirect = {
+    ...direct,
+    batches: Array.from({ length: 5 }, (_, i) => ({
+      ...direct.batches[0],
+      id: 'batch-' + i,
+      missing: ['review', 'linux', 'macos', 'windows'] as ('review' | 'linux' | 'macos' | 'windows')[],
+      checks: [],
+    })),
+  }
+  const manyBatchesBoard = { ...preBisectBoard, direct: manyBatchesDirect }
+  assert.ok(buildLoopColumns(manyBatchesBoard, repo, Date.now()).planned.some((c) => c.refLabel === '#4'))
+
+  // Expired builders move out of Building and surface in Needs you (stop confirmation), never silently green.
+  const expiredLoopCols = buildLoopColumns(preBisectBoard, repo, futureExpired)
+  assert.equal(expiredLoopCols.building.length, 0)
+  assert.ok(expiredLoopCols.needsYou.some((c) => c.title.includes('expired or stale lease')))
+
+  // Blocked batches move out of Proving and surface in Needs you with all 4 gate cells intact.
+  const blockedLoopCols = buildLoopColumns(blockedBatchBoard, repo, 100000)
+  assert.equal(blockedLoopCols.proving.length, 0)
+  const blockedCard = blockedLoopCols.needsYou.find((c) => c.key.startsWith('need-batch-'))
+  assert.ok(blockedCard)
+  assert.equal(blockedCard?.gates?.length, 4)
 })
