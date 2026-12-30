@@ -27,6 +27,9 @@ export const previewLimit = 16
 
 type Args = {
   repo: string
+  issueDigest?: string
+  revalidate?: boolean
+  landed?: string
   candidate?: string
   count?: number
   role?: Member['role']
@@ -286,6 +289,21 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       ? configured
       : null
   if (!local) throw Error('Use the designated BAKERY_COORDINATOR for this repository.')
+  if (action === 'verify_direct') {
+    if (repo !== bakeNative || !id || readOnly || slot || process.env.BAKERY_AGENT)
+      throw Error('Use the signed-in BakeNative coordinator.')
+    const { candidates } = await import('./candidates.ts')
+    const { verifyDirect } = await import('./direct.ts')
+    return verifyDirect(candidates(db, repo), { number: args.number!, landed: args.landed!, head: args.head! }, {
+      get,
+      guard: async () => {
+        if ((await auth('status', repo)).id !== id || !(await designated(repo, get, coordinatorLabel())))
+          throw Error('Coordinator changed.')
+      },
+      add: (path, name) => createLabel(id, path, { labels: [name] }),
+      remove: (path, name) => removeStage(id, path, name),
+    })
+  }
   if (action === 'integrate' || action === 'work' || action.startsWith('candidate_')) {
     const { candidates, takeCandidate, takeWork } = await import('./candidates.ts')
     const { fleetConfig, isCoreScope, landingGit, integrate } = await import('./landing.ts')
@@ -361,6 +379,14 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     }
     if (action === 'candidate_take') return takeCandidate(queue, agent, args.requestId, allowed)
     if (!args.stopped) throw Error('Confirm the worker stopped.')
+    if (action === 'candidate_acceptance') {
+      if (!slot || repo !== bakeNative || config.target !== 'main') throw Error('Use an authenticated BakeNative verifier.')
+      const { acceptDirect } = await import('./direct.ts')
+      return acceptDirect(queue, {
+        number: args.number!, head: args.head!, landed: args.landed!, count: args.count!, evidence: args.evidence!,
+        issueDigest: args.issueDigest!, revalidate: args.revalidate,
+      }, slot, get)
+    }
     if (action === 'candidate_recover') return queue.recover(agent, args.requestId)
     if (action === 'candidate_report')
       return queue.report(agent, args.fence, args.head, args.verdict, args.count, args.evidence)

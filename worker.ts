@@ -22,6 +22,11 @@ export const workerActions = {
   recover: z.strictObject({ requestId, kind: z.literal('issue'), stopped }),
   candidate_submit: z.strictObject({ number, revision, fence, base: head, head, stopped }),
   candidate_withdraw: z.strictObject({ candidate: requestId, stopped }),
+  candidate_acceptance: z.strictObject({
+    number, landed: head, head,
+    issueDigest: z.string().regex(/^[a-f0-9]{64}$/), revalidate: z.boolean().optional(),
+    count: z.number().int().positive(), evidence: z.string().trim().min(1).max(4000), stopped,
+  }),
   candidate_take: z.strictObject({ requestId }),
   candidate_recover: z.strictObject({ requestId, stopped }),
   candidate_report: z.strictObject({
@@ -45,6 +50,7 @@ export const builderActions = new Set<WorkerAction>([
   'candidate_withdraw',
 ])
 export const verifierActions = new Set<WorkerAction>([
+  'candidate_acceptance',
   'candidate_take',
   'candidate_recover',
   'candidate_report',
@@ -101,6 +107,7 @@ export const workerActionDescriptions: Record<WorkerAction, string> = {
   recover: 'Release a lost issue reservation by its original requestId after confirming the worker stopped.',
   candidate_submit: 'Hand off one linear, scoped commit built on an ancestor of target. No PR or merge.',
   candidate_withdraw: 'Withdraw your own unmerged candidate after all active checks stop.',
+  candidate_acceptance: 'Attest independent acceptance after a completed direct landing. Supply exact issue commit, batch head and issueDigest = SHA256 of UTF-8 JSON.stringify([title, body, closed_at]) as reviewed. Use revalidate only after retesting changed requirements. Does not publish labels.',
   candidate_take: 'Reserve one independent exact-commit verification check. Returns candidate ref, parent, head, issue number and scope.',
   candidate_recover: 'Release a lost candidate verification check by its original requestId after confirming stop.',
   candidate_report: 'Report verification evidence for the exact tested candidate SHA after stopping. Pass requires count > 0.',

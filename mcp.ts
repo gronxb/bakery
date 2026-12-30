@@ -45,6 +45,7 @@ function tool(action, description, inputSchema, workflow = false) {
           'submit',
           'report_check',
           'verify_main',
+          'verify_direct',
           'claim_pull',
           'finish_pull',
           'update',
@@ -204,6 +205,12 @@ tool(
     stopped: z.literal(true),
     evidence: z.string().trim().min(1).max(1000),
   },
+  true,
+)
+tool(
+  'verify_direct',
+  'Verify a completed direct issue using its landed commit, four gates, push CI and independent acceptance. Publishes the verified label.',
+  { repo, number, landed: sha, head: sha },
   true,
 )
 tool(

@@ -754,3 +754,19 @@ test('concurrent bakery worker CLI processes auto-lease distinct slots from one 
   const slotC = JSON.parse((resC.content as { type: string; text: string }[])[0].text).slot
   assert.equal(slotC, slotA)
 })
+
+test('post-landing acceptance uses a pinned verifier role and rejects caller-supplied identities', async (t) => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const slots = fleetSlots(db, repo)
+  const author = slots.enroll({ name: 'build', roles: ['build'] })
+  const verifier = slots.enroll({ name: 'verify', roles: ['linux'] })
+  const args = { number: 42, issueDigest: 'd'.repeat(64), landed: 'a'.repeat(40), head: 'b'.repeat(40), stopped: true, count: 3, evidence: 'tested' }
+  const send = (worker: typeof author, body: object) => fleetRequest(repo, { token: worker.token },
+    { slot: worker.slot, action: 'candidate_acceptance', args: body },
+    { db, config: makeConfig(), run: async (_action, _params, slot) => slot })
+  await assert.rejects(send(author, args), /outside assigned role/)
+  await assert.rejects(send(verifier, { ...args, agent: author.slot }))
+  await assert.rejects(send(verifier, { ...args, count: 0 }))
+  assert.equal(await send(verifier, args), verifier.slot)
+})

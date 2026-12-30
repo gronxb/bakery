@@ -40,6 +40,7 @@ export type Candidate = {
   blockReason?: string
   batchId?: string
   passedAloneOn?: string
+  acceptance?: { agent: string; count: number; evidence: string; issue: string; head: string; landed: string }
   landedSha?: string
   submittedAt: number
   landedAt?: number
@@ -126,6 +127,19 @@ export function candidates(db: DatabaseSync, repository: string) {
 
   function saveCandidate(c: Candidate) {
     db.prepare('UPDATE candidates SET payload=? WHERE repo=? AND id=?').run(JSON.stringify(c), repo, c.id)
+  }
+
+  function recordAcceptance(id: string, proof: NonNullable<Candidate['acceptance']>, revalidate = false) {
+    return atomic(() => {
+      const current = list().find((c) => c.id === id)
+      if (!current || current.state !== 'complete' || current.landedSha !== proof.landed)
+        throw Error('Direct landing changed.')
+      if (current.acceptance && (!revalidate || current.acceptance.issue === proof.issue)) {
+        if (JSON.stringify(current.acceptance) !== JSON.stringify(proof)) throw Error('Acceptance changed.')
+        return
+      }
+      saveCandidate({ ...current, acceptance: proof })
+    })
   }
 
   function saveBatch(b: Batch) {
@@ -637,6 +651,8 @@ export function candidates(db: DatabaseSync, repository: string) {
 
   return {
     list,
+    receipts,
+    recordAcceptance,
     batches,
     bisects,
     missingFor: (b: Batch) => missingFor(b, receipts()),
