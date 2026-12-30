@@ -306,3 +306,41 @@ body {
 .pillBlocked {
   background-color: #fdeceb;
 }
+.dashCanvas {
+  background-color: #f6f7f9;
+}
+.dashCard {
+  background-color: #ffffff;
+  border: 1px solid #e6e8ee;
+  border-radius: 12px;
+}
+.dashTile {
+  background-color: #f9fafc;
+  border: 1px solid #eceef3;
+  border-radius: 8px;
+  transition: background-color 120ms ease-out;
+}
+.dashTile:hover {
+  background-color: #f2f4f8;
+}
+.dashFooterLink {
+  background-color: #ffffff;
+  border: 1px solid #e6e8ee;
+  border-radius: 9px;
+  padding: 9px 12px;
+  transition: background-color 120ms ease-out;
+}
+.dashFooterLink:hover {
+  background-color: #f2f4f8;
+}
+.statusDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+}
+.meterTrack {
+  height: 5px;
+  border-radius: 999px;
+  background-color: #eceef3;
+  overflow: hidden;
+}

@@ -7,6 +7,7 @@ import {
   CandidateInvalidError,
   MergeConflictError,
   gates,
+  slotLabel,
   type Batch,
   type Candidate,
   type candidates,
@@ -75,9 +76,9 @@ function preservesVerifiers(
   if (!activeSlots?.length || currentAuthors.has(nextAuthor)) return true
   const nextAuthors = new Set([...currentAuthors, nextAuthor])
   for (const gate of gates) {
-    const hadVerifier = activeSlots.some((s) => s.roles.includes(gate) && !currentAuthors.has(s.slot))
+    const hadVerifier = activeSlots.some((s) => s.roles.includes(gate) && !currentAuthors.has(slotLabel(s.slot)))
     if (!hadVerifier) continue
-    const stillHasVerifier = activeSlots.some((s) => s.roles.includes(gate) && !nextAuthors.has(s.slot))
+    const stillHasVerifier = activeSlots.some((s) => s.roles.includes(gate) && !nextAuthors.has(slotLabel(s.slot)))
     if (!stillHasVerifier) return false
   }
   return true
@@ -203,6 +204,7 @@ export function landingGit(
 }
 
 export type IntegrateOptions = {
+  targetChecks?: (tip: string) => Promise<{ sha: string; state: string }>
   maxBatchSize?: number
   pipelineDepth?: number
   activeSlots?: readonly { slot: string; roles: readonly FleetRole[] }[]
@@ -230,7 +232,15 @@ async function cycle(
   const tip = git.tip()
   git.fetchCommit(tip)
 
+  async function publicationHold(head: string) {
+    if (!options?.targetChecks) return
+    const result = await options.targetChecks(tip)
+    if (result.sha === tip && result.state === 'passed') return
+    return { next: 'wait' as const, head, tip, reason: 'target_ci', state: result.sha === tip ? result.state : 'stale' }
+  }
+
   // 1. Recover any interrupted publication first (including external fast-forward advances on main).
+  let retry: Batch | undefined
   const pending = queue.batches().find((b) => b.state === 'publishing')
   if (pending) {
     if (pending.head === tip || git.hasAncestor(pending.head, tip)) {
@@ -240,13 +250,12 @@ async function cycle(
       return { next: 'recovered' as const, head: pending.head, batchId: pending.id, landed: pending.issues }
     }
     if (pending.parent === tip) {
-      git.advance(tip, pending.head, pending.candidateIds.length)
-      queue.landBatch(pending.id, pending.head)
-      git.prune(pending.head)
-      for (const h of queue.supersedeStale(git.tip())) git.prune(h)
-      return { next: 'landed' as const, head: pending.head, batchId: pending.id, landed: pending.issues }
-    }
-    if (git.hasAncestor(pending.parent, tip)) {
+      if (queue.missingFor(pending).length) {
+        for (const h of queue.abortPublishing(pending.id)) git.prune(h)
+      } else {
+        retry = pending
+      }
+    } else if (git.hasAncestor(pending.parent, tip)) {
       // External fast-forward landed before our push; --force-with-lease kept pending off main.
       // Return pending's candidates to queued and continue cleanly on the new tip.
       for (const h of queue.abortPublishing(pending.id)) git.prune(h)
@@ -271,7 +280,7 @@ async function cycle(
   }
 
   // 3. Land the front batch immediately if all gates passed on the current target tip.
-  const ready = queue
+  const ready = retry ?? queue
     .batches()
     .find((b) => b.state === 'checking' && !b.blockReason && b.parent === tip && !queue.missingFor(b).length)
   if (ready) {
@@ -279,17 +288,23 @@ async function cycle(
     let invalid = false
     for (const cid of ready.candidateIds) {
       const c = allById.get(cid)
-      if (!c) continue
+      if (!c) throw Error('Missing publication candidate. Reconcile before retrying.')
       try {
         await validate(c)
       } catch (error) {
         if (!(error instanceof CandidateInvalidError)) throw error
+        if (retry) {
+          for (const h of queue.abortPublishing(ready.id)) git.prune(h)
+        }
         for (const h of queue.blockCandidate(c.id, error.message)) git.prune(h)
         invalid = true
+        break
       }
     }
     if (!invalid) {
-      queue.beginBatch(ready.id, tip)
+      const hold = await publicationHold(ready.head)
+      if (hold) return hold
+      if (!retry) queue.beginBatch(ready.id, tip)
       git.advance(tip, ready.head, ready.candidateIds.length)
       queue.landBatch(ready.id, ready.head)
       git.prune(ready.head)
@@ -414,7 +429,7 @@ async function cycle(
     }
 
     const chosen: Candidate[] = [first]
-    const authors = new Set<string>([first.claim.owner])
+    const authors = new Set<string>([slotLabel(first.claim.owner)])
     const commits: Record<string, string> = { [first.id]: firstHead }
     const usedPaths = [...first.claim.scope.paths]
     let batchHead = firstHead
@@ -425,7 +440,7 @@ async function cycle(
         if (chosen.length >= maxBatchSize) break
         if (candidate.id === first.id || candidate.core) continue
         if (pathsOverlap(usedPaths, candidate.claim.scope.paths)) continue
-        if (!preservesVerifiers(authors, candidate.claim.owner, activeSlots)) continue
+        if (!preservesVerifiers(authors, slotLabel(candidate.claim.owner), activeSlots)) continue
         try {
           await validate(candidate)
         } catch (error) {
@@ -436,7 +451,7 @@ async function cycle(
         try {
           batchHead = git.stack(candidate, batchHead)
           chosen.push(candidate)
-          authors.add(candidate.claim.owner)
+          authors.add(slotLabel(candidate.claim.owner))
           commits[candidate.id] = batchHead
           usedPaths.push(...candidate.claim.scope.paths)
         } catch (error) {

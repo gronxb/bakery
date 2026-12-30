@@ -13,6 +13,7 @@ import { execute } from './engine.ts'
 
 const windows = process.platform === 'win32'
 const host = '127.0.0.1:4387'
+const inflightNext = new Map<string, Promise<unknown>>()
 const server = createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   res.setHeader('Content-Type', 'application/json')
@@ -74,8 +75,21 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && action === 'next') {
       const repo = url.searchParams.get('repo')
       const account = url.searchParams.get('account')
+      const mode = url.searchParams.get('mode') === 'cache' ? ('cache' as const) : undefined
       if (!repo || !account) throw Error('Missing repository or account')
-      const board = await coordinate('next', { repo, account, limit: previewLimit })
+      if (mode === 'cache') {
+        const board = await coordinate('next', { repo, account, limit: previewLimit, mode: 'cache' })
+        return res.end(JSON.stringify({ board, editable: false, cached: true }))
+      }
+      const key = account + ':' + repo.toLowerCase()
+      let pending = inflightNext.get(key)
+      if (!pending) {
+        pending = coordinate('next', { repo, account, limit: previewLimit }).finally(() => {
+          if (inflightNext.get(key) === pending) inflightNext.delete(key)
+        })
+        inflightNext.set(key, pending)
+      }
+      const board = await pending
       return res.end(
         JSON.stringify({ board, editable: account !== 'public' && repo.toLowerCase() === priorityRepo }),
       )

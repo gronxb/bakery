@@ -610,6 +610,117 @@ export function formatSyncAge(synced: number | undefined, now = Date.now()) {
   return minutes + 'm ago'
 }
 
+export type PredictedAssignment = {
+  key: string
+  kind: 'verify' | 'build'
+  assignee: string
+  assigneeState: 'idle_slot' | 'awaiting_slot'
+  action: string
+  refLabel: string
+  title: string
+  detail: string
+  issue?: Ticket
+}
+
+// Read-only finish-first projection answering "who will pick up what next" (never reserves work).
+export function predictedNextAssignments(
+  data: LiveDashboard,
+  now = Date.now(),
+  limit = 8,
+): PredictedAssignment[] {
+  const issues = issueByNumber(data)
+  const direct = data.direct
+  const activeBuilderOwners = new Set(
+    data.reservations
+      .filter((r) => !r.candidate && !r.owner.startsWith('candidate/'))
+      .map((r) => r.owner),
+  )
+
+  const idleSlots = direct
+    ? direct.slots
+        .filter(
+          (s) =>
+            !s.revoked &&
+            !hasActiveSlotWork(s) &&
+            !activeCheckForAgent(direct, s.slot) &&
+            !activeBuilderOwners.has(s.slot),
+        )
+        .map((s) => ({ slot: s.slot, name: s.slot.split('@')[0], roles: s.roles }))
+    : []
+
+  const available = [...idleSlots]
+  const takeIdle = (role: string, excludeLabels?: ReadonlySet<string>) => {
+    const idx = available.findIndex(
+      (s) =>
+        s.roles.includes(role as DirectSnapshot['slots'][number]['roles'][number]) &&
+        !excludeLabels?.has(s.name),
+    )
+    if (idx < 0) return null
+    return available.splice(idx, 1)[0]
+  }
+
+  const out: PredictedAssignment[] = []
+
+  // Priority 1: Waiting verification gates on active batches (closest to landing first).
+  if (direct) {
+    const ranked = direct.batches
+      .map((batch, index) => ({ batch, index }))
+      .filter(({ batch }) => batch.state === 'checking' && !batch.blockReason)
+      .sort((a, b) => a.batch.missing.length - b.batch.missing.length || a.index - b.index)
+
+    for (const { batch, index } of ranked) {
+      const authorLabels = new Set((batch.authors ?? []).map((a) => a.split('@')[0]))
+      for (const gate of batch.missing) {
+        if (out.length >= limit) return out
+        const alreadyActive = batch.checks.some((c) => c.gate === gate && c.outcome === 'active')
+        if (alreadyActive) continue
+        const gateLabel = humanGateLabel(gate as GateName)
+        const matched = takeIdle(gate, authorLabels)
+        const firstNum = batch.issues[0]
+        const firstIssue = firstNum ? issues.get(firstNum) : undefined
+        const title = firstIssue
+          ? firstIssue.title + (batch.issues.length > 1 ? ' (+' + (batch.issues.length - 1) + ' more)' : '')
+          : batch.issues.map((n) => 'Issue #' + n).join(', ')
+        out.push({
+          key: 'pred:verify:' + batch.id + ':' + gate,
+          kind: 'verify',
+          assignee: matched ? matched.name : 'Next free ' + gateLabel + ' slot',
+          assigneeState: matched ? 'idle_slot' : 'awaiting_slot',
+          action: gate === 'review' ? 'Review' : 'Verify ' + gateLabel,
+          refLabel: batch.issues.map((n) => '#' + n).join(', '),
+          title,
+          detail: humanBatchStatus(batch, data.main.sha, index, direct.batches),
+          issue: firstIssue,
+        })
+      }
+    }
+  }
+
+  // Priority 2: Ready independent issues for available build slots.
+  void now
+  for (const item of data.ready) {
+    if (out.length >= limit) break
+    const matched = takeIdle('build')
+    const scopeText = item.scope?.paths?.length
+      ? item.scope.paths.slice(0, 2).join(', ') +
+        (item.scope.paths.length > 2 ? ' (+' + (item.scope.paths.length - 2) + ')' : '')
+      : 'Scoped ready issue'
+    out.push({
+      key: 'pred:build:' + item.number,
+      kind: 'build',
+      assignee: matched ? matched.name : 'Next free builder',
+      assigneeState: matched ? 'idle_slot' : 'awaiting_slot',
+      action: 'Build',
+      refLabel: '#' + item.number,
+      title: item.title,
+      detail: scopeText,
+      issue: item,
+    })
+  }
+
+  return out
+}
+
 export function queueOverview(data: LiveDashboard, now = Date.now()) {
   const allActive = parallelWorkItems(data, now)
   const running = allActive.filter((item) => !item.needsStop)

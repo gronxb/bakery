@@ -302,6 +302,7 @@ import {
   humanWaitReason,
   machineGroupNames,
   parallelWorkItems,
+  predictedNextAssignments,
   queueOverview,
   slotActivityLabel,
 } from '../src/fleetView.ts'
@@ -469,6 +470,27 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   assert.equal(mappedNames.get(multiSlots[0].slot), 'win-11')
   assert.equal(mappedNames.get(multiSlots[1].slot), 'mac')
   assert.equal(mappedNames.get(multiSlots[2].slot), 'mac')
+
+  // predictedNextAssignments shows finish-first read-only preview: waiting batch gates first, then ready issues.
+  const preBisectBoard = dashboard(
+    repo,
+    authority,
+    delivery,
+    rowsFull,
+    jobs.list(),
+    4,
+    [],
+    emptyTeam,
+    [],
+    direct,
+  ) as Extract<typeof board, { stale: false }>
+  const nextPreds = predictedNextAssignments(preBisectBoard, Date.now(), 6)
+  assert.equal(nextPreds[0].kind, 'verify')
+  assert.equal(nextPreds[0].action, 'Review')
+  // boat-1 authored issue #1 in this batch and must NEVER be predicted to self-verify Linux on its own batch!
+  const linuxPred = nextPreds.find((p) => p.kind === 'verify' && p.action === 'Verify Linux')
+  assert.equal(linuxPred?.assignee, 'Next free Linux slot')
+  assert.ok(nextPreds.some((p) => p.kind === 'build' && p.refLabel === '#4'))
 
   // humanWaitReason preserves concrete #issue and PR # numbers.
   assert.equal(humanWaitReason('dependency #42'), 'Waiting on #42')

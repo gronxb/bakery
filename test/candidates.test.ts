@@ -55,7 +55,7 @@ function fixture(t: test.TestContext, count = 12) {
       body: '```bakery\n{"paths":["file' + number + '"]}\n```',
     })
   })
-  const submit = (n: number, opts?: { core?: boolean; fromBase?: string; content?: string }) => {
+  const submit = (n: number, opts?: { core?: boolean; fromBase?: string; content?: string; owner?: string }) => {
     const parent = opts?.fromBase ?? base
     git('switch', '--detach', parent)
     writeFileSync(join(dir, 'file' + n), opts?.content ?? 'value ' + n)
@@ -63,7 +63,7 @@ function fixture(t: test.TestContext, count = 12) {
     git('commit', '-m', 'change ' + n)
     const source = git('rev-parse', 'HEAD')
     git('push', remote, 'HEAD:refs/heads/input/' + n)
-    const claim = jobs.claim(rows, n, 'worker' + n, 'request' + n, 'r1', rows[n - 1].scope)
+    const claim = jobs.claim(rows, n, opts?.owner ?? 'worker' + n, 'request' + n, 'r1', rows[n - 1].scope)
     assert.throws(() => writer.inspect(source, { ...claim, scope: { ...claim.scope, paths: ['other'] } }, parent))
     writer.inspect(source, claim, parent)
     const id = queue.submit(claim, source, parent, { core: opts?.core })
@@ -665,3 +665,62 @@ test('external fast-forward advance during publishing recovers cleanly both befo
     assert.equal(queue.list().find((c) => c.claim.number === 1)?.state, 'landed')
   }
 })
+
+
+test('a replacement credential for the author slot cannot review its own batch', async (t) => {
+  const { queue, submit, writer } = fixture(t, 1)
+  submit(1, { owner: 'mini-1@old' })
+  await integrate(queue, writer, validate)
+  assert.equal(queue.take('mini-1@new', 'rotated', ['review']), null)
+  assert.ok(queue.take('mini-2@new', 'independent', ['review']))
+})
+
+test('release verifiers while tip CI is pending and check again on interrupted publication', async (t) => {
+  const { queue, submit, base, writer, passBatch } = fixture(t, 1)
+  submit(1)
+  const staged = await integrate(queue, writer, validate)
+  assert.equal(staged.next, 'verify')
+  const head = staged.batches[0].head
+  passBatch(head)
+  let state = 'pending'
+  const options = {
+    targetChecks: async (tip: string) => {
+      assert.equal(tip, base)
+      return { sha: tip, state }
+    },
+  }
+  for (state of ['pending', 'failed', 'unknown', 'cancelled']) {
+    assert.equal((await integrate(queue, writer, validate, options)).next, 'wait')
+    assert.equal(writer.tip(), base)
+  }
+  const stale = { targetChecks: async () => ({ sha: head, state: 'passed' }) }
+  assert.equal((await integrate(queue, writer, validate, stale)).next, 'wait')
+  state = 'passed'
+  const interrupted = { ...writer, advance() { throw Error('offline') } }
+  await assert.rejects(integrate(queue, interrupted, validate, options), /offline/)
+  state = 'failed'
+  assert.equal((await integrate(queue, writer, validate, options)).next, 'wait')
+  assert.equal(writer.tip(), base)
+  state = 'passed'
+  assert.equal((await integrate(queue, writer, validate, options)).next, 'landed')
+  assert.equal(writer.tip(), head)
+})
+
+for (const changed of ['issue', 'review']) {
+  test('recheck ' + changed + ' when retrying a publication after network loss', async (t) => {
+    const { queue, submit, base, writer, passBatch } = fixture(t, 1)
+    submit(1)
+    const staged = await integrate(queue, writer, validate)
+    assert.equal(staged.next, 'verify')
+    passBatch(staged.batches[0].head)
+    const interrupted = { ...writer, advance() { throw Error('offline') } }
+    await assert.rejects(integrate(queue, interrupted, validate), /offline/)
+    if (changed === 'review') t.mock.method(queue, 'missingFor', () => ['review'])
+    await integrate(queue, writer, async () => {
+      if (changed === 'issue') throw new CandidateInvalidError('issue closed')
+    })
+    assert.equal(writer.tip(), base)
+    assert.equal(queue.batches().some((b) => b.state === 'publishing'), false)
+    assert.equal(queue.list()[0].state, changed === 'issue' ? 'blocked' : 'batched')
+  })
+}

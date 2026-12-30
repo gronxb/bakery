@@ -185,25 +185,34 @@ export async function openPulls(
       }}`,
       cursor,
     )
+    const extraFiles = new Map<number, string[]>()
+    await Promise.all(
+      pullRequests.nodes
+        .filter((p) => p.files?.pageInfo?.hasNextPage)
+        .map(async (p) => {
+          const more: string[] = []
+          let page = p.files.pageInfo
+          while (page?.hasNextPage) {
+            const next = await query(
+              `pullRequest(number:${p.number}){headRefOid baseRefOid files(first:100,after:$cursor){nodes{path} pageInfo{hasNextPage endCursor}}}`,
+              page.endCursor,
+            )
+            const pr = next.pullRequest
+            if (
+              !pr?.files ||
+              pr.headRefOid !== p.headRefOid ||
+              pr.baseRefOid !== p.baseRefOid ||
+              pr.files.pageInfo.endCursor === page.endCursor
+            )
+              throw Error('Pull request changed. Refresh before assigning work.')
+            more.push(...pr.files.nodes.map((f) => f.path))
+            page = pr.files.pageInfo
+          }
+          extraFiles.set(p.number, more)
+        }),
+    )
     for (const p of pullRequests.nodes) {
-      const files: string[] = (p.files?.nodes ?? []).map((f) => f.path)
-      let page = p.files?.pageInfo
-      while (page?.hasNextPage) {
-        const next = await query(
-          `pullRequest(number:${p.number}){headRefOid baseRefOid files(first:100,after:$cursor){nodes{path} pageInfo{hasNextPage endCursor}}}`,
-          page.endCursor,
-        )
-        const pr = next.pullRequest
-        if (
-          !pr?.files ||
-          pr.headRefOid !== p.headRefOid ||
-          pr.baseRefOid !== p.baseRefOid ||
-          pr.files.pageInfo.endCursor === page.endCursor
-        )
-          throw Error('Pull request changed. Refresh before assigning work.')
-        files.push(...pr.files.nodes.map((f) => f.path))
-        page = pr.files.pageInfo
-      }
+      const files: string[] = [...(p.files?.nodes ?? []).map((f) => f.path), ...(extraFiles.get(p.number) ?? [])]
       if (
         typeof p.changedFiles === 'number' &&
         (files.length !== p.changedFiles || new Set(files).size !== files.length)

@@ -17,6 +17,15 @@ export class MergeConflictError extends Error {
   }
 }
 
+// Slot enrollment rotates the UUID. Auth and receipt ownership still require the full ID.
+export function slotLabel(agent: string) {
+  return agent.split('@', 1)[0]
+}
+
+function authoredBy(batch: Batch, agent: string) {
+  return batch.authors.some((author) => slotLabel(author) === slotLabel(agent))
+}
+
 export const gates = ['review', 'linux', 'macos', 'windows'] as const
 export type Gate = (typeof gates)[number]
 
@@ -132,7 +141,7 @@ export function candidates(db: DatabaseSync, repository: string) {
             r.head === b.head &&
             r.gate === gate &&
             r.outcome === 'pass' &&
-            !b.authors.includes(r.agent) &&
+            !authoredBy(b, r.agent) &&
             (r.count ?? 0) > 0,
         ),
     )
@@ -190,6 +199,7 @@ export function candidates(db: DatabaseSync, repository: string) {
       batches: activeBatches.map((b) => ({
         id: b.id,
         candidateIds: b.candidateIds,
+        authors: [...new Set(b.authors.map((a) => a.split('@')[0]))],
         issues: b.issues,
         core: b.core,
         parent: b.parent,
@@ -346,7 +356,7 @@ export function candidates(db: DatabaseSync, repository: string) {
           old.outcome !== 'active' ||
           old.expires <= Date.now() ||
           !allowed.includes(old.gate) ||
-          !activeBatches.some((b) => b.id === old.id && b.head === old.head && !b.authors.includes(agent))
+          !activeBatches.some((b) => b.id === old.id && b.head === old.head && !authoredBy(b, agent))
         )
           throw Error('Reconcile the prior assignment.')
         return old
@@ -361,7 +371,7 @@ export function candidates(db: DatabaseSync, repository: string) {
       // breaking ties by queue order (front of speculative chain first).
       const ranked = activeBatches
         .map((b, index) => ({ b, index, missing: missingFor(b, records) }))
-        .filter((x) => !x.b.authors.includes(agent) && x.missing.length > 0)
+        .filter((x) => !authoredBy(x.b, agent) && x.missing.length > 0)
         .sort((a, b) => a.missing.length - b.missing.length || a.index - b.index)
 
       for (const { b, missing } of ranked) {

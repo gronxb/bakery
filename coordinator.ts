@@ -19,7 +19,7 @@ import { frame } from './swarm.ts'
 import { database } from './engine.ts'
 import { dataDir } from './paths.ts'
 import { plan, reservations, pullLinks, validClaim, matchesTask, type Claim } from './queue.ts'
-import { overview, gate, openPulls } from './delivery.ts'
+import { checks, overview, gate, openPulls } from './delivery.ts'
 import { coordinatorLabel, configuredFor } from './setup.ts'
 import { ensureLabels, designated } from './labels.ts'
 
@@ -40,6 +40,7 @@ type Args = {
   pull?: number
   ifApproved?: readonly number[]
   account?: string
+  mode?: 'cache' | 'live'
   capability?: string
   number?: number
   maxActive?: number | null
@@ -154,11 +155,56 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     return team(db, repo).wait(args.cursor, args.seconds ?? 20)
   }
   let local: ReturnType<typeof coordinator> = null
+  async function readDirectSnapshot() {
+    const { candidates } = await import('./candidates.ts')
+    const { fleetSlots } = await import('./fleet.ts')
+    let config
+    if (process.env.BAKERY_FLEET_FILE) {
+      try {
+        const { fleetConfig } = await import('./landing.ts')
+        config = fleetConfig(repo)
+      } catch {
+        // Never block opening or viewing a repository because of an unrelated fleet file.
+      }
+    }
+    const queue = candidates(db, repo)
+    const slots = fleetSlots(db, repo)
+      .list(config)
+      .map(({ device, ...visible }) => visible)
+    const activeCaps = slots.filter((s) => !s.revoked).map((s) => s.roles)
+    return {
+      ...queue.status(),
+      metrics: queue.metrics(activeCaps),
+      slots,
+    } as DirectSnapshot
+  }
   async function readIssues() {
-    const held = local?.list().filter(c => c.candidate).map(c => c.number) ?? []
+    const held = (local ?? configured)?.list().filter((c) => c.candidate).map((c) => c.number) ?? []
     const rows = await liveIssues(root, get, held)
-    if (held.length) local.reconcileClosed(rows)
+    if (local && held.length) local.reconcileClosed(rows)
     return rows
+  }
+  // Fast read-only preview from SQLite + live local coordination.sqlite (never authorizes writes or claims).
+  if (action === 'next' && args.mode === 'cache') {
+    const store = database(id)
+    const key = repo + '/coordination'
+    const cache = store.cached(key)
+    if (!cache?.data?.delivery || !Array.isArray(cache.data.rows)) return null
+    const useLocal = Boolean(configured && cache.data.designated !== false)
+    const direct = useLocal ? await readDirectSnapshot() : null
+    const board = dashboard(
+      repo,
+      useLocal ? 'local-coordinator-only' : 'recommendation-only',
+      cache.data.delivery,
+      cache.data.rows,
+      useLocal ? configured.list() : [],
+      args.limit ?? 8,
+      useLocal ? inspections(db, repo).list() : [],
+      useLocal ? team(db, repo).summary(cache.data.delivery.pulls) : null,
+      cache.data.approvals,
+      direct,
+    )
+    return { ...board, synced: Number(cache.synced), cached: true as const }
   }
   // Never select work from a local draft or a stale search result.
   async function loadBoard(maxActive?: number | null): Promise<Dashboard> {
@@ -167,9 +213,14 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     const started = Date.now()
     let snapshot: { rows: Ticket[]; delivery: Awaited<ReturnType<typeof overview>> }
     try {
-      local = configured && (await designated(repo, get, coordinatorLabel())) ? configured : null
-      const rows = await readIssues()
-      const delivery = await overview(get, repo, id ? repository(repo, id) : undefined)
+      const held = configured?.list().filter((c) => c.candidate).map((c) => c.number) ?? []
+      const [isDesignated, rows, delivery] = await Promise.all([
+        configured ? designated(repo, get, coordinatorLabel()) : Promise.resolve(false),
+        liveIssues(root, get, held),
+        overview(get, repo, id ? repository(repo, id) : undefined),
+      ])
+      local = configured && isDesignated ? configured : null
+      if (local && held.length) local.reconcileClosed(rows)
       if (
         local &&
         !rows.length &&
@@ -205,30 +256,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if ((await auth('status')).id !== id) throw Error('Account changed')
     if (local && !snapshot.delivery.truncated && maxActive !== undefined)
       team(db, repo).setCapacity(maxActive)
-    let direct: DirectSnapshot | null = null
-    if (local) {
-      const { candidates } = await import('./candidates.ts')
-      const { fleetSlots } = await import('./fleet.ts')
-      let config
-      if (process.env.BAKERY_FLEET_FILE) {
-        try {
-          const { fleetConfig } = await import('./landing.ts')
-          config = fleetConfig(repo)
-        } catch {
-          // Never block opening or viewing a repository because of an unrelated fleet file.
-        }
-      }
-      const queue = candidates(db, repo)
-      const slots = fleetSlots(db, repo)
-        .list(config)
-        .map(({ device, ...visible }) => visible)
-      const activeCaps = slots.filter((s) => !s.revoked).map((s) => s.roles)
-      direct = {
-        ...queue.status(),
-        metrics: queue.metrics(activeCaps),
-        slots,
-      }
-    }
+    const direct = local ? await readDirectSnapshot() : null
     const previous = store.cached(key)?.data.approvals
     const board = dashboard(
       repo,
@@ -242,7 +270,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       previous,
       direct,
     )
-    store.remember(key, started, { ...snapshot, approvals: board.approvals })
+    store.remember(key, board.synced, { ...snapshot, approvals: board.approvals, designated: Boolean(local) })
     return board
   }
   if (action === 'next' || action === 'swarm') {
@@ -298,7 +326,14 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             candidate: c.head,
           })
         },
-        { maxBatchSize: config.maxBatchSize, pipelineDepth: config.pipelineDepth, activeSlots },
+        {
+          maxBatchSize: config.maxBatchSize,
+          pipelineDepth: config.pipelineDepth,
+          activeSlots,
+          targetChecks: repo === bakeNative && config.target === 'main'
+            ? (tip) => checks(get, root, tip)
+            : undefined,
+        },
       )
     }
     const agent = slot ?? process.env.BAKERY_FLEET_SLOT
