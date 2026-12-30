@@ -14,7 +14,7 @@ import {
   humanWaitReason,
   queueOverview,
 } from './fleetView'
-import { BotGlyph, BuildLoopView, FactoryMapView, FactoryStatusBar } from './Factory'
+import { BuildLoopView, FactoryMapView, FactoryStatusBar } from './Factory'
 import type { Ticket } from './issues.ts'
 
 function tabLabel(name: string) {
@@ -237,159 +237,67 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
         choose(undefined)
       }}
     >
-      {/* Top Header Bar: dark Software Factory chrome on Build loop / Factory map, clean light chrome on list tabs */}
-      {isFactoryMode ? (
-        <view className="shrink-0">
-          <view className="factoryBar flex-row items-center gap-2.5 shrink-0">
-            <BotGlyph name="coordinator" size={22} />
-            <text className="text-[13px] font-semibold shrink-0" style={{ color: '#f4f5f9' }}>
-              {tab === 'Fleet' ? 'Factory map' : 'Build loop'}
-            </text>
-            <text className="text-xs flex-1 min-w-0" style={{ color: '#7a8196' }} numberOfLines={1}>
-              {liveOverview ? repo + ' · ' + liveOverview.activeSlots + ' slots' : repo}
-            </text>
-
-            {/* Inline mode tabs on wide screens */}
-            {wide && data && data.stale === false && (
-              <view className="flex-row items-center gap-1 shrink-0">
-                {tabList.map((name) => {
-                  const active = tab === name
-                  return (
-                    <pressable
-                      key={name}
-                      onPress={() => {
-                        switchTab(name)
-                        choose(undefined)
-                      }}
-                    >
-                      <view className={active ? 'factoryTabActive shrink-0' : 'factoryTab shrink-0'}>
-                        <text
-                          className="text-[11px] font-medium"
-                          style={{ color: active ? '#f4f5f9' : '#8d95ab' }}
-                        >
-                          {tabLabel(name)}
-                        </text>
-                      </view>
-                    </pressable>
-                  )
-                })}
-              </view>
-            )}
-
-            {/* Right live badges on wide boards + refresh */}
-            {liveOverview && liveHealth && boardWide && (
-              <view className="flex-row items-center gap-2 shrink-0">
-                <view className="factoryPillGreen">
-                  <text className="text-[11px] font-medium" style={{ color: '#4ade80' }}>
-                    • {liveOverview.running.length} working
-                  </text>
-                </view>
-                {liveHealth.attentionCount > 0 && (
-                  <pressable onPress={() => switchTab('Next')}>
-                    <view className="factoryPillAmber">
-                      <text className="text-[11px] font-medium" style={{ color: '#f59e0b' }}>
-                        {liveHealth.shortLabel}
-                      </text>
-                    </view>
-                  </pressable>
-                )}
-              </view>
-            )}
-            {syncing && data ? (
-              <spinner size={13} color="#8d95ab" />
-            ) : (
-              <pressable
-                onPress={() => {
-                  report('')
-                  refresh(version + 1)
-                }}
-              >
-                <view className="factoryTab shrink-0">
-                  <text className="text-xs font-medium" style={{ color: '#9ca3b8' }}>
-                    ↻
-                  </text>
-                </view>
+      {/* Top Header Bar: exact native Bakery .bar & <Action> tabs across every queue view */}
+      <view className="flex-row items-center gap-2 bar shrink-0">
+        <Icon name="stack" />
+        <text className="font-semibold shrink-0">
+          {tab === 'Pull requests' ? 'Pull requests' : 'Agent queue'}
+        </text>
+        <text className="flex-1 min-h-0 min-w-0 text-xs text-muted" numberOfLines={1}>
+          {data && data.stale === false
+            ? data.branch + (data.main.sha ? ' · ' + data.main.sha.slice(0, 7) : '')
+            : repo}
+        </text>
+        {liveOverview && liveHealth && boardWide && isFactoryMode && (
+          <view className="flex-row items-center gap-3 shrink-0 pr-1">
+            <text className="text-xs text-muted">{liveOverview.running.length} working</text>
+            {liveHealth.attentionCount > 0 && (
+              <pressable onPress={() => switchTab('Next')}>
+                <text className="text-xs font-medium text-pending">{liveHealth.shortLabel}</text>
               </pressable>
             )}
           </view>
-
-          {/* Compact wrapping mode-tab strip below wide width so narrow/drawer views never clip */}
-          {!wide && data && data.stale === false && (
-            <view className="factorySubBar flex-row flex-wrap items-center gap-1 px-3 py-1.5 shrink-0">
-              {tabList.map((name) => {
-                const active = tab === name
-                return (
-                  <pressable
-                    key={name}
-                    onPress={() => {
-                      switchTab(name)
-                      choose(undefined)
-                    }}
-                  >
-                    <view className={active ? 'factoryTabActive shrink-0' : 'factoryTab shrink-0'}>
-                      <text
-                        className="text-[11px] font-medium"
-                        style={{ color: active ? '#f4f5f9' : '#8d95ab' }}
-                      >
-                        {tabLabel(name)}
-                      </text>
-                    </view>
-                  </pressable>
-                )
-              })}
-            </view>
-          )}
-        </view>
-      ) : (
-        <>
-          <view className="flex-row items-center gap-2 bar shrink-0">
-            <Icon name="stack" />
-            <text className="font-semibold shrink-0">{tab === 'Pull requests' ? 'Pull requests' : 'Agent queue'}</text>
-            <text className="flex-1 min-h-0 min-w-0 text-xs text-muted" numberOfLines={1}>
-              {data && data.stale === false ? repo + ' · ' + data.branch : repo}
-            </text>
-            {syncing && data ? (
-              <view className="flex-row items-center gap-1.5 shrink-0">
-                <spinner size={13} />
-                {!narrow && <text className="text-xs text-muted">Syncing…</text>}
-              </view>
-            ) : (
-              <>
-                {!!syncAge && !narrow && (
-                  <text className="text-xs text-muted shrink-0" numberOfLines={1}>
-                    Synced {syncAge}
-                  </text>
-                )}
-                {!syncing && (
-                  <Action
-                    icon="sync"
-                    on={() => {
-                      report('')
-                      refresh(version + 1)
-                    }}
-                  />
-                )}
-              </>
-            )}
+        )}
+        {syncing && data ? (
+          <view className="flex-row items-center gap-1.5 shrink-0">
+            <spinner size={13} />
+            {!narrow && <text className="text-xs text-muted">Syncing…</text>}
           </view>
+        ) : (
+          <>
+            {!!syncAge && !narrow && (
+              <text className="text-xs text-muted shrink-0" numberOfLines={1}>
+                Synced {syncAge}
+              </text>
+            )}
+            {!syncing && (
+              <Action
+                icon="sync"
+                on={() => {
+                  report('')
+                  refresh(version + 1)
+                }}
+              />
+            )}
+          </>
+        )}
+      </view>
 
-          {data && !data.stale && (
-            <view className="flex-row flex-wrap px-3 py-1.5 gap-1 items-center sectionDivider shrink-0 bg-white">
-              {tabList.map((name) => (
-                <Action
-                  key={name}
-                  active={tab === name}
-                  on={() => {
-                    switchTab(name)
-                    choose(undefined)
-                  }}
-                >
-                  {tabLabel(name)}
-                </Action>
-              ))}
-            </view>
-          )}
-        </>
+      {data && !data.stale && (
+        <view className="flex-row flex-wrap gap-1 items-center factoryTabBar shrink-0">
+          {tabList.map((name) => (
+            <Action
+              key={name}
+              active={tab === name}
+              on={() => {
+                switchTab(name)
+                choose(undefined)
+              }}
+            >
+              {tabLabel(name)}
+            </Action>
+          ))}
+        </view>
       )}
 
       {editable && tab === 'Issues' && (
@@ -418,32 +326,26 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
         <view className="flex-1 items-center justify-center gap-3 p-5 factoryShell">
           {syncing ? (
             <>
-              <spinner size={24} color="#8d95ab" accessibilityLabel="Loading software factory" />
-              <text className="text-sm font-medium" style={{ color: '#e6e8f0' }}>
-                Loading Software Factory…
-              </text>
-              <text className="text-xs" style={{ color: '#7a8196' }}>
+              <spinner size={24} accessibilityLabel="Loading software factory" />
+              <text className="text-sm font-medium text-ink">Loading Software Factory…</text>
+              <text className="text-xs text-muted">
                 Reading local coordination state and syncing GitHub
               </text>
             </>
           ) : (
             <>
               <Icon name="Blocked" />
-              <text className="text-sm font-medium" style={{ color: '#e6e8f0' }}>
-                Couldn’t load the factory
-              </text>
-              <pressable
-                onPress={() => {
+              <text className="text-sm font-medium text-ink">Couldn’t load the factory</text>
+              <Action
+                outlined
+                icon="sync"
+                on={() => {
                   report('')
                   refresh((n) => n + 1)
                 }}
               >
-                <view className="factoryTabActive px-4 py-2">
-                  <text className="text-xs font-medium" style={{ color: '#f4f5f9' }}>
-                    ↻ Try again
-                  </text>
-                </view>
-              </pressable>
+                Try again
+              </Action>
             </>
           )}
         </view>
@@ -454,7 +356,7 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
         <>
           {!syncing && data.cached && (
             <view className="factoryCacheBanner px-4 py-1.5 flex-row items-center gap-2 shrink-0">
-              <text className="text-[11px] flex-1 min-w-0" style={{ color: '#f59e0b' }} numberOfLines={1}>
+              <text className="text-[11px] text-pending flex-1 min-w-0" numberOfLines={1}>
                 Showing cached GitHub snapshot with live local fleet · Click ↻ to refresh GitHub
               </text>
             </view>
@@ -476,7 +378,7 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
         <>
           {!syncing && data.cached && (
             <view className="factoryCacheBanner px-4 py-1.5 flex-row items-center gap-2 shrink-0">
-              <text className="text-[11px] flex-1 min-w-0" style={{ color: '#f59e0b' }} numberOfLines={1}>
+              <text className="text-[11px] text-pending flex-1 min-w-0" numberOfLines={1}>
                 Showing cached GitHub snapshot with live local fleet · Click ↻ to refresh GitHub
               </text>
             </view>
@@ -486,6 +388,7 @@ export function Queue({ repo, account, select, tab, switchTab, visible }: QueueP
             repo={repo}
             clock={clock}
             wide={wide}
+            boardWide={boardWide}
             select={select}
             switchTab={switchTab}
           />

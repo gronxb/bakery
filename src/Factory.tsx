@@ -1,4 +1,5 @@
 import React from 'react'
+import { Icon } from './Icon'
 import { openLink } from './mobile'
 import type { Ticket } from './issues.ts'
 import {
@@ -8,10 +9,10 @@ import {
   formatSyncAge,
   gateOrder,
   groupSlotsByMachine,
+  hasDirectActivity,
   humanBottleneck,
   humanGateLabel,
   queueOverview,
-  slotTone,
   type GateState,
   type KanbanCard,
   type LiveDashboard,
@@ -35,59 +36,47 @@ function openIssueFallback(
   )
 }
 
-/** Minimal geometric bot avatar with two eyes, color-coded by machine/role. */
-export function BotGlyph({
-  name,
-  size = 20,
-  color,
-}: {
-  name: string
-  size?: number
-  color?: string
-}) {
-  const tone = slotTone(name)
-  const bg = color ?? tone.bg
-  const eyeW = Math.max(2, Math.round(size * 0.14))
-  const eyeH = Math.max(3, Math.round(size * 0.24))
-  const radius = Math.max(4, Math.round(size * 0.3))
+function GateBadge({ gate, state }: { gate: string; state: GateState }) {
+  const label = humanGateLabel(gate as (typeof gateOrder)[number])
+  const suffix =
+    state === 'pass'
+      ? ' ✓'
+      : state === 'blocked'
+        ? ' ✕'
+        : state === 'reconcile'
+          ? ' !'
+          : state === 'active'
+            ? ' •'
+            : ''
+  const pillCls =
+    state === 'pass'
+      ? 'pill pillPass'
+      : state === 'active'
+        ? 'pill pillActive'
+        : state === 'blocked' || state === 'reconcile'
+          ? 'pill pillBlocked'
+          : 'pill'
+  const textCls =
+    state === 'pass'
+      ? 'text-[10px] font-medium text-success'
+      : state === 'active'
+        ? 'text-[10px] font-medium text-pending'
+        : state === 'blocked' || state === 'reconcile'
+          ? 'text-[10px] font-medium text-danger'
+          : 'text-[10px] text-muted'
   return (
-    <view
-      className="items-center justify-center shrink-0"
-      style={{ width: size, height: size, borderRadius: radius, backgroundColor: bg }}
-    >
-      <view className="flex-row items-center" style={{ gap: Math.max(2, Math.round(size * 0.14)) }}>
-        <view style={{ width: eyeW, height: eyeH, borderRadius: 99, backgroundColor: '#ffffff' }} />
-        <view style={{ width: eyeW, height: eyeH, borderRadius: 99, backgroundColor: '#ffffff' }} />
-      </view>
+    <view className={pillCls + ' shrink-0'}>
+      <text className={textCls}>{label + suffix}</text>
     </view>
   )
 }
 
-function DarkGatePill({ gate, state }: { gate: string; state: GateState }) {
-  const label = humanGateLabel(gate as (typeof gateOrder)[number])
-  const suffix = state === 'pass' ? ' ✓' : state === 'blocked' ? ' ✕' : state === 'reconcile' ? ' !' : state === 'active' ? ' •' : ''
-  const cls =
-    state === 'pass'
-      ? 'factoryPillGreen'
-      : state === 'active'
-        ? 'factoryPillAmber'
-        : state === 'blocked' || state === 'reconcile'
-          ? 'factoryPillRed'
-          : 'factoryPill'
-  const textColor =
-    state === 'pass'
-      ? '#4ade80'
-      : state === 'active'
-        ? '#fbbf24'
-        : state === 'blocked' || state === 'reconcile'
-          ? '#f87171'
-          : '#8c92a6'
+function SlotDot({ busy, needsStop }: { busy: boolean; needsStop: boolean }) {
   return (
-    <view className={cls + ' shrink-0'}>
-      <text className="text-[10px] font-medium" style={{ color: textColor }}>
-        {label + suffix}
-      </text>
-    </view>
+    <view
+      className="statusDot shrink-0"
+      style={{ backgroundColor: needsStop ? '#ac2825' : busy ? '#218968' : '#c8cad3' }}
+    />
   )
 }
 
@@ -104,7 +93,6 @@ function KanbanCardTile({
   select: (item: Ticket) => void
   switchTab: (tab: string) => void
 }) {
-  const tone = slotTone(card.worker)
   const isDone = card.workerState === 'done'
   const isWarn = needsYou || card.workerState === 'warn'
   const onPress = () => {
@@ -117,49 +105,42 @@ function KanbanCardTile({
 
   return (
     <pressable onPress={onPress}>
-      <view className={(needsYou ? 'factoryNeedsTask' : 'factoryTask') + ' p-2.5 gap-2 shrink-0'}>
-        <view className="flex-row items-start gap-1.5">
-          <text
-            className="text-[12px] font-semibold flex-1 min-w-0 leading-[17px]"
-            style={{ color: needsYou ? '#fde68a' : '#f1f3f9' }}
-            numberOfLines={2}
-          >
-            {card.title}
+      <view className="factoryTask p-2.5 gap-1.5 shrink-0">
+        <view className="flex-row items-center gap-1.5 min-w-0">
+          <text className="font-mono text-[11px] text-muted flex-1 min-w-0" numberOfLines={1}>
+            {card.refLabel}
           </text>
           {card.core && (
-            <view className="factoryPillAmber shrink-0">
-              <text className="text-[9px] font-semibold" style={{ color: '#fbbf24' }}>
-                core
-              </text>
+            <view className="pill pillActive shrink-0">
+              <text className="text-[10px] font-medium text-pending">core</text>
             </view>
           )}
         </view>
 
-        <view className="flex-row items-center gap-1.5">
-          <BotGlyph name={card.worker} size={16} color={isWarn ? '#d97706' : undefined} />
-          <text
-            className="text-[11px] flex-1 min-w-0"
-            style={{ color: isWarn ? '#f6ad55' : '#a0a6ba' }}
-            numberOfLines={1}
-          >
-            {card.worker}
-          </text>
-          <text className="font-mono text-[11px] shrink-0" style={{ color: '#6b7285' }}>
-            {card.refLabel}
-          </text>
-        </view>
+        <text className="text-[12px] font-medium text-ink leading-[17px]" numberOfLines={2}>
+          {card.title}
+        </text>
 
         {card.gates && card.gates.length > 0 && (
-          <view className="flex-row flex-wrap gap-1">
+          <view className="flex-row flex-wrap gap-1 pt-0.5">
             {card.gates.map((cell) => (
-              <DarkGatePill key={cell.gate} gate={cell.gate} state={cell.state} />
+              <GateBadge key={cell.gate} gate={cell.gate} state={cell.state} />
             ))}
           </view>
         )}
 
+        <view className="flex-row items-center gap-1.5 pt-0.5 min-w-0">
+          <SlotDot busy={card.workerState === 'active' || isDone} needsStop={isWarn} />
+          <text className="text-[11px] text-heading flex-1 min-w-0" numberOfLines={1}>
+            {card.worker}
+          </text>
+        </view>
+
         <text
-          className="text-[11px] leading-[15px]"
-          style={{ color: isDone ? '#4ade80' : isWarn ? '#f59e0b' : '#7b8299' }}
+          className={
+            'text-[11px] leading-[15px] ' +
+            (isDone ? 'text-success' : isWarn ? 'text-pending' : 'text-muted')
+          }
           numberOfLines={2}
         >
           {isDone ? '✓ ' + card.statusText : card.statusText}
@@ -172,7 +153,7 @@ function KanbanCardTile({
                 width: `${Math.round(Math.max(8, Math.min(100, card.progress * 100)))}%`,
                 height: 3,
                 borderRadius: 99,
-                backgroundColor: tone.bar,
+                backgroundColor: '#218968',
               }}
             />
           </view>
@@ -182,7 +163,7 @@ function KanbanCardTile({
   )
 }
 
-function ComputersStrip({
+function MachinesStrip({
   machines,
   wide,
 }: {
@@ -194,87 +175,42 @@ function ComputersStrip({
   return (
     <view className="gap-2 pt-1 shrink-0">
       <view className="flex-row items-center gap-2">
-        <text className="text-xs font-semibold" style={{ color: '#d6dae6' }}>
-          Computers
-        </text>
-        <text className="text-xs" style={{ color: '#7a8196' }}>
-          {machines.length} enrolled host{machines.length === 1 ? '' : 's'} · {totalSlots} active slot
-          {totalSlots === 1 ? '' : 's'}
+        <text className="text-xs font-semibold text-heading">Hosts</text>
+        <text className="text-xs text-muted">
+          {machines.length} enrolled · {totalSlots} slots
         </text>
       </view>
-      <view className={wide ? 'flex-row gap-2.5' : 'gap-2.5'}>
+      <view className={wide ? 'flex-row gap-2.5' : 'gap-2'}>
         {machines.map((m) => {
-          const tone = slotTone(m.machine)
           const activeSlots = m.slots.filter((s) => s.busy || s.needsStop)
           const primarySlot = activeSlots[0] ?? m.slots[0]
           return (
-            <view key={m.machine} className={(wide ? 'flex-1 min-w-0 ' : '') + 'gap-1.5'}>
-              <view className="factoryComputerFrame">
-                <view className="factoryComputerScreen p-2.5 gap-2">
-                  {/* Miniature window titlebar */}
-                  <view className="flex-row items-center gap-1.5">
-                    <view className="flex-row items-center gap-1 shrink-0">
-                      <view style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: '#ef4444' }} />
-                      <view style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: '#f59e0b' }} />
-                      <view style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: '#22c55e' }} />
-                    </view>
-                    <text
-                      className="font-mono text-[10px] flex-1 min-w-0 text-center"
-                      style={{ color: '#8d95ab' }}
-                      numberOfLines={1}
-                    >
-                      {m.machine}
-                    </text>
-                    <text
-                      className="font-mono text-[10px] shrink-0"
-                      style={{ color: m.busySlots ? '#4ade80' : '#656c80' }}
-                    >
-                      {m.busySlots}/{m.totalSlots}
-                    </text>
-                  </view>
-
-                  {/* Live screen readout */}
-                  <view className="gap-1 min-h-[54px] justify-center">
-                    {activeSlots.length ? (
-                      activeSlots.slice(0, 3).map((s) => (
-                        <view key={s.slot} className="flex-row items-center gap-1.5">
-                          <text
-                            className="font-mono text-[10px] shrink-0"
-                            style={{ color: s.needsStop ? '#f87171' : tone.text }}
-                          >
-                            {s.needsStop ? '!' : '•'}
-                          </text>
-                          <text
-                            className="font-mono text-[10px] flex-1 min-w-0"
-                            style={{ color: s.needsStop ? '#fca5a5' : '#cdd3e4' }}
-                            numberOfLines={1}
-                          >
-                            {s.name}: {s.activity}
-                          </text>
-                        </view>
-                      ))
-                    ) : (
-                      <view className="gap-1">
-                        <text className="font-mono text-[10px]" style={{ color: '#6b7285' }} numberOfLines={1}>
-                          idle · {m.idleSlots}/{m.totalSlots} slots
-                        </text>
-                        <text className="font-mono text-[10px]" style={{ color: '#9aa0b4' }} numberOfLines={1}>
-                          {m.roleSummary}
-                        </text>
-                      </view>
-                    )}
-                  </view>
-                </view>
-              </view>
-
-              {/* Caption under computer frame */}
-              <view className="flex-row items-center gap-1.5 px-1">
-                <BotGlyph name={m.machine} size={15} />
-                <text className="text-[11px] font-medium shrink-0" style={{ color: '#d6dae6' }}>
+            <view
+              key={m.machine}
+              className={(wide ? 'flex-1 min-w-0 ' : '') + 'factoryCard p-3 gap-1.5'}
+            >
+              <view className="flex-row items-center gap-2 min-w-0">
+                <Icon name="terminal" />
+                <text className="text-[12px] font-medium text-ink flex-1 min-w-0" numberOfLines={1}>
                   {m.machine}
                 </text>
-                <text className="text-[11px] flex-1 min-w-0" style={{ color: '#7b8299' }} numberOfLines={1}>
-                  {primarySlot?.busy ? primarySlot.activity : 'Idle · ' + m.roleSummary}
+                <text
+                  className={
+                    'font-mono text-[11px] shrink-0 ' + (m.busySlots ? 'text-success' : 'text-muted')
+                  }
+                >
+                  {m.busySlots}/{m.totalSlots}
+                </text>
+              </view>
+
+              <text className="text-[11px] text-muted" numberOfLines={1}>
+                {m.roleSummary}
+              </text>
+
+              <view className="flex-row items-center gap-1.5 pt-0.5 min-w-0">
+                <SlotDot busy={m.busySlots > 0} needsStop={m.needsStop} />
+                <text className="text-[11px] text-heading flex-1 min-w-0" numberOfLines={1}>
+                  {primarySlot?.busy ? primarySlot.name + ' · ' + primarySlot.activity : 'Idle · ready'}
                 </text>
               </view>
             </view>
@@ -302,11 +238,12 @@ export function BuildLoopView({
   select: (item: Ticket) => void
   switchTab: (tab: string) => void
 }) {
+  const [expandedCols, setExpandedCols] = React.useState<Record<string, boolean>>({})
   const overview = queueOverview(data, clock)
   const { groups: machines } = groupSlotsByMachine(data, clock)
   const cols = buildLoopColumns(data, repo, clock)
   const allSlots = machines.flatMap((m) => m.slots)
-  const isDirect = Boolean(data.direct)
+  const isDirect = hasDirectActivity(data.direct)
   const goalText = isDirect
     ? 'Every commit passes 4 gates before ' + data.branch + '.'
     : 'Scoped parallel work into ' + data.branch + '.'
@@ -321,104 +258,95 @@ export function BuildLoopView({
   const columnDefs: {
     id: string
     title: string
+    icon: string
     items: KanbanCard[]
     needsYou?: boolean
     merged?: boolean
     empty: string
   }[] = [
-    { id: 'planned', title: 'Planned', items: cols.planned, empty: 'No queued issues' },
-    { id: 'building', title: 'Building', items: cols.building, empty: 'No active builders' },
-    { id: 'proving', title: 'Proving', items: cols.proving, empty: 'Merge queue idle' },
-    { id: 'needs', title: 'Needs you', items: cols.needsYou, needsYou: true, empty: 'All clear' },
-    { id: 'merged', title: 'Merged', items: cols.merged, merged: true, empty: 'No landed batches yet' },
+    { id: 'planned', title: 'Planned', icon: 'Todo', items: cols.planned, empty: 'No queued issues' },
+    { id: 'building', title: 'Building', icon: 'In Progress', items: cols.building, empty: 'No active builders' },
+    { id: 'proving', title: 'Proving', icon: 'Review', items: cols.proving, empty: 'Merge queue idle' },
+    { id: 'needs', title: 'Needs you', icon: 'Blocked', items: cols.needsYou, needsYou: true, empty: 'All clear' },
+    { id: 'merged', title: 'Merged', icon: 'Done', items: cols.merged, merged: true, empty: 'No landed batches yet' },
   ]
 
   return (
-    <view className={wide ? 'flex-row flex-1 min-h-0' : 'flex-1 min-h-0'}>
-      {/* Left Rail: only in wide flex-row layout so medium widths never stack a narrow rail box */}
+    <view className={wide ? 'flex-row flex-1 min-h-0 min-w-0' : 'flex-1 min-h-0 min-w-0'}>
+      {/* Left Rail: matches native Bakery .side surface & width (206px), fixed non-growing wrapper */}
       {wide && (
-        <scroll-view className="factoryRail w-[212px] shrink-0 min-h-0">
-          <view className="p-3.5 gap-4 shrink-0">
-            <view className="gap-1.5">
-              <text className="text-[11px] font-medium" style={{ color: '#7a8196' }}>
-                Goal
-              </text>
-              <text className="text-[13px] font-semibold leading-[19px]" style={{ color: '#f1f3f9' }}>
-                {goalText}
-              </text>
-            </view>
-
-            <view className="gap-1.5">
-              <text className="text-[11px] font-medium" style={{ color: '#7a8196' }}>
-                Policy
-              </text>
-              {policyRules.map((rule) => (
-                <view key={rule} className="flex-row items-center gap-1.5">
-                  <text className="text-[11px]" style={{ color: '#4ade80' }}>
-                    ✓
-                  </text>
-                  <text className="text-[11px] flex-1 min-w-0" style={{ color: '#b4bacb' }} numberOfLines={1}>
-                    {rule}
-                  </text>
-                </view>
-              ))}
-            </view>
-
-            <view className="gap-2">
-              <view className="flex-row items-center gap-1.5">
-                <text className="text-[11px] font-medium flex-1 min-w-0" style={{ color: '#7a8196' }}>
-                  Working here
-                </text>
-                <text className="font-mono text-[10px]" style={{ color: '#5f667a' }}>
-                  {overview.activeSlots}
-                </text>
+        <view className="factoryRail min-h-0">
+          <scroll-view className="flex-1 min-h-0 min-w-0">
+            <view className="p-3 gap-4 shrink-0">
+              <view className="gap-1">
+                <text className="text-xs text-muted">Goal</text>
+                <text className="text-[12px] font-medium text-ink leading-[17px]">{goalText}</text>
               </view>
 
-              {allSlots.length ? (
-                <view className="gap-2">
-                  {allSlots.map((s) => (
-                    <pressable
-                      key={s.slot}
-                      onPress={() => (s.issue ? select(s.issue) : switchTab('Fleet'))}
-                    >
-                      <view className="flex-row items-center gap-2">
-                        <BotGlyph name={s.name} size={20} color={s.needsStop ? '#dc2626' : undefined} />
-                        <view className="flex-1 min-w-0">
-                          <text
-                            className="text-[12px] font-medium leading-[15px]"
-                            style={{ color: s.busy ? '#f1f3f9' : '#9ca3b8' }}
-                            numberOfLines={1}
-                          >
-                            {s.name}
-                          </text>
-                          <text
-                            className="text-[10px] leading-[14px]"
-                            style={{
-                              color: s.needsStop ? '#f87171' : s.busy ? '#4ade80' : '#666d82',
-                            }}
-                            numberOfLines={1}
-                          >
-                            {s.activity}
-                          </text>
-                        </view>
-                      </view>
-                    </pressable>
-                  ))}
+              <view className="gap-1">
+                <text className="text-xs text-muted">Policy</text>
+                {policyRules.map((rule) => (
+                  <view key={rule} className="flex-row items-center gap-1.5">
+                    <text className="text-[11px] text-success">✓</text>
+                    <text className="text-[11px] text-heading flex-1 min-w-0" numberOfLines={1}>
+                      {rule}
+                    </text>
+                  </view>
+                ))}
+              </view>
+
+              <view className="gap-1.5">
+                <view className="flex-row items-center gap-1.5">
+                  <text className="text-xs text-muted flex-1 min-w-0">Workers</text>
+                  <text className="font-mono text-[11px] text-muted">{overview.activeSlots}</text>
                 </view>
-              ) : (
-                <text className="text-[11px]" style={{ color: '#6b7285' }}>
-                  No fleet slots enrolled yet.
-                </text>
-              )}
+
+                {allSlots.length ? (
+                  <view className="gap-1">
+                    {allSlots.map((s) => (
+                      <pressable
+                        key={s.slot}
+                        onPress={() => (s.issue ? select(s.issue) : switchTab('Fleet'))}
+                      >
+                        <view className="flex-row items-center gap-2 py-1 px-1.5 rounded-md repoRow">
+                          <SlotDot busy={s.busy} needsStop={s.needsStop} />
+                          <view className="flex-1 min-w-0">
+                            <text
+                              className={
+                                'text-[12px] leading-[15px] ' +
+                                (s.busy ? 'font-medium text-ink' : 'text-heading')
+                              }
+                              numberOfLines={1}
+                            >
+                              {s.name}
+                            </text>
+                            <text
+                              className={
+                                'text-[10px] leading-[14px] ' +
+                                (s.needsStop ? 'text-danger' : s.busy ? 'text-success' : 'text-muted')
+                              }
+                              numberOfLines={1}
+                            >
+                              {s.activity}
+                            </text>
+                          </view>
+                        </view>
+                      </pressable>
+                    ))}
+                  </view>
+                ) : (
+                  <text className="text-xs text-muted">No fleet slots enrolled yet.</text>
+                )}
+              </view>
             </view>
-          </view>
-        </scroll-view>
+          </scroll-view>
+        </view>
       )}
 
-      {/* Main Content: 5-Column Kanban Board + Computers Strip */}
-      <scroll-view className="flex-1 min-h-0 min-w-0">
+      {/* Main Content: Flat 5-Column Board + Hosts Strip */}
+      <scroll-view className="flex-1 min-h-0 min-w-0 bg-white">
         <view className="p-3.5 gap-3.5 shrink-0">
-          {/* 5-Column Kanban */}
+          {/* 5-Column Board */}
           <view className={boardWide ? 'flex-row items-stretch gap-2.5' : 'gap-2.5'}>
             {columnDefs.map((col) => {
               const count =
@@ -430,23 +358,21 @@ export function BuildLoopView({
               return (
                 <view
                   key={col.id}
-                  className={
-                    (boardWide ? 'flex-1 min-w-0 ' : '') +
-                    (col.needsYou ? 'factoryNeedsCol ' : 'factoryCol ') +
-                    'p-2.5 gap-2'
-                  }
+                  className={(boardWide ? 'flex-1 min-w-0 ' : '') + 'factoryCol p-2 gap-2'}
                 >
-                  <view className="flex-row items-center gap-1.5 px-0.5">
+                  <view className="flex-row items-center gap-1.5 px-1 py-0.5">
+                    <Icon name={col.icon} />
                     <text
-                      className="text-[12px] font-semibold flex-1 min-w-0"
-                      style={{ color: col.needsYou ? '#f59e0b' : col.merged ? '#4ade80' : '#d6dae6' }}
+                      className="text-[12px] font-medium text-ink flex-1 min-w-0"
                       numberOfLines={1}
                     >
                       {col.title}
                     </text>
                     <text
-                      className="font-mono text-[11px] shrink-0"
-                      style={{ color: col.needsYou && count ? '#f59e0b' : '#6b7285' }}
+                      className={
+                        'font-mono text-[11px] shrink-0 ' +
+                        (col.needsYou && count ? 'text-pending font-medium' : 'text-muted')
+                      }
                     >
                       {String(count)}
                     </text>
@@ -454,7 +380,7 @@ export function BuildLoopView({
 
                   {col.items.length ? (
                     <view className="gap-2">
-                      {col.items.slice(0, 6).map((card) => (
+                      {(expandedCols[col.id] ? col.items : col.items.slice(0, 4)).map((card) => (
                         <KanbanCardTile
                           key={card.key}
                           card={card}
@@ -464,20 +390,23 @@ export function BuildLoopView({
                           switchTab={switchTab}
                         />
                       ))}
-                      {col.items.length > 6 && (
-                        <text className="text-[11px] px-1" style={{ color: '#6b7285' }}>
-                          +{col.items.length - 6} more
-                        </text>
+                      {col.items.length > 4 && (
+                        <pressable
+                          onPress={() =>
+                            setExpandedCols((prev) => ({ ...prev, [col.id]: !prev[col.id] }))
+                          }
+                        >
+                          <text className="text-[11px] text-muted px-1 py-0.5">
+                            {expandedCols[col.id]
+                              ? 'Show less'
+                              : '+' + (col.items.length - 4) + ' more'}
+                          </text>
+                        </pressable>
                       )}
                     </view>
                   ) : (
-                    <view className="py-4 items-center justify-center">
-                      <text
-                        className="text-[11px]"
-                        style={{ color: col.needsYou ? '#8a6636' : '#555c70' }}
-                      >
-                        {col.empty}
-                      </text>
+                    <view className="py-5 items-center justify-center">
+                      <text className="text-[11px] text-muted">{col.empty}</text>
                     </view>
                   )}
                 </view>
@@ -485,8 +414,8 @@ export function BuildLoopView({
             })}
           </view>
 
-          {/* Bottom Computers Strip */}
-          <ComputersStrip machines={machines} wide={wide} />
+          {/* Bottom Enrolled Hosts Strip */}
+          <MachinesStrip machines={machines} wide={wide} />
         </view>
       </scroll-view>
     </view>
@@ -498,6 +427,7 @@ export function FactoryMapView({
   repo,
   clock,
   wide,
+  boardWide,
   select,
   switchTab,
 }: {
@@ -505,6 +435,7 @@ export function FactoryMapView({
   repo: string
   clock: number
   wide: boolean
+  boardWide: boolean
   select: (item: Ticket) => void
   switchTab: (tab: string) => void
 }) {
@@ -514,117 +445,104 @@ export function FactoryMapView({
   const cols = buildLoopColumns(data, repo, clock)
   const health = factoryHealth(data, repo, clock)
   const direct = data.direct
+  const directActive = hasDirectActivity(direct)
   const shaShort = data.main.sha ? ' ' + data.main.sha.slice(0, 7) : ''
-  const maxGateSlots = Math.max(
-    1,
-    ...gateOrder.map((g) => direct?.metrics.gates[g]?.slots ?? 0),
-  )
+  const maxGateSlots = Math.max(1, ...gateOrder.map((g) => direct?.metrics.gates[g]?.slots ?? 0))
 
   return (
-    <scroll-view className="flex-1 min-h-0 min-w-0">
+    <scroll-view className="flex-1 min-h-0 min-w-0 bg-white">
       <view className="p-4 gap-4 shrink-0">
-        {/* Top Hero: Big Metrics + Coordinator Node + 4-Gate Bar Chart */}
-        <view className={wide ? 'flex-row items-center gap-4' : 'gap-3'}>
-          {/* Big Metrics */}
-          <view className="flex-row items-center gap-5 shrink-0">
+        {/* Top Overview Surface: quiet metrics + coordinator state + 4-gate capacity */}
+        <view className={boardWide ? 'flex-row items-stretch gap-3' : 'gap-3'}>
+          <view className="factoryCard p-3.5 flex-row items-center gap-6 shrink-0">
             <view className="gap-0.5">
-              <text className="text-[28px] font-bold leading-8" style={{ color: '#f97316' }}>
-                {overview.landed}
-              </text>
-              <text className="text-[11px]" style={{ color: '#7a8196' }}>
-                Landed to {data.branch}
-              </text>
+              <text className="text-[20px] font-semibold text-ink leading-6">{overview.landed}</text>
+              <text className="text-[11px] text-muted">Landed to {data.branch}</text>
             </view>
             <view className="gap-0.5">
-              <text className="text-[28px] font-bold leading-8" style={{ color: '#f1f3f9' }}>
-                {overview.batches}
-              </text>
-              <text className="text-[11px]" style={{ color: '#7a8196' }}>
-                Active batches
-              </text>
+              <text className="text-[20px] font-semibold text-ink leading-6">{overview.batches}</text>
+              <text className="text-[11px] text-muted">Active batches</text>
             </view>
             <view className="gap-0.5">
-              <text className="text-[28px] font-bold leading-8" style={{ color: '#f1f3f9' }}>
-                {overview.activeSlots}
-              </text>
-              <text className="text-[11px]" style={{ color: '#7a8196' }}>
-                Fleet slots
-              </text>
+              <text className="text-[20px] font-semibold text-ink leading-6">{overview.activeSlots}</text>
+              <text className="text-[11px] text-muted">Fleet slots</text>
             </view>
           </view>
 
-          {/* Center Coordinator Card */}
-          <view className="flex-1 min-w-0 items-center">
-            <pressable onPress={() => switchTab('Next')}>
-              <view
-                className={
-                  (health.tone === 'ok' ? 'factoryCardGreen' : 'factoryCard') +
-                  ' px-4 py-3 flex-row items-center gap-3'
-                }
-              >
-                <BotGlyph name="coordinator" size={34} />
-                <view className="gap-0.5">
-                  <text className="text-[14px] font-semibold" style={{ color: '#f1f3f9' }}>
-                    Bakery Coordinator
-                  </text>
-                  <text className="text-[11px]" style={{ color: '#8d95ab' }}>
-                    {data.authority === 'local-coordinator-only' ? 'Single writer' : 'Read-only preview'} ·{' '}
-                    {data.branch}
-                    {shaShort}
-                  </text>
-                  <text
-                    className="text-[11px] font-medium pt-0.5"
-                    style={{
-                      color:
-                        health.tone === 'ok'
-                          ? '#4ade80'
-                          : health.tone === 'active'
-                            ? '#60a5fa'
-                            : '#f59e0b',
-                    }}
-                  >
-                    {health.label}
-                  </text>
-                </view>
+          <pressable
+            className={boardWide ? 'flex-1 min-w-0' : ''}
+            onPress={() => switchTab('Next')}
+          >
+            <view className="factoryCardHover p-3.5 flex-row items-center gap-3 min-w-0 h-full">
+              <view className="settingIcon">
+                <Icon name="stack" />
               </view>
-            </pressable>
-          </view>
+              <view className="gap-0.5 flex-1 min-w-0">
+                <text className="text-[13px] font-medium text-ink" numberOfLines={1}>
+                  Coordinator ·{' '}
+                  {data.authority === 'local-coordinator-only' ? 'Single writer' : 'Read-only preview'}
+                </text>
+                <text className="text-[11px] text-muted" numberOfLines={1}>
+                  {data.branch}
+                  {shaShort} ({data.main.state})
+                </text>
+                <text
+                  className={
+                    'text-[11px] font-medium ' +
+                    (health.tone === 'ok'
+                      ? 'text-success'
+                      : health.tone === 'active'
+                        ? 'text-heading'
+                        : 'text-pending')
+                  }
+                  numberOfLines={1}
+                >
+                  {health.label}
+                </text>
+              </view>
+              <Icon name="arrow" />
+            </view>
+          </pressable>
 
-          {/* Right 4-Gate Capacity / Queue Bars (only when direct merge queue is configured) */}
-          {direct && (
-            <view className="flex-row items-end gap-2.5 shrink-0 px-2">
+          {direct && directActive && (
+            <view className="factoryCard p-3.5 gap-1.5 shrink-0 min-w-[210px]">
+              <text className="text-[11px] font-medium text-muted">Verification gates</text>
               {gateOrder.map((gate) => {
                 const stat = direct.metrics.gates[gate]
                 const slots = stat?.slots ?? 0
                 const waiting = stat?.waiting ?? 0
                 const active = stat?.active ?? 0
-                const barH = Math.max(10, Math.round((slots / maxGateSlots) * 44))
-                const barColor =
+                const pct = Math.round(Math.max(slots ? 10 : 0, (slots / maxGateSlots) * 100))
+                const fillColor =
                   slots === 0
-                    ? '#ef4444'
+                    ? '#ac2825'
                     : waiting > 0
-                      ? '#f97316'
+                      ? '#a96212'
                       : active > 0
-                        ? '#22c55e'
-                        : '#475569'
+                        ? '#218968'
+                        : '#8e919e'
                 return (
-                  <view key={gate} className="items-center gap-1 w-[46px]">
-                    <text
-                      className="font-mono text-[10px]"
-                      style={{ color: waiting > 0 ? '#fb923c' : '#8d95ab' }}
-                    >
-                      {waiting > 0 ? waiting + 'w' : slots + 's'}
+                  <view key={gate} className="flex-row items-center gap-2">
+                    <text className="text-[11px] text-heading w-[44px] shrink-0">
+                      {gate === 'windows' ? 'Win' : humanGateLabel(gate)}
                     </text>
-                    <view
-                      style={{
-                        width: 34,
-                        height: barH,
-                        borderRadius: 5,
-                        backgroundColor: barColor,
-                      }}
-                    />
-                    <text className="text-[10px]" style={{ color: '#7a8196' }}>
-                      {humanGateLabel(gate).slice(0, 5)}
+                    <view className="factoryProgressTrack flex-1 min-w-0">
+                      <view
+                        style={{
+                          width: `${pct}%`,
+                          height: 3,
+                          borderRadius: 99,
+                          backgroundColor: fillColor,
+                        }}
+                      />
+                    </view>
+                    <text
+                      className={
+                        'font-mono text-[10px] w-[54px] text-right shrink-0 ' +
+                        (waiting > 0 ? 'text-pending' : 'text-muted')
+                      }
+                    >
+                      {waiting > 0 ? waiting + ' wait' : slots + ' slots'}
                     </text>
                   </view>
                 )
@@ -633,196 +551,170 @@ export function FactoryMapView({
           )}
         </view>
 
-        {/* Connector rail */}
-        {wide && machines.length > 0 && (
-          <view className="items-center">
-            <view className="factoryConnectorV" />
-            <view className="factoryConnectorH w-full" />
+        {/* Active alerts surface if any */}
+        {alerts.length > 0 && (
+          <view className="gap-2">
+            <text className="text-xs font-semibold text-heading">
+              Attention · {alerts.length}
+            </text>
+            <view className="surface">
+              {alerts.map((a, idx) => (
+                <pressable
+                  key={a.id}
+                  onPress={() => {
+                    if (a.issue) select(a.issue)
+                    else if (a.url) openLink(a.url)
+                    else if (a.tab && a.tab !== 'Fleet') switchTab(a.tab)
+                  }}
+                >
+                  <view
+                    className={
+                      'flex-row items-center gap-2.5 px-3.5 py-2.5 repoRow ' +
+                      (idx ? 'sectionDivider' : '')
+                    }
+                  >
+                    <Icon name={a.severity === 'danger' ? 'Blocked' : 'In Progress'} />
+                    <view className="flex-1 min-w-0 gap-0.5">
+                      <text className="text-[12px] font-medium text-ink" numberOfLines={1}>
+                        {a.title}
+                      </text>
+                      <text className="text-[11px] text-muted" numberOfLines={2}>
+                        {a.detail}
+                      </text>
+                    </view>
+                    {a.actionLabel && a.tab !== 'Fleet' && (
+                      <text className="text-xs font-medium text-heading shrink-0">
+                        {a.actionLabel}
+                      </text>
+                    )}
+                  </view>
+                </pressable>
+              ))}
+            </view>
           </view>
         )}
 
-        {/* Tier 1: Connected Machines (Computing Nodes) */}
-        <view className={wide ? 'flex-row gap-3' : 'gap-3'}>
-          {machines.map((m) => (
-            <pressable
-              key={m.machine}
-              className={wide ? 'flex-1 min-w-0' : ''}
-              onPress={() => switchTab('Next')}
-            >
-              <view className="factoryCardHover p-3.5 gap-2.5">
-                <view className="flex-row items-center gap-2.5">
-                  <BotGlyph name={m.machine} size={26} />
-                  <view className="flex-1 min-w-0">
-                    <text className="text-[13px] font-semibold" style={{ color: '#f1f3f9' }} numberOfLines={1}>
-                      {m.machine}
-                    </text>
-                    <text className="text-[11px]" style={{ color: '#7a8196' }} numberOfLines={1}>
+        {/* Enrolled Hosts */}
+        {machines.length > 0 && (
+          <view className="gap-2">
+            <text className="text-xs font-semibold text-heading">
+              Enrolled hosts · {machines.length}
+            </text>
+            <view className={wide ? 'flex-row gap-3' : 'gap-2.5'}>
+              {machines.map((m) => (
+                <pressable
+                  key={m.machine}
+                  className={wide ? 'flex-1 min-w-0' : ''}
+                  onPress={() => switchTab('Next')}
+                >
+                  <view className="factoryCardHover p-3 gap-2">
+                    <view className="flex-row items-center gap-2 min-w-0">
+                      <Icon name="terminal" />
+                      <text className="text-[13px] font-medium text-ink flex-1 min-w-0" numberOfLines={1}>
+                        {m.machine}
+                      </text>
+                      <text
+                        className={
+                          'font-mono text-[11px] shrink-0 ' +
+                          (m.busySlots ? 'text-success' : 'text-muted')
+                        }
+                      >
+                        {m.busySlots}/{m.totalSlots}
+                      </text>
+                    </view>
+
+                    <text className="text-[11px] text-muted" numberOfLines={1}>
                       {m.roleSummary}
                     </text>
-                  </view>
-                </view>
 
-                <view className="flex-row items-center gap-2">
-                  <view className="flex-row items-center gap-1">
-                    {m.slots.slice(0, 6).map((s) => (
-                      <BotGlyph
-                        key={s.slot}
-                        name={s.name}
-                        size={14}
-                        color={s.needsStop ? '#dc2626' : s.busy ? undefined : '#33384a'}
-                      />
-                    ))}
-                  </view>
-                  <text className="text-[11px] flex-1 min-w-0" style={{ color: '#8d95ab' }}>
-                    {m.totalSlots} slots
-                  </text>
-                  <text
-                    className="font-mono text-[11px] shrink-0"
-                    style={{ color: m.busySlots ? '#4ade80' : '#6b7285' }}
-                  >
-                    • {m.busySlots}
-                  </text>
-                </view>
+                    <view className="flex-row items-center gap-1.5">
+                      {m.slots.slice(0, 8).map((s) => (
+                        <SlotDot key={s.slot} busy={s.busy} needsStop={s.needsStop} />
+                      ))}
+                      <text className="text-[11px] text-muted pl-1">
+                        {m.totalSlots} slot{m.totalSlots === 1 ? '' : 's'}
+                      </text>
+                    </view>
 
-                <text className="text-[11px]" style={{ color: '#9aa0b4' }} numberOfLines={1}>
-                  {m.slots.find((s) => s.busy)?.activity ?? 'Idle · ready for next assignment'}
+                    <text className="text-[11px] text-heading" numberOfLines={1}>
+                      {m.slots.find((s) => s.busy)?.activity ?? 'Idle · ready for next assignment'}
+                    </text>
+                  </view>
+                </pressable>
+              ))}
+            </view>
+          </view>
+        )}
+
+        {/* Pipeline Summary Row */}
+        <view className="gap-2">
+          <text className="text-xs font-semibold text-heading">Pipeline</text>
+          <view className={wide ? 'flex-row gap-3' : 'gap-2.5'}>
+            <pressable className={wide ? 'flex-1 min-w-0' : ''} onPress={() => switchTab('Next')}>
+              <view className="factoryCardHover p-3.5 gap-1.5">
+                <view className="flex-row items-center justify-between gap-2">
+                  <view className="gap-0.5 flex-1 min-w-0">
+                    <text className="text-[13px] font-medium text-ink" numberOfLines={1}>
+                      Build loop
+                    </text>
+                    <text className="text-[11px] text-muted" numberOfLines={1}>
+                      {overview.activeSlots} slots · {overview.running.length} working
+                    </text>
+                  </view>
+                  <Icon name="arrow" />
+                </view>
+                <text className="text-[11px] text-heading" numberOfLines={1}>
+                  {overview.landed} landed · {cols.proving.length} proving · {cols.planned.length} planned
                 </text>
               </view>
             </pressable>
-          ))}
-        </view>
 
-        {/* Tier 2: Pipeline Loops (Drill-in Cards) */}
-        <view className={wide ? 'flex-row gap-3' : 'gap-3'}>
-          {/* Build loop */}
-          <pressable className={wide ? 'flex-1 min-w-0' : ''} onPress={() => switchTab('Next')}>
-            <view className="factoryCardGreen p-3.5 gap-2.5">
-              <view className="flex-row items-center justify-between">
-                <view className="gap-0.5">
-                  <text className="text-[13px] font-semibold" style={{ color: '#f1f3f9' }}>
-                    Build loop
-                  </text>
-                  <text className="text-[11px]" style={{ color: '#7a8196' }}>
-                    Factory · {overview.activeSlots} slots
-                  </text>
-                </view>
-                <text className="text-xs" style={{ color: '#4ade80' }}>
-                  ↗
-                </text>
-              </view>
-              <view className="flex-row flex-wrap gap-1">
-                {machines.flatMap((m) =>
-                  m.slots.map((s) => (
-                    <BotGlyph
-                      key={s.slot}
-                      name={s.name}
-                      size={15}
-                      color={s.needsStop ? '#dc2626' : undefined}
-                    />
-                  )),
-                )}
-              </view>
-              <view className="flex-row items-center gap-3">
-                <text className="text-[11px] font-medium" style={{ color: '#4ade80' }}>
-                  • {overview.running.length} working
-                </text>
-                {cols.needsYou.length > 0 && (
-                  <text className="text-[11px] font-medium" style={{ color: '#f59e0b' }}>
-                    • {cols.needsYou.length} need you
-                  </text>
-                )}
-              </view>
-              <text className="text-[11px] font-medium" style={{ color: '#d6dae6' }} numberOfLines={1}>
-                {overview.landed} landed · {cols.proving.length} proving · {cols.planned.length} planned
-              </text>
-            </view>
-          </pressable>
-
-          {/* Merge Queue */}
-          <pressable className={wide ? 'flex-1 min-w-0' : ''} onPress={() => switchTab('Next')}>
-            <view className="factoryCardHover p-3.5 gap-2.5">
-              <view className="flex-row items-center justify-between">
-                <view className="gap-0.5">
-                  <text className="text-[13px] font-semibold" style={{ color: '#f1f3f9' }}>
-                    Merge queue → {data.branch}
-                  </text>
-                  <text className="text-[11px]" style={{ color: '#7a8196' }}>
-                    Speculative pipeline · {direct?.batches.length ?? 0} active
-                  </text>
-                </view>
-                <text className="text-xs" style={{ color: '#8d95ab' }}>
-                  ↗
-                </text>
-              </view>
-              <text className="text-[11px]" style={{ color: '#fb923c' }} numberOfLines={2}>
-                Bottleneck: {direct ? humanBottleneck(direct) : 'Idle'}
-              </text>
-              <text className="text-[11px]" style={{ color: '#9aa0b4' }} numberOfLines={1}>
-                {data.branch} CI: {data.main.state} · avg {direct?.metrics.avgBatchSize ?? 0}/batch
-              </text>
-            </view>
-          </pressable>
-
-          {/* Pull Requests & Issues */}
-          <pressable className={wide ? 'flex-1 min-w-0' : ''} onPress={() => switchTab('Pull requests')}>
-            <view className="factoryCardHover p-3.5 gap-2.5">
-              <view className="flex-row items-center justify-between">
-                <view className="gap-0.5">
-                  <text className="text-[13px] font-semibold" style={{ color: '#f1f3f9' }}>
-                    Pull requests & Triage
-                  </text>
-                  <text className="text-[11px]" style={{ color: '#7a8196' }}>
-                    GitHub SSoT · {data.pulls.length} PRs · {data.ready.length + data.held.length} issues
-                  </text>
-                </view>
-                <text className="text-xs" style={{ color: '#8d95ab' }}>
-                  ↗
-                </text>
-              </view>
-              <text className="text-[11px]" style={{ color: '#4ade80' }}>
-                • {data.ready.length} ready to dispatch
-              </text>
-              <text className="text-[11px]" style={{ color: '#9aa0b4' }} numberOfLines={1}>
-                {data.approvals.length
-                  ? data.approvals.length + ' PRs awaiting independent review'
-                  : 'All open PRs tracked'}
-              </text>
-            </view>
-          </pressable>
-        </view>
-
-        {/* Active alerts strip if any */}
-        {alerts.length > 0 && (
-          <view className="factoryNeedsCol p-3 gap-2">
-            <text className="text-xs font-semibold" style={{ color: '#f59e0b' }}>
-              Needs your attention ({alerts.length})
-            </text>
-            {alerts.map((a) => (
-              <pressable
-                key={a.id}
-                onPress={() => {
-                  if (a.issue) select(a.issue)
-                  else if (a.url) openLink(a.url)
-                  else if (a.tab && a.tab !== 'Fleet') switchTab(a.tab)
-                }}
-              >
-                <view className="factoryNeedsTask px-3 py-2 flex-row items-center gap-2">
-                  <text className="text-xs font-medium flex-1 min-w-0" style={{ color: '#fde68a' }} numberOfLines={2}>
-                    {a.title} — {a.detail}
-                  </text>
-                  {a.actionLabel && a.tab !== 'Fleet' && (
-                    <text className="text-[11px] font-semibold shrink-0" style={{ color: '#fbbf24' }}>
-                      {a.actionLabel}
+            <pressable className={wide ? 'flex-1 min-w-0' : ''} onPress={() => switchTab('Next')}>
+              <view className="factoryCardHover p-3.5 gap-1.5">
+                <view className="flex-row items-center justify-between gap-2">
+                  <view className="gap-0.5 flex-1 min-w-0">
+                    <text className="text-[13px] font-medium text-ink" numberOfLines={1}>
+                      Merge queue → {data.branch}
                     </text>
-                  )}
+                    <text className="text-[11px] text-muted" numberOfLines={1}>
+                      {direct?.batches.length ?? 0} active · avg {direct?.metrics.avgBatchSize ?? 0}/batch
+                    </text>
+                  </view>
+                  <Icon name="arrow" />
                 </view>
-              </pressable>
-            ))}
+                <text className="text-[11px] text-pending" numberOfLines={2}>
+                  Bottleneck: {direct ? humanBottleneck(direct) : 'Idle'}
+                </text>
+              </view>
+            </pressable>
+
+            <pressable
+              className={wide ? 'flex-1 min-w-0' : ''}
+              onPress={() => switchTab('Pull requests')}
+            >
+              <view className="factoryCardHover p-3.5 gap-1.5">
+                <view className="flex-row items-center justify-between gap-2">
+                  <view className="gap-0.5 flex-1 min-w-0">
+                    <text className="text-[13px] font-medium text-ink" numberOfLines={1}>
+                      Pull requests & Triage
+                    </text>
+                    <text className="text-[11px] text-muted" numberOfLines={1}>
+                      {data.pulls.length} PRs · {data.ready.length + data.held.length} issues
+                    </text>
+                  </view>
+                  <Icon name="arrow" />
+                </view>
+                <text className="text-[11px] text-heading" numberOfLines={1}>
+                  {data.ready.length} ready to dispatch
+                  {data.approvals.length ? ' · ' + data.approvals.length + ' awaiting review' : ''}
+                </text>
+              </view>
+            </pressable>
           </view>
-        )}
+        </view>
 
         {hiddenRevoked > 0 && (
-          <text className="text-[11px]" style={{ color: '#5f667a' }}>
+          <text className="text-[11px] text-muted">
             {hiddenRevoked} revoked historical slot{hiddenRevoked === 1 ? '' : 's'} hidden
           </text>
         )}
@@ -846,20 +738,23 @@ export function FactoryStatusBar({
   const shaShort = data.main.sha ? ' ' + data.main.sha.slice(0, 7) : ''
   return (
     <view className="factoryStatusBar flex-row items-center gap-3 shrink-0">
-      <text className="font-mono text-[11px] flex-1 min-w-0" style={{ color: '#6b7285' }} numberOfLines={1}>
+      <text className="font-mono text-[11px] text-muted flex-1 min-w-0" numberOfLines={1}>
         {data.repo} · {data.branch}
         {shaShort} ({data.main.state})
         {syncing ? ' · syncing…' : syncAge ? ' · synced ' + syncAge : ''}
       </text>
-      <text className="text-[11px] font-medium shrink-0" style={{ color: '#4ade80' }}>
-        • {overview.running.length} working
+      <text className="text-[11px] text-heading shrink-0">
+        {overview.running.length} working
       </text>
       <text
-        className="text-[11px] font-medium shrink-0"
-        style={{
-          color:
-            health.tone === 'ok' ? '#4ade80' : health.tone === 'active' ? '#60a5fa' : '#f59e0b',
-        }}
+        className={
+          'text-[11px] font-medium shrink-0 ' +
+          (health.tone === 'ok'
+            ? 'text-success'
+            : health.tone === 'active'
+              ? 'text-heading'
+              : 'text-pending')
+        }
       >
         {health.shortLabel}
       </text>
