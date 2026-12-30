@@ -18,6 +18,7 @@ import { row } from './src/mobileData.ts'
 import { inspections, type Inspection } from './inspection.ts'
 import { frame } from './swarm.ts'
 import { runtimeStatus, type RuntimeInfo } from './runtime.ts'
+import { WORKER_FEATURES } from './worker.ts'
 import { database } from './engine.ts'
 import { dataDir } from './paths.ts'
 import { plan, reservations, pullLinks, validClaim, matchesTask, type Claim } from './queue.ts'
@@ -520,6 +521,26 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     const effectiveGates = args.gates?.length
       ? allowed.filter((r) => r !== 'build' && args.gates!.includes(r as 'review' | 'linux' | 'macos' | 'windows'))
       : allowed
+    // Guard legacy workers lacking the `gates` filter (for NEW claims only; idempotent active retries stay intact):
+    // if a multi-gate legacy slot has a sole OS gate (e.g. windows + review), restrict new claims to that OS gate
+    // instead of misassigning review; if it has multiple OS gates, allow only unambiguous sole matching gates.
+    const legacyNoGatesFilter = Boolean(
+      slot &&
+        resolved.lastSeenAt != null &&
+        !resolved.workerFeatures?.includes('gates') &&
+        !args.gates?.length,
+    )
+    const legacyOsGates = allowed.filter((g) => g !== 'build' && g !== 'review')
+    const legacyGateFilter = legacyNoGatesFilter
+      ? legacyOsGates.length === 1
+        ? (_b: unknown, gate: string) => gate === legacyOsGates[0]
+        : legacyOsGates.length > 1
+          ? (_b: unknown, gate: string, unclaimed: readonly string[]) => {
+              const matching = unclaimed.filter((u) => allowed.includes(u as 'review' | 'linux' | 'macos' | 'windows'))
+              return matching.length === 1 && matching[0] === gate
+            }
+          : undefined
+      : undefined
     const mainBatchFilter = async () => {
       if (repo !== bakeNative || config.target !== 'main') return undefined
       if (!queue.batches().some((b) => b.state === 'checking' && !b.blockReason)) return undefined
@@ -584,6 +605,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           takeRepair: () =>
             coordinate('take_build', { repo, account: id, requestId: args.requestId, repairOnly: true }, agent),
           batchFilter,
+          gateFilter: legacyGateFilter,
           requestedGates: args.gates,
         })
       })
@@ -591,7 +613,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if (action === 'candidate_take') {
       return runWithWait(async () => {
         const batchFilter = await mainBatchFilter()
-        return takeCandidate(queue, agent, args.requestId, effectiveGates, batchFilter)
+        return takeCandidate(queue, agent, args.requestId, effectiveGates, batchFilter, legacyGateFilter)
       })
     }
     if (!args.stopped) throw Error('Confirm the worker stopped.')
@@ -1717,6 +1739,27 @@ export function dashboard(
             '.',
       readOnly: true,
       ref,
+    })
+  }
+  const outdatedEntries = (direct?.slots ?? []).filter((s) => !s.revoked && s.outdatedWorker)
+  if (outdatedEntries.length) {
+    const names = [...new Set(outdatedEntries.map((s) => s.slot.split('@', 1)[0]))]
+    const missingSet = new Set<string>()
+    for (const entry of outdatedEntries) {
+      for (const f of WORKER_FEATURES) {
+        if (!entry.workerFeatures?.includes(f)) missingSet.add(f)
+      }
+    }
+    const missingList = [...missingSet]
+    nextPermittedActions.push({
+      action: 'upgrade_outdated_workers',
+      reason:
+        'Outdated worker protocol observed on ' +
+        names.join(', ') +
+        (missingList.length ? ' (missing ' + missingList.join(', ') + ')' : '') +
+        '. Upgrade those worker checkouts so all hosts stay current.',
+      readOnly: true,
+      ref: names.join(', '),
     })
   }
   const cancelledMainRuns = direct?.pushQueue?.cancelledMainRuns ?? []

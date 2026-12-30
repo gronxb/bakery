@@ -470,6 +470,7 @@ export function candidates(db: DatabaseSync, repository: string) {
     request: string,
     allowed: readonly Gate[],
     batchFilter?: (b: Batch, unclaimed: Gate[]) => boolean,
+    gateFilter?: (b: Batch, gate: Gate, unclaimed: Gate[]) => boolean,
   ) {
     return atomic(() => {
       const records = receipts()
@@ -510,9 +511,25 @@ export function candidates(db: DatabaseSync, repository: string) {
             a.index - b.index,
         )
 
-      for (const { b, unclaimed } of ranked) {
-        const gate = unclaimed.find((g) => allowed.includes(g))
-        if (!gate) continue
+      // Two-pass gate selection across all ranked batches:
+      // Pass 1 prefers scarce OS-specific gates (linux/macos/windows) across every eligible batch
+      // before Pass 2 ever falls back to review (preventing OS slots from burning on review when
+      // a speculative batch still needs their OS gate).
+      const pick = (preferOsOnly: boolean) => {
+        for (const { b, unclaimed } of ranked) {
+          const gate = unclaimed.find(
+            (g) =>
+              allowed.includes(g) &&
+              (preferOsOnly ? g !== 'review' : true) &&
+              (!gateFilter || gateFilter(b, g, unclaimed)),
+          )
+          if (gate) return { b, gate }
+        }
+        return null
+      }
+      const selected = pick(true) ?? pick(false)
+      if (selected) {
+        const { b, gate } = selected
         const claimedAt = Date.now()
         const item: Receipt = {
           id: b.id,
@@ -1023,6 +1040,7 @@ export async function takeWork(options: {
   takeBuild: () => Promise<unknown>
   takeRepair?: () => Promise<unknown>
   batchFilter?: (b: Batch, unclaimed: Gate[]) => boolean
+  gateFilter?: (b: Batch, gate: Gate, unclaimed: Gate[]) => boolean
   requestedGates?: readonly Gate[]
 }) {
   const {
@@ -1036,6 +1054,7 @@ export async function takeWork(options: {
     takeBuild,
     takeRepair,
     batchFilter,
+    gateFilter,
     requestedGates,
   } = options
   const gatesAllowed = allowed.filter(
@@ -1051,7 +1070,7 @@ export async function takeWork(options: {
   // Priority 1: Finish-first verification (repair batches first, then batches closest to landing).
   if (gatesAllowed.length) {
     await registerRole('verify')
-    const check = takeCandidate(queue, agent, requestId, gatesAllowed, batchFilter)
+    const check = takeCandidate(queue, agent, requestId, gatesAllowed, batchFilter, gateFilter)
     if (check.next === 'verify') return check
     if ('reason' in check && check.reason === capacityFull) return check
   }
@@ -1085,6 +1104,7 @@ export function takeCandidate(
   requestId: string,
   allowed: readonly ('build' | Gate)[],
   batchFilter?: (b: Batch, unclaimed: Gate[]) => boolean,
+  gateFilter?: (b: Batch, gate: Gate, unclaimed: Gate[]) => boolean,
 ) {
   try {
     const check = queue.take(
@@ -1092,6 +1112,7 @@ export function takeCandidate(
       requestId,
       allowed.filter((g): g is Gate => g !== 'build'),
       batchFilter,
+      gateFilter,
     )
     if (!check) return { next: 'wait' as const }
     const batch = queue.batches().find((b) => b.id === check.id)

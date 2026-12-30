@@ -18,6 +18,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 
 export const slotPattern = /^[a-z0-9][a-z0-9_-]{0,31}@[a-f0-9-]{36}$/
+export const WORKER_PROTOCOL_VERSION = 3
+export const WORKER_FEATURES = ['gates', 'waitSeconds', 'journal', 'reconcile_request'] as const
+export type WorkerFeature = (typeof WORKER_FEATURES)[number]
 
 const requestId = z.string().uuid()
 const stopped = z.literal(true)
@@ -354,7 +357,7 @@ export async function postWorkerAction(
     timeoutMs?: number
     sleep?: (ms: number) => Promise<void>
   },
-): Promise<{ ok: boolean; status: number; text: string }> {
+): Promise<{ ok: boolean; status: number; text: string; coordinatorProtocol?: number }> {
   const delays = options?.retryDelaysMs ?? defaultRetryDelaysMs
   const timeoutMs = options?.timeoutMs ?? 120000
   const sleep = options?.sleep ?? ((ms: number) => delay(ms))
@@ -388,7 +391,14 @@ export async function postWorkerAction(
           continue
         }
       }
-      return { ok: response.ok, status: response.status, text: await response.text() }
+      const coordHeader = response.headers?.get?.('x-bakery-coordinator-protocol')
+      const coordProto = coordHeader ? Number(coordHeader) : NaN
+      return {
+        ok: response.ok,
+        status: response.status,
+        text: await response.text(),
+        ...(Number.isInteger(coordProto) && coordProto > 0 ? { coordinatorProtocol: coordProto } : {}),
+      }
     } catch (error) {
       if (isTransientFetchError(error) && attempt < delays.length) {
         const waitMs = Math.min(delays[attempt], Math.max(0, deadline - Date.now()))
@@ -639,15 +649,36 @@ export async function executeWorkerTool(options: {
 }): Promise<{ isError: boolean; text: string }> {
   const { slot, endpoint, token, repo, action, args, journal, send, retryDelaysMs } = options
   const now = options.now ?? Date.now
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Bakery-Worker-Protocol': String(WORKER_PROTOCOL_VERSION),
+    'X-Bakery-Worker-Features': WORKER_FEATURES.join(','),
+  }
   if (token) headers.Authorization = 'Bearer ' + token
 
-  const callCoordinator = (act: WorkerAction, actArgs: Record<string, unknown>) => {
+  let observedCoordProtocol: number | undefined
+  const callCoordinator = async (act: WorkerAction, actArgs: Record<string, unknown>) => {
     const waitSec = typeof actArgs.waitSeconds === 'number' ? actArgs.waitSeconds : 0
-    return postWorkerAction(send, endpoint, headers, JSON.stringify({ slot, action: act, args: actArgs }), {
+    const res = await postWorkerAction(send, endpoint, headers, JSON.stringify({ slot, action: act, args: actArgs }), {
       retryDelaysMs,
       timeoutMs: 120000 + waitSec * 1000,
     })
+    if (res.coordinatorProtocol) observedCoordProtocol = res.coordinatorProtocol
+    return res
+  }
+  const maybeWarnUpgrade = (outcome: { isError: boolean; text: string }) => {
+    if (!observedCoordProtocol || observedCoordProtocol <= WORKER_PROTOCOL_VERSION) return outcome
+    const parsed = tryJson(outcome.text)
+    if (!parsed || Array.isArray(parsed)) return outcome
+    return {
+      isError: outcome.isError,
+      text: JSON.stringify({
+        ...parsed,
+        upgradeRecommended: true,
+        workerProtocol: WORKER_PROTOCOL_VERSION,
+        coordinatorProtocol: observedCoordProtocol,
+      }),
+    }
   }
 
   if (action === 'work' || action === 'candidate_take' || action === 'take') {
@@ -662,48 +693,56 @@ export async function executeWorkerTool(options: {
       const prior = loaded.entry
       const recRes = await callCoordinator('reconcile_request', { requestId: prior.requestId })
       if (!recRes.ok) {
-        if (recRes.status === 403) return { isError: true, text: recRes.text }
-        return failClosed(
-          'reconcile_unavailable',
-          'Could not verify saved requestId with coordinator. Retry with the same slot before taking new work.',
-          { requestId: prior.requestId },
+        if (recRes.status === 403) return maybeWarnUpgrade({ isError: true, text: recRes.text })
+        return maybeWarnUpgrade(
+          failClosed(
+            'reconcile_unavailable',
+            'Could not verify saved requestId with coordinator. Retry with the same slot before taking new work.',
+            { requestId: prior.requestId },
+          ),
         )
       }
       const rec = tryJson(recRes.text) as ReconcilePayload | null
       if (!rec || typeof rec.status !== 'string') {
-        return failClosed(
-          'reconcile_invalid',
-          'Malformed reconciliation response from coordinator. Stop and reconcile before taking new work.',
-          { requestId: prior.requestId },
+        return maybeWarnUpgrade(
+          failClosed(
+            'reconcile_invalid',
+            'Malformed reconciliation response from coordinator. Stop and reconcile before taking new work.',
+            { requestId: prior.requestId },
+          ),
         )
       }
       if (rec.status === 'slot_mismatch') {
-        return failClosed(
-          'slot_mismatch',
-          'Saved requestId belongs to a different worker slot. Stop work and refuse new take.',
-          { requestId: prior.requestId },
+        return maybeWarnUpgrade(
+          failClosed(
+            'slot_mismatch',
+            'Saved requestId belongs to a different worker slot. Stop work and refuse new take.',
+            { requestId: prior.requestId },
+          ),
         )
       }
       if (rec.status === 'expired' || rec.status === 'superseded') {
-        return failClosed(
-          rec.status === 'expired' ? 'assignment_expired' : 'sha_mismatch',
-          rec.status === 'expired'
-            ? 'Prior assignment expired. Confirm stop and recover with the saved requestId before taking new work.'
-            : 'Prior assignment head was superseded or invalidated. Confirm stop and recover before taking new work.',
-          {
-            requestId: prior.requestId,
-            ...(rec.repo ? { repo: rec.repo } : {}),
-            ...(prior.head ? { expectedHead: prior.head } : {}),
-            ...(rec.head ? { head: rec.head } : {}),
-            ...(rec.currentHead ? { currentHead: rec.currentHead } : {}),
-            ...(rec.gate ? { gate: rec.gate } : {}),
-            ...(typeof rec.number === 'number' ? { number: rec.number } : {}),
-          },
+        return maybeWarnUpgrade(
+          failClosed(
+            rec.status === 'expired' ? 'assignment_expired' : 'sha_mismatch',
+            rec.status === 'expired'
+              ? 'Prior assignment expired. Confirm stop and recover with the saved requestId before taking new work.'
+              : 'Prior assignment head was superseded or invalidated. Confirm stop and recover before taking new work.',
+            {
+              requestId: prior.requestId,
+              ...(rec.repo ? { repo: rec.repo } : {}),
+              ...(prior.head ? { expectedHead: prior.head } : {}),
+              ...(rec.head ? { head: rec.head } : {}),
+              ...(rec.currentHead ? { currentHead: rec.currentHead } : {}),
+              ...(rec.gate ? { gate: rec.gate } : {}),
+              ...(typeof rec.number === 'number' ? { number: rec.number } : {}),
+            },
+          ),
         )
       }
       if (rec.status === 'completed') {
         journal.clear()
-        return {
+        return maybeWarnUpgrade({
           isError: false,
           text: JSON.stringify({
             next: 'already_reported',
@@ -721,35 +760,43 @@ export async function executeWorkerTool(options: {
             ...(rec.candidateState ? { candidateState: rec.candidateState } : {}),
             message: 'Prior report was already accepted by the coordinator. Do not re-run work.',
           }),
-        }
+        })
       }
       if (rec.status === 'active') {
         if (prior.head && rec.head && prior.head !== rec.head) {
-          return failClosed(
-            'sha_mismatch',
-            'Saved candidate SHA does not match coordinator active assignment. Stop work and reconcile.',
-            { requestId: prior.requestId, expectedHead: prior.head, head: rec.head },
+          return maybeWarnUpgrade(
+            failClosed(
+              'sha_mismatch',
+              'Saved candidate SHA does not match coordinator active assignment. Stop work and reconcile.',
+              { requestId: prior.requestId, expectedHead: prior.head, head: rec.head },
+            ),
           )
         }
         if (typeof prior.number === 'number' && typeof rec.number === 'number' && prior.number !== rec.number) {
-          return failClosed(
-            'issue_mismatch',
-            'Saved issue number does not match coordinator active assignment. Stop work and reconcile.',
-            { requestId: prior.requestId, expectedNumber: prior.number, number: rec.number },
+          return maybeWarnUpgrade(
+            failClosed(
+              'issue_mismatch',
+              'Saved issue number does not match coordinator active assignment. Stop work and reconcile.',
+              { requestId: prior.requestId, expectedNumber: prior.number, number: rec.number },
+            ),
           )
         }
         if (prior.repo && rec.repo && prior.repo.toLowerCase() !== rec.repo.toLowerCase()) {
-          return failClosed(
-            'repo_mismatch',
-            'Saved repository does not match coordinator active assignment. Stop work and reconcile.',
-            { requestId: prior.requestId, expectedRepo: prior.repo, repo: rec.repo },
+          return maybeWarnUpgrade(
+            failClosed(
+              'repo_mismatch',
+              'Saved repository does not match coordinator active assignment. Stop work and reconcile.',
+              { requestId: prior.requestId, expectedRepo: prior.repo, repo: rec.repo },
+            ),
           )
         }
         if (typeof rec.expires === 'number' && rec.expires <= now()) {
-          return failClosed(
-            'assignment_expired',
-            'Prior assignment expired before recovery. Confirm stop and recover before taking new work.',
-            { requestId: prior.requestId, ...(rec.head ? { head: rec.head } : {}) },
+          return maybeWarnUpgrade(
+            failClosed(
+              'assignment_expired',
+              'Prior assignment expired before recovery. Confirm stop and recover before taking new work.',
+              { requestId: prior.requestId, ...(rec.head ? { head: rec.head } : {}) },
+            ),
           )
         }
         const replayArgs: Record<string, unknown> = {
@@ -758,34 +805,40 @@ export async function executeWorkerTool(options: {
         }
         const resumed = await callCoordinator(prior.action, replayArgs)
         if (!resumed.ok) {
-          return failClosed(
-            'recovery_rejected',
-            'Coordinator refused to resume saved assignment. Confirm stop and reconcile before taking new work.',
-            { requestId: prior.requestId },
+          return maybeWarnUpgrade(
+            failClosed(
+              'recovery_rejected',
+              'Coordinator refused to resume saved assignment. Confirm stop and reconcile before taking new work.',
+              { requestId: prior.requestId },
+            ),
           )
         }
         const resumedData = tryJson(resumed.text)
         if (!resumedData || resumedData.next === 'wait') {
-          return failClosed(
-            'recovery_rejected',
-            'Saved assignment is no longer active on coordinator. Stop and reconcile before taking new work.',
-            { requestId: prior.requestId },
+          return maybeWarnUpgrade(
+            failClosed(
+              'recovery_rejected',
+              'Saved assignment is no longer active on coordinator. Stop and reconcile before taking new work.',
+              { requestId: prior.requestId },
+            ),
           )
         }
         updateJournalFromTakeResponse(journal, prior, resumedData, now())
-        return {
+        return maybeWarnUpgrade({
           isError: false,
           text: JSON.stringify({ ...resumedData, recovered: true, recoveredRequestId: prior.requestId }),
-        }
+        })
       }
       // rec.status === 'not_found'
       if (prior.state === 'taking' && !rec.hasOtherActive) {
         journal.clear()
       } else {
-        return failClosed(
-          'assignment_state_mismatch',
-          'Local journal or coordinator has an unresolved active assignment. Stop and reconcile before taking new work.',
-          { requestId: prior.requestId },
+        return maybeWarnUpgrade(
+          failClosed(
+            'assignment_state_mismatch',
+            'Local journal or coordinator has an unresolved active assignment. Stop and reconcile before taking new work.',
+            { requestId: prior.requestId },
+          ),
         )
       }
     }
@@ -813,10 +866,10 @@ export async function executeWorkerTool(options: {
     const result = await callCoordinator(action, args)
     if (!result.ok) {
       if (result.status === 400 || result.status === 403) journal.clear()
-      return { isError: true, text: result.text }
+      return maybeWarnUpgrade({ isError: true, text: result.text })
     }
     updateJournalFromTakeResponse(journal, entry, tryJson(result.text), now())
-    return { isError: false, text: result.text }
+    return maybeWarnUpgrade({ isError: false, text: result.text })
   }
 
   if (action === 'candidate_report') {
@@ -841,7 +894,7 @@ export async function executeWorkerTool(options: {
     }
     const result = await callCoordinator(action, args)
     if (result.ok) journal.clear()
-    return { isError: !result.ok, text: result.text }
+    return maybeWarnUpgrade({ isError: !result.ok, text: result.text })
   }
 
   if (action === 'candidate_recover' || action === 'recover') {
@@ -850,7 +903,7 @@ export async function executeWorkerTool(options: {
       const loaded = journal.read()
       if (loaded.ok && loaded.entry && loaded.entry.requestId === args.requestId) journal.clear()
     }
-    return { isError: !result.ok, text: result.text }
+    return maybeWarnUpgrade({ isError: !result.ok, text: result.text })
   }
 
   if (action === 'release' || action === 'candidate_submit') {
@@ -859,7 +912,7 @@ export async function executeWorkerTool(options: {
       const loaded = journal.read()
       if (loaded.ok && loaded.entry && loaded.entry.kind === 'issue') journal.clear()
     }
-    return { isError: !result.ok, text: result.text }
+    return maybeWarnUpgrade({ isError: !result.ok, text: result.text })
   }
 
   const result = await callCoordinator(action, args)
@@ -875,7 +928,7 @@ export async function executeWorkerTool(options: {
       journal.clear()
     }
   }
-  return { isError: !result.ok, text: result.text }
+  return maybeWarnUpgrade({ isError: !result.ok, text: result.text })
 }
 
 // A remote worker never opens a local coordinator database, keyring or GitHub App key.

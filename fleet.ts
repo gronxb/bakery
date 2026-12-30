@@ -9,16 +9,25 @@ import { promisify } from 'node:util'
 import { z, ZodError } from 'zod'
 import { candidates } from './candidates.ts'
 import { fleetConfig, fleetRole, type FleetConfig, type FleetRole } from './landing.ts'
+import {
+  discoverHostUrls,
+  discoverLanIPv4s,
+  handleViewerRequest,
+  type ViewerHandlerContext,
+} from './mobileHost.ts'
 import { dataDir } from './paths.ts'
 import { team } from './team.ts'
 import { readWakeToken, waitForWake, wakeCoordinator } from './telemetry.ts'
 import {
+  WORKER_FEATURES,
+  WORKER_PROTOCOL_VERSION,
   builderActions,
   isTailscaleIPv4,
   slotPattern,
   verifierActions,
   workerActionList,
   workerActions,
+  type WorkerFeature,
 } from './worker.ts'
 
 const run = promisify(execFile)
@@ -44,6 +53,46 @@ type StoredSlot = {
   tokenHash?: string
   createdAt: number
   revokedAt?: number
+  lastSeenAt?: number
+  workerProtocol?: number
+  workerFeatures?: WorkerFeature[]
+}
+
+export type WorkerClientInfo = {
+  protocol: number
+  features: WorkerFeature[]
+}
+
+const allowedFeatureSet = new Set<string>(WORKER_FEATURES)
+
+export function parseWorkerClientHeaders(
+  headers: Record<string, string | string[] | undefined>,
+): WorkerClientInfo {
+  const rawProto = Array.isArray(headers['x-bakery-worker-protocol'])
+    ? headers['x-bakery-worker-protocol'][0]
+    : headers['x-bakery-worker-protocol']
+  const parsedProto = rawProto ? Number(rawProto) : NaN
+  const protocol = Number.isInteger(parsedProto) && parsedProto >= 1 && parsedProto <= 100 ? parsedProto : 1
+  const rawFeatures = Array.isArray(headers['x-bakery-worker-features'])
+    ? headers['x-bakery-worker-features'][0]
+    : headers['x-bakery-worker-features']
+  const features = rawFeatures
+    ? [
+        ...new Set(
+          rawFeatures
+            .split(',')
+            .map((s) => s.trim())
+            .filter((s): s is WorkerFeature => allowedFeatureSet.has(s)),
+        ),
+      ]
+    : []
+  return { protocol, features }
+}
+
+type StoredContact = {
+  lastSeenAt: number
+  workerProtocol: number
+  workerFeatures: WorkerFeature[]
 }
 
 export type ResolvedSlot =
@@ -55,6 +104,10 @@ export type ResolvedSlot =
       roles: FleetRole[]
       device?: string
       tokenHash?: string
+      lastSeenAt?: number
+      workerProtocol?: number
+      workerFeatures?: WorkerFeature[]
+      outdatedWorker?: boolean
     }
 
 export type PeerProof = {
@@ -88,6 +141,34 @@ export function fleetSlots(db: DatabaseSync, repository: string) {
     revoked INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (repo, slot)
   )`)
+  db.exec(`CREATE TABLE IF NOT EXISTS fleet_slot_contacts (
+    repo TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (repo, slot)
+  )`)
+
+  function readContact(slot: string): StoredContact | undefined {
+    const row = db
+      .prepare('SELECT payload FROM fleet_slot_contacts WHERE repo=? AND slot=?')
+      .get(repo, slot) as { payload: string } | undefined
+    if (!row) return undefined
+    try {
+      const parsed = JSON.parse(String(row.payload)) as StoredContact
+      if (typeof parsed.lastSeenAt === 'number') return parsed
+    } catch {
+      // Ignore malformed contact row.
+    }
+    return undefined
+  }
+
+  function isContactOutdated(contact?: StoredContact) {
+    if (!contact) return false
+    return (
+      contact.workerProtocol < WORKER_PROTOCOL_VERSION ||
+      !WORKER_FEATURES.every((f) => contact.workerFeatures.includes(f))
+    )
+  }
 
   function atomic<T>(fn: () => T) {
     db.exec('BEGIN IMMEDIATE')
@@ -160,22 +241,40 @@ export function fleetSlots(db: DatabaseSync, repository: string) {
     if (row) {
       if (Number(row.revoked)) return { status: 'revoked' }
       const parsed: StoredSlot = JSON.parse(String(row.payload))
+      const contact = readContact(slot)
       return {
         status: 'active',
         source: 'enrolled',
         roles: parsed.roles,
         device: parsed.device,
         tokenHash: parsed.tokenHash,
+        ...(contact
+          ? {
+              lastSeenAt: contact.lastSeenAt,
+              workerProtocol: contact.workerProtocol,
+              workerFeatures: contact.workerFeatures,
+              outdatedWorker: isContactOutdated(contact),
+            }
+          : { outdatedWorker: false }),
       }
     }
     const roles = config?.workers && Object.hasOwn(config.workers, slot) ? config.workers[slot] : undefined
     if (!roles) return { status: 'unknown' }
+    const contact = readContact(slot)
     return {
       status: 'active',
       source: 'config',
       roles,
       device: config?.devices?.[slot],
       tokenHash: config?.tokens?.[slot],
+      ...(contact
+        ? {
+            lastSeenAt: contact.lastSeenAt,
+            workerProtocol: contact.workerProtocol,
+            workerFeatures: contact.workerFeatures,
+            outdatedWorker: isContactOutdated(contact),
+          }
+        : { outdatedWorker: false }),
     }
   }
 
@@ -269,6 +368,24 @@ export function fleetSlots(db: DatabaseSync, repository: string) {
     })
   }
 
+  function recordContact(slot: string, client: WorkerClientInfo, now = Date.now()) {
+    if (!slotPattern.test(slot)) return
+    atomic(() => {
+      const revokedRow = db
+        .prepare('SELECT revoked FROM fleet_slots WHERE repo=? AND slot=?')
+        .get(repo, slot) as { revoked: number } | undefined
+      if (revokedRow && Number(revokedRow.revoked)) return
+      const payload: StoredContact = {
+        lastSeenAt: now,
+        workerProtocol: client.protocol,
+        workerFeatures: [...client.features],
+      }
+      db.prepare(
+        'INSERT INTO fleet_slot_contacts(repo, slot, payload) VALUES(?,?,?) ON CONFLICT(repo, slot) DO UPDATE SET payload=excluded.payload',
+      ).run(repo, slot, JSON.stringify(payload))
+    })
+  }
+
   function list(config?: FleetConfig) {
     ensureCoordinationTables()
     const rows = db
@@ -302,13 +419,24 @@ export function fleetSlots(db: DatabaseSync, repository: string) {
     const items = rows.map((row) => {
       seen.add(row.slot)
       const parsed: StoredSlot = JSON.parse(String(row.payload))
+      const revoked = Boolean(row.revoked)
+      const contact = readContact(row.slot)
+      const outdatedWorker = !revoked && isContactOutdated(contact)
       return {
         slot: row.slot,
         roles: parsed.roles,
         auth: authKind(parsed.device, parsed.tokenHash),
         ...(parsed.device ? { device: parsed.device } : {}),
         source: 'enrolled' as 'enrolled' | 'config',
-        revoked: Boolean(row.revoked),
+        revoked,
+        ...(contact
+          ? {
+              lastSeenAt: contact.lastSeenAt,
+              workerProtocol: contact.workerProtocol,
+              workerFeatures: contact.workerFeatures,
+            }
+          : {}),
+        outdatedWorker,
         active: activeFor(row.slot),
       }
     })
@@ -316,6 +444,7 @@ export function fleetSlots(db: DatabaseSync, repository: string) {
       if (seen.has(slot)) continue
       const device = config?.devices?.[slot]
       const tokenHash = config?.tokens?.[slot]
+      const contact = readContact(slot)
       items.push({
         slot,
         roles,
@@ -323,13 +452,21 @@ export function fleetSlots(db: DatabaseSync, repository: string) {
         ...(device ? { device } : {}),
         source: 'config' as const,
         revoked: false,
+        ...(contact
+          ? {
+              lastSeenAt: contact.lastSeenAt,
+              workerProtocol: contact.workerProtocol,
+              workerFeatures: contact.workerFeatures,
+            }
+          : {}),
+        outdatedWorker: isContactOutdated(contact),
         active: activeFor(slot),
       })
     }
     return items
   }
 
-  return { enroll, enrollMany, resolve, authenticate, revoke, releaseStopped, list }
+  return { enroll, enrollMany, resolve, authenticate, recordContact, revoke, releaseStopped, list }
 }
 
 function normalizeAddress(ip?: string) {
@@ -337,7 +474,7 @@ function normalizeAddress(ip?: string) {
   return ip.startsWith('::ffff:') ? ip.slice(7) : ip
 }
 
-async function tailscaleIPv4(): Promise<string | null> {
+export async function tailscaleIPv4(): Promise<string | null> {
   try {
     const { stdout } = await run('tailscale', ['ip', '-4'], { timeout: 5000 })
     const ip = stdout.trim().split(/\s+/)[0] || ''
@@ -368,6 +505,7 @@ export async function fleetRequest(
     config?: FleetConfig
     signal?: AbortSignal
     wakeFile?: string
+    workerClient?: WorkerClientInfo
     run?: (action: string, args: any, slot?: string) => Promise<unknown>
   },
 ) {
@@ -377,7 +515,9 @@ export async function fleetRequest(
   const db = options?.db ?? ownDb
   try {
     const peer: PeerProof = typeof proof === 'string' ? { node: proof } : proof
-    const entry = await fleetSlots(db, repo).authenticate(slot, peer, config)
+    const slotsStore = fleetSlots(db, repo)
+    const entry = await slotsStore.authenticate(slot, peer, config)
+    if (options?.workerClient) slotsStore.recordContact(slot, options.workerClient)
     const roles = entry.roles
     const isBuilderAction = builderActions.has(action)
     const isVerifierAction = verifierActions.has(action)
@@ -428,6 +568,18 @@ export async function fleetRequest(
         result = { ...(result as Record<string, unknown>), waitedMs: Math.max(0, Date.now() - started) }
       }
     }
+    if (options?.workerClient && result && typeof result === 'object' && !Array.isArray(result)) {
+      const missingFeatures = WORKER_FEATURES.filter((f) => !options.workerClient!.features.includes(f))
+      if (options.workerClient.protocol < WORKER_PROTOCOL_VERSION || missingFeatures.length) {
+        result = {
+          ...(result as Record<string, unknown>),
+          upgradeRecommended: true,
+          workerProtocol: options.workerClient.protocol,
+          coordinatorProtocol: WORKER_PROTOCOL_VERSION,
+          ...(missingFeatures.length ? { missingFeatures } : {}),
+        }
+      }
+    }
     return result
   } finally {
     ownDb?.close()
@@ -443,13 +595,17 @@ export async function host(
     | {
         port: number
         bind?: BindMode
+        lan?: boolean
         publicHost?: string
+        hostName?: string
         db?: DatabaseSync
         config?: FleetConfig
         wakeFile?: string
         whois?: (ip: string) => Promise<string>
         tailscaleIp?: () => Promise<string | null>
+        lanIps?: readonly string[]
         run?: (action: string, args: any, slot?: string) => Promise<unknown>
+        viewerOps?: ViewerHandlerContext['ops']
       },
 ) {
   const opts = typeof options === 'number' ? { port: options } : options
@@ -462,16 +618,34 @@ export async function host(
   if ((bind === 'tailscale' || bind === 'both') && !tsIp)
     throw Error('Tailscale IPv4 address not available on this coordinator.')
 
-  const listeners: { ip: string; kind: 'loopback' | 'tailscale' }[] = []
-  if (bind === 'loopback' || bind === 'both' || bind === 'auto') listeners.push({ ip: '127.0.0.1', kind: 'loopback' })
-  if (tsIp && (bind === 'tailscale' || bind === 'both' || bind === 'auto'))
-    listeners.push({ ip: tsIp, kind: 'tailscale' })
+  const listeners: { ip: string; kind: 'loopback' | 'tailscale' | 'lan' }[] = []
+  const seenIp = new Set<string>()
+  const addListener = (ip: string, kind: 'loopback' | 'tailscale' | 'lan') => {
+    if (seenIp.has(ip)) return
+    seenIp.add(ip)
+    listeners.push({ ip, kind })
+  }
+  if (bind === 'loopback' || bind === 'both' || bind === 'auto') addListener('127.0.0.1', 'loopback')
+  if (tsIp && (bind === 'tailscale' || bind === 'both' || bind === 'auto')) addListener(tsIp, 'tailscale')
+  if (opts.lan) {
+    for (const ip of opts.lanIps ?? discoverLanIPv4s()) addListener(ip, 'lan')
+  }
 
   const resolvePeer = opts.whois ?? who
   const servers: Server[] = []
   const addresses: string[] = []
+  const boundViewerIps: { ip: string; kind: 'loopback' | 'tailscale' | 'lan'; port: number }[] = []
+  const ownViewerDb = opts.db ? null : openCoordinationDb()
+  const viewerDb = opts.db ?? ownViewerDb!
+  const inflightNext = new Map<string, Promise<unknown>>()
+  let resolvedPort = opts.port
 
-  const allowedHost = (header: string | undefined, listenIp: string, actualPort: number, kind: 'loopback' | 'tailscale') => {
+  const allowedHost = (
+    header: string | undefined,
+    listenIp: string,
+    actualPort: number,
+    kind: 'loopback' | 'tailscale' | 'lan',
+  ) => {
     if (!header) return false
     const value = header.toLowerCase()
     const allowed = new Set<string>([`${listenIp}:${actualPort}`])
@@ -487,89 +661,128 @@ export async function host(
     return allowed.has(value)
   }
 
-  for (const target of listeners) {
-    const server = createServer(async (req, res) => {
-      res.setHeader('Cache-Control', 'no-store')
-      res.setHeader('Content-Type', 'application/json')
-      const actualPort = (server.address() as AddressInfo).port
-      const contentType = req.headers['content-type']?.split(';')[0].trim().toLowerCase()
-      if (
-        req.method !== 'POST' ||
-        req.url !== '/worker' ||
-        req.headers.origin ||
-        !allowedHost(req.headers.host, target.ip, actualPort, target.kind) ||
-        contentType !== 'application/json'
-      )
-        return res.writeHead(403).end('{}')
-      try {
-        let body = ''
-        req.setEncoding('utf8')
-        for await (const chunk of req) {
-          body += chunk
-          if (body.length > 16384) return res.writeHead(413).end('{}')
-        }
-        const remote = normalizeAddress(req.socket.remoteAddress)
-        const token = bearerToken(req.headers.authorization)
-        const node =
-          target.kind === 'tailscale' && isTailscaleIPv4(remote)
-            ? () => resolvePeer(remote)
-            : undefined
-        const abort = new AbortController()
-        if (res.destroyed || res.closed) {
-          abort.abort()
+  try {
+    for (const target of listeners) {
+      const server = createServer(async (req, res) => {
+        const actualPort = (server.address() as AddressInfo).port
+        const hostCheck = (header: string | undefined) => allowedHost(header, target.ip, actualPort, target.kind)
+        if (req.url?.startsWith('/viewer/')) {
+          await handleViewerRequest(req, res, {
+            db: viewerDb,
+            scopedRepo: repo,
+            hostName: opts.hostName,
+            allowedHost: hostCheck,
+            inflightNext,
+            ops: opts.viewerOps,
+          })
           return
         }
-        res.on('close', () => {
-          if (!res.writableEnded) abort.abort()
-        })
-        const result = await fleetRequest(repo, { node, token }, JSON.parse(body), {
-          db: opts.db,
-          config: opts.config,
-          wakeFile: opts.wakeFile,
-          signal: abort.signal,
-          run: opts.run,
-        })
-        if (!res.writableEnded && !res.destroyed) res.end(JSON.stringify(result))
-      } catch (error) {
-        if (error instanceof FleetAuthError)
-          return res.writeHead(403).end(JSON.stringify({ error: 'Slot unauthorized or revoked.' }))
-        if (error instanceof SyntaxError || error instanceof ZodError)
-          return res.writeHead(400).end(JSON.stringify({ error: 'Malformed worker request.' }))
+        res.setHeader('Cache-Control', 'no-store')
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('X-Bakery-Coordinator-Protocol', String(WORKER_PROTOCOL_VERSION))
+        const contentType = req.headers['content-type']?.split(';')[0].trim().toLowerCase()
         if (
-          error instanceof Error &&
-          (error.message === 'Stale or empty result. Stop and release.' ||
-            error.message === 'Reconcile the prior assignment.')
+          target.kind === 'lan' ||
+          req.method !== 'POST' ||
+          req.url !== '/worker' ||
+          req.headers.origin ||
+          !hostCheck(req.headers.host) ||
+          contentType !== 'application/json'
         )
-          return res
-            .writeHead(409)
-            .end(
+          return res.writeHead(403).end('{}')
+        try {
+          let body = ''
+          req.setEncoding('utf8')
+          for await (const chunk of req) {
+            body += chunk
+            if (body.length > 16384) return res.writeHead(413).end('{}')
+          }
+          const remote = normalizeAddress(req.socket.remoteAddress)
+          const token = bearerToken(req.headers.authorization)
+          const node =
+            target.kind === 'tailscale' && isTailscaleIPv4(remote) ? () => resolvePeer(remote) : undefined
+          const abort = new AbortController()
+          if (res.destroyed || res.closed) {
+            abort.abort()
+            return
+          }
+          res.on('close', () => {
+            if (!res.writableEnded) abort.abort()
+          })
+          const result = await fleetRequest(repo, { node, token }, JSON.parse(body), {
+            db: opts.db,
+            config: opts.config,
+            wakeFile: opts.wakeFile,
+            workerClient: parseWorkerClientHeaders(req.headers),
+            signal: abort.signal,
+            run: opts.run,
+          })
+          if (!res.writableEnded && !res.destroyed) res.end(JSON.stringify(result))
+        } catch (error) {
+          if (error instanceof FleetAuthError)
+            return res.writeHead(403).end(JSON.stringify({ error: 'Slot unauthorized or revoked.' }))
+          if (error instanceof SyntaxError || error instanceof ZodError)
+            return res.writeHead(400).end(JSON.stringify({ error: 'Malformed worker request.' }))
+          if (
+            error instanceof Error &&
+            (error.message === 'Stale or empty result. Stop and release.' ||
+              error.message === 'Reconcile the prior assignment.')
+          )
+            return res.writeHead(409).end(
               JSON.stringify({
                 code: 'stale_assignment',
                 error: 'Assignment superseded or expired. Stop work and release with verdict released.',
               }),
             )
-        res.writeHead(409).end(JSON.stringify({ error: 'Request refused. Reconcile on the coordinator.' }))
-      }
-    })
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject)
-      server.listen(opts.port, target.ip, () => {
-        server.off('error', reject)
-        resolve()
+          res.writeHead(409).end(JSON.stringify({ error: 'Request refused. Reconcile on the coordinator.' }))
+        }
       })
-    })
-    const actualPort = (server.address() as AddressInfo).port
-    addresses.push(`http://${target.ip}:${actualPort}/worker`)
-    servers.push(server)
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject)
+          server.listen(resolvedPort, target.ip, () => {
+            server.off('error', reject)
+            resolve()
+          })
+        })
+      } catch (error) {
+        server.close()
+        if (target.kind === 'lan' && servers.length > 0) continue
+        throw error
+      }
+      const actualPort = (server.address() as AddressInfo).port
+      if (resolvedPort === 0) resolvedPort = actualPort
+      if (target.kind !== 'lan') addresses.push(`http://${target.ip}:${actualPort}/worker`)
+      boundViewerIps.push({ ip: target.ip, kind: target.kind, port: actualPort })
+      servers.push(server)
+    }
+  } catch (error) {
+    await Promise.all(servers.map((s) => new Promise<void>((r) => s.close(() => r()))))
+    ownViewerDb?.close()
+    throw error
   }
+
+  const viewerUrls = discoverHostUrls(resolvedPort, {
+    publicHost,
+    tailscaleIp: boundViewerIps.find((b) => b.kind === 'tailscale')?.ip ?? null,
+    lanIps: boundViewerIps.filter((b) => b.kind === 'lan').map((b) => b.ip),
+    includeLoopback: boundViewerIps.some((b) => b.kind === 'loopback'),
+  })
+
   return {
     servers,
     addresses,
-    close: () =>
-      Promise.all(
-        servers.map(
-          (s) => new Promise<void>((resolve, reject) => s.close((err) => (err ? reject(err) : resolve()))),
-        ),
-      ),
+    viewerUrls,
+    close: async () => {
+      try {
+        await Promise.all(
+          servers.map(
+            (s) => new Promise<void>((resolve, reject) => s.close((err) => (err ? reject(err) : resolve()))),
+          ),
+        )
+      } finally {
+        ownViewerDb?.close()
+      }
+    },
   }
 }

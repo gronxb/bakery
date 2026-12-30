@@ -1227,3 +1227,249 @@ test('per-slot worker journal atomically persists requestId before take, recover
   assert.ok(!builderAfterSubmit.text.includes(buildClaim.fence))
   assert.equal((jBuilder.read() as { ok: true; entry: unknown }).entry, null)
 })
+
+test('worker capability handshake records live contact (never enrollment alone), flags legacy workers outdated, and prefers scarce OS gates over review', async (t) => {
+  const { WORKER_FEATURES, WORKER_PROTOCOL_VERSION, executeWorkerTool, workerJournal } = await import('../worker.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-handshake-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+
+  const slots = fleetSlots(db, repo)
+  const winModern = slots.enroll({ name: 'win-modern', roles: ['build', 'windows', 'review'] })
+  const winLegacy = slots.enroll({ name: 'win-legacy', roles: ['build', 'windows', 'review'] })
+  const builder = slots.enroll({ name: 'mac-builder', roles: ['build', 'macos', 'review'] })
+
+  // Enrollment alone never marks a slot as seen or outdated.
+  const beforeContact = slots.list()
+  assert.equal(beforeContact.find((s) => s.slot === winModern.slot)?.lastSeenAt, undefined)
+  assert.equal(beforeContact.find((s) => s.slot === winModern.slot)?.outdatedWorker, false)
+
+  const queue = candidates(db, repo)
+  const jobs = reservations(db, repo)
+  const rows = [makeIssue(1640, 'packages/cli')]
+  const claim = jobs.claim(rows, 1640, builder.slot, uuid1, 'r1', rows[0].scope)
+  const cid = queue.submit(claim, shaA, shaB)
+  queue.stageBatch({ candidateIds: [cid], parent: shaB, head: shaA, commits: { [cid]: shaA }, core: false })
+
+  const server = await host(repo, {
+    port: 0,
+    bind: 'loopback',
+    db,
+    config: makeConfig(),
+    run: async (action, args, slot) => {
+      if (action === 'register') return { ok: true }
+      if (action === 'candidate_take') return takeCandidate(queue, slot!, args.requestId, ['windows', 'review'])
+      return { next: 'wait' }
+    },
+  })
+  t.after(() => server.close())
+
+  // 1. Unauthenticated and revoked requests carrying headers NEVER mutate slot contact metadata.
+  const revokedSlot = slots.enroll({ name: 'win-revoked', roles: ['build', 'windows', 'review'] })
+  slots.revoke(revokedSlot.slot)
+  const badAuthRes = await fetch(server.addresses[0], {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer wrong-token',
+      'X-Bakery-Worker-Protocol': '1',
+    },
+    body: JSON.stringify({ slot: winModern.slot, action: 'candidate_take', args: { requestId: uuid2 } }),
+  })
+  assert.equal(badAuthRes.status, 403)
+  assert.equal(slots.list().find((s) => s.slot === winModern.slot)?.lastSeenAt, undefined)
+  const revokedRes = await fetch(server.addresses[0], {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + revokedSlot.token },
+    body: JSON.stringify({ slot: revokedSlot.slot, action: 'candidate_take', args: { requestId: uuid2 } }),
+  })
+  assert.equal(revokedRes.status, 403)
+  assert.equal(slots.list().find((s) => s.slot === revokedSlot.slot)?.lastSeenAt, undefined)
+  assert.equal(slots.list().find((s) => s.slot === revokedSlot.slot)?.outdatedWorker, false)
+
+  // 2. Legacy worker (no X-Bakery-Worker-Protocol / Features headers) connects -> flagged outdatedWorker=true,
+  //    receives in-band upgradeRecommended + missingFeatures, AND still grabs its scarce 'windows' OS gate BEFORE 'review'!
+  const legacyRes = await fetch(server.addresses[0], {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + winLegacy.token },
+    body: JSON.stringify({ slot: winLegacy.slot, action: 'candidate_take', args: { requestId: uuid2 } }),
+  })
+  assert.equal(legacyRes.status, 200)
+  assert.equal(legacyRes.headers.get('x-bakery-coordinator-protocol'), String(WORKER_PROTOCOL_VERSION))
+  const legacyBody = (await legacyRes.json()) as {
+    next: string
+    check?: { gate: string }
+    upgradeRecommended?: boolean
+    workerProtocol?: number
+    coordinatorProtocol?: number
+    missingFeatures?: string[]
+  }
+  assert.equal(legacyBody.next, 'verify')
+  assert.equal(legacyBody.check?.gate, 'windows')
+  assert.equal(legacyBody.upgradeRecommended, true)
+  assert.equal(legacyBody.workerProtocol, 1)
+  assert.equal(legacyBody.coordinatorProtocol, WORKER_PROTOCOL_VERSION)
+  assert.deepEqual(legacyBody.missingFeatures, [...WORKER_FEATURES])
+
+  const afterLegacy = slots.list().find((s) => s.slot === winLegacy.slot)!
+  assert.ok(typeof afterLegacy.lastSeenAt === 'number')
+  assert.equal(afterLegacy.workerProtocol, 1)
+  assert.deepEqual(afterLegacy.workerFeatures, [])
+  assert.equal(afterLegacy.outdatedWorker, true)
+
+  // 2b. Legacy worker guard: when 'windows' is already claimed and only 'review' remains, a legacy
+  //     ['windows', 'review'] worker MUST NOT be misassigned 'review' (returns wait instead).
+  const legacyGuardRes = takeCandidate(
+    queue,
+    winModern.slot,
+    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
+    ['windows', 'review'],
+    undefined,
+    (_b, gate) => gate === 'windows',
+  )
+  assert.equal(legacyGuardRes.next, 'wait')
+
+  // 2c. Multi-batch scarce OS gate preference: Batch 1 missing only ['review'], Batch 2 missing ['review', 'windows'] ->
+  //     Windows slot picks 'windows' on Batch 2 rather than burning its scarce OS slot on Batch 1's 'review'!
+  const shaC2 = 'c'.repeat(40)
+  const rows2 = [makeIssue(1641, 'packages/web')]
+  const claim2 = jobs.claim(rows2, 1641, builder.slot, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2', 'r1', rows2[0].scope)
+  const cid2 = queue.submit(claim2, shaC2, shaA)
+  const batch2 = queue.stageBatch({ candidateIds: [cid2], parent: shaA, head: shaC2, commits: { [cid2]: shaC2 }, core: false })
+  const multiWin = takeCandidate(queue, winModern.slot, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3', ['windows', 'review'])
+  assert.equal(multiWin.next, 'verify')
+  assert.equal(multiWin.check.gate, 'windows')
+  assert.equal(multiWin.check.head, batch2.head)
+  queue.report(winModern.slot, multiWin.check.fence, batch2.head, 'released', 0, 'done')
+
+  // 3. Modern worker connects via executeWorkerTool -> sends protocol & features headers -> outdatedWorker=false!
+  const jModern = workerJournal(winModern.slot, server.addresses[0], { stateDir: dir })
+  const modernRes = await executeWorkerTool({
+    slot: winModern.slot,
+    endpoint: server.addresses[0],
+    token: winModern.token,
+    repo,
+    action: 'candidate_take',
+    args: { requestId: uuid3 },
+    journal: jModern,
+    send: fetch,
+  })
+  assert.equal(modernRes.isError, false)
+  const modernBody = JSON.parse(modernRes.text)
+  assert.equal(modernBody.next, 'verify')
+  assert.equal(modernBody.upgradeRecommended, undefined)
+
+  const afterModern = slots.list().find((s) => s.slot === winModern.slot)!
+  assert.ok(typeof afterModern.lastSeenAt === 'number')
+  assert.equal(afterModern.workerProtocol, WORKER_PROTOCOL_VERSION)
+  assert.deepEqual(afterModern.workerFeatures, [...WORKER_FEATURES])
+  assert.equal(afterModern.outdatedWorker, false)
+
+  // 4. Config-sourced slots (fleet.json) also persist contact and surface outdatedWorker in list() / resolve() / dashboard().
+  const cfgSlot = 'cfg-win@12345678-1234-4123-8123-1234567890ab'
+  const cfgToken = 'cfg-secret-token'
+  const cfg = makeConfig({
+    workers: { [cfgSlot]: ['build', 'windows', 'review'] },
+    tokens: { [cfgSlot]: hashWorkerToken(cfgToken) },
+  })
+  const cfgRes = (await fleetRequest(
+    repo,
+    { token: cfgToken },
+    { slot: cfgSlot, action: 'work', args: { requestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4' } },
+    {
+      db,
+      config: cfg,
+      workerClient: { protocol: 1, features: [] },
+      run: async () => ({ next: 'wait' }),
+    },
+  )) as { next: string; upgradeRecommended?: boolean }
+  assert.equal(cfgRes.upgradeRecommended, true)
+  const cfgListed = slots.list(cfg).find((s) => s.slot === cfgSlot)!
+  assert.equal(cfgListed.source, 'config')
+  assert.equal(cfgListed.outdatedWorker, true)
+  const cfgResolved = slots.resolve(cfgSlot, cfg)
+  assert.equal(cfgResolved.status, 'active')
+  assert.equal(cfgResolved.status === 'active' && cfgResolved.outdatedWorker, true)
+
+  // Dashboard recovery surfaces upgrade_outdated_workers with slot prefixes only (no tokens/devices)
+  // and clears it once the slot reconnects with v3 headers.
+  const { dashboard } = await import('../coordinator.ts')
+  const boardWithOutdated = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: shaA, state: 'passed', count: 1, problems: [] }, truncated: false, pulls: [] },
+    [],
+    [],
+    4,
+    [],
+    null,
+    [],
+    {
+      ...queue.status(),
+      metrics: queue.metrics([['windows', 'review']]),
+      slots: slots.list(cfg).map(({ device, ...visible }) => visible),
+    },
+  )
+  const upgAct = boardWithOutdated.recovery.nextPermittedActions.find((a) => a.action === 'upgrade_outdated_workers')
+  assert.ok(upgAct)
+  assert.equal(upgAct.readOnly, true)
+  assert.ok(upgAct.reason.includes('win-legacy'))
+  assert.ok(upgAct.reason.includes('cfg-win'))
+  assert.ok(upgAct.reason.includes('reconcile_request'))
+  assert.ok(!upgAct.reason.includes(cfgToken))
+  assert.ok(!upgAct.reason.includes(winLegacy.token!))
+
+  // 5. executeWorkerTool annotates upgradeRecommended when coordinator advertises a newer protocol (including on journal recovery).
+  const futureDir = mkdtempSync(join(tmpdir(), 'bakery-future-proto-'))
+  t.after(() => rmSync(futureDir, { recursive: true, force: true }))
+  const jFuture = workerJournal(winModern.slot, 'http://127.0.0.1:4388/worker', { stateDir: futureDir })
+  jFuture.save({
+    version: 1,
+    slot: winModern.slot,
+    endpoint: 'http://127.0.0.1:4388/worker',
+    action: 'candidate_take',
+    requestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5',
+    state: 'active',
+    kind: 'verify',
+    gate: 'windows',
+    head: shaA,
+    savedAt: Date.now(),
+    updatedAt: Date.now(),
+  })
+  const futureSend: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        status: 'completed',
+        kind: 'verify',
+        repo,
+        requestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5',
+        outcome: 'pass',
+        count: 10,
+        head: shaA,
+        gate: 'windows',
+      }),
+      {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Bakery-Coordinator-Protocol': String(WORKER_PROTOCOL_VERSION + 1),
+        },
+      },
+    )
+  const futureOutcome = await executeWorkerTool({
+    slot: winModern.slot,
+    endpoint: 'http://127.0.0.1:4388/worker',
+    token: winModern.token,
+    repo,
+    action: 'candidate_take',
+    args: { requestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6' },
+    journal: jFuture,
+    send: futureSend,
+  })
+  assert.equal(futureOutcome.isError, false)
+  const futureParsed = JSON.parse(futureOutcome.text)
+  assert.equal(futureParsed.next, 'already_reported')
+  assert.equal(futureParsed.upgradeRecommended, true)
+  assert.equal(futureParsed.coordinatorProtocol, WORKER_PROTOCOL_VERSION + 1)
+})
