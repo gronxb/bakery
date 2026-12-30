@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { dashboard, previewLimit } from '../coordinator.ts'
+import { dashboard, previewLimit, type DirectSnapshot } from '../coordinator.ts'
 import { openPulls, orderPulls } from '../delivery.ts'
 import { reservations } from '../queue.ts'
 import { ticket, search } from '../src/issues.ts'
@@ -293,9 +293,16 @@ import { fleetSlots } from '../fleet.ts'
 import {
   activeCheckForAgent,
   batchPositionLabel,
+  fleetAlerts,
   formatHeldMeta,
   gateCells,
+  groupSlotsByMachine,
   hasDirectActivity,
+  humanBatchStatus,
+  humanWaitReason,
+  machineGroupNames,
+  parallelWorkItems,
+  queueOverview,
   slotActivityLabel,
 } from '../src/fleetView.ts'
 
@@ -407,4 +414,68 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
     parent: 'base',
   }
   assert.equal(batchPositionLabel(readyBisect, 'base', 0, [readyBisect]), 'Bisect · Ready to land')
+  assert.equal(humanBatchStatus(readyBisect, 'base', 0, [readyBisect]), 'All 4 gates passed · ready to land on main')
+
+  // Human-readable cockpit helpers: real titles, exclude synthetic candidate/ locks, preserve IDs, detect fleet alerts.
+  const rowsFull = [issue(1, 'src/a'), issue(2, 'src/b'), issue(3, 'src/c'), issue(4, 'src/d')]
+  const activeBuilder = jobs.claim(rowsFull, 3, boat.slot, '33333333-3333-4333-8333-333333333333', 'r1', rowsFull[2].scope)
+  assert.ok(activeBuilder)
+  const fullBoard = dashboard(
+    repo,
+    authority,
+    delivery,
+    rowsFull,
+    jobs.list(),
+    4,
+    [],
+    emptyTeam,
+    [],
+    buildDirect(),
+  ) as Extract<typeof board, { stale: false }>
+
+  const items = parallelWorkItems(fullBoard, 100000)
+  // Synthetic candidate/<id> locks for issues #1/#2 must NEVER appear as active builders.
+  assert.ok(!items.some((i) => i.worker.startsWith('candidate/')))
+  // Issue #3 is the only real builder, plus win & mac active verifications on batch (#1, #2).
+  assert.equal(items.filter((i) => i.kind === 'build').length, 1)
+  assert.equal(items.find((i) => i.kind === 'build')?.title, 'Issue 3')
+  assert.equal(items.find((i) => i.kind === 'verify')?.title, 'Issue 1 (+1 more)')
+
+  // Alerts detect missing Review gate (0 slots), single-slot build+linux self-review hazard, and blocked batches before bisect.
+  const alerts = fleetAlerts(fullBoard, repo, 100000)
+  assert.ok(alerts.some((a) => a.id === 'missing-gate-review'))
+  assert.ok(alerts.some((a) => a.id === 'single-slot-deadlock-linux'))
+  const blockedBatchBoard = {
+    ...fullBoard,
+    direct: blockedDirect,
+  }
+  assert.ok(fleetAlerts(blockedBatchBoard, repo, 100000).some((a) => a.id === 'blocked-batches'))
+
+  // Expired builder lease triggers Confirm stop in both parallelWorkItems and groupSlotsByMachine.
+  const futureExpired = Date.now() + 950000
+  const expiredOverview = queueOverview(fullBoard, futureExpired)
+  assert.equal(expiredOverview.needsStop > 0, true)
+  const groupedExpired = groupSlotsByMachine(fullBoard, futureExpired)
+  const boatGroup = groupedExpired.groups.find((g) => g.machine === 'boat-1')
+  assert.ok(boatGroup?.slots.some((s) => s.needsStop && s.activity.includes('Confirm stop')))
+
+  // machineGroupNames keeps singleton numbered names (win-11) intact while grouping multi-slot pools (mac-1..2).
+  const multiSlots = [
+    { slot: 'win-11@' + '11111111-1111-4111-8111-111111111111' },
+    { slot: 'mac-1@' + '11111111-1111-4111-8111-111111111112' },
+    { slot: 'mac-2@' + '11111111-1111-4111-8111-111111111113' },
+  ] as DirectSnapshot['slots']
+  const mappedNames = machineGroupNames(multiSlots)
+  assert.equal(mappedNames.get(multiSlots[0].slot), 'win-11')
+  assert.equal(mappedNames.get(multiSlots[1].slot), 'mac')
+  assert.equal(mappedNames.get(multiSlots[2].slot), 'mac')
+
+  // humanWaitReason preserves concrete #issue and PR # numbers.
+  assert.equal(humanWaitReason('dependency #42'), 'Waiting on #42')
+  assert.equal(humanWaitReason('scope #14'), 'Overlaps files with #14')
+  assert.equal(humanWaitReason('PR #5'), 'Linked PR #5 in progress')
+  assert.equal(humanWaitReason('claimed', 'mac-1@uuid'), 'Being built by mac-1')
+  assert.equal(humanWaitReason('confirm_worker_stopped', 'mac-1@uuid'), 'Lease expired · confirm mac-1 stopped')
+  assert.equal(humanWaitReason('declare_scope'), 'Add file scope & bakery:ready to run in parallel')
+  assert.equal(humanWaitReason('candidate ' + sha, 'candidate/' + cid1), 'In merge queue (verifying to land)')
 })

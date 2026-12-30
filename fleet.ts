@@ -101,35 +101,57 @@ export function fleetSlots(db: DatabaseSync, repository: string) {
   }
 
   function enroll(input: { name: string; roles: readonly FleetRole[]; device?: string; withToken?: boolean }) {
-    if (!namePattern.test(input.name)) throw Error('Use a short lowercase worker slot name.')
+    return enrollMany({ ...input, count: 1 }).slots[0]
+  }
+
+  function enrollMany(input: {
+    name: string
+    count: number
+    roles: readonly FleetRole[]
+    device?: string
+    withToken?: boolean
+  }) {
+    if (!Number.isInteger(input.count) || input.count < 1 || input.count > 16)
+      throw Error('Slot count must be between 1 and 16.')
+    const names =
+      input.count === 1
+        ? [input.name]
+        : Array.from({ length: input.count }, (_, index) => `${input.name}-${index + 1}`)
+    for (const candidate of names) {
+      if (!namePattern.test(candidate)) throw Error('Use a short lowercase worker slot name.')
+    }
     const roles = [...new Set(input.roles.map((r) => fleetRole.parse(r)))]
     if (!roles.length) throw Error('Assign at least one capability.')
     const device = input.device?.trim() || undefined
     const withToken = input.withToken ?? true
     if (!withToken && !device) throw Error('Require a Tailscale device ID or a bearer token for remote slots.')
-    const slot = input.name + '@' + randomUUID()
-    const token = withToken ? 'bks_' + randomBytes(32).toString('hex') : undefined
-    const record: StoredSlot = {
-      slot,
-      roles,
-      ...(device ? { device } : {}),
-      ...(token ? { tokenHash: hashWorkerToken(token) } : {}),
-      createdAt: Date.now(),
-    }
-    atomic(() => {
-      db.prepare('INSERT INTO fleet_slots(repo, slot, payload, revoked) VALUES(?,?,?,0)').run(
-        repo,
+    const createdAt = Date.now()
+    const created = names.map((label) => {
+      const slot = label + '@' + randomUUID()
+      const token = withToken ? 'bks_' + randomBytes(32).toString('hex') : undefined
+      const record: StoredSlot = {
         slot,
-        JSON.stringify(record),
-      )
+        roles,
+        ...(device ? { device } : {}),
+        ...(token ? { tokenHash: hashWorkerToken(token) } : {}),
+        createdAt,
+      }
+      return {
+        record,
+        result: {
+          slot,
+          roles,
+          ...(device ? { device } : {}),
+          ...(token ? { token } : {}),
+          auth: (device && token ? 'device+token' : device ? 'device' : 'token') as 'device+token' | 'device' | 'token',
+        },
+      }
     })
-    return {
-      slot,
-      roles,
-      ...(device ? { device } : {}),
-      ...(token ? { token } : {}),
-      auth: device && token ? 'device+token' : device ? 'device' : 'token',
-    }
+    atomic(() => {
+      const insert = db.prepare('INSERT INTO fleet_slots(repo, slot, payload, revoked) VALUES(?,?,?,0)')
+      for (const item of created) insert.run(repo, item.record.slot, JSON.stringify(item.record))
+    })
+    return { slots: created.map((item) => item.result) }
   }
 
   function resolve(slot: string, config?: FleetConfig): ResolvedSlot {
@@ -305,7 +327,7 @@ export function fleetSlots(db: DatabaseSync, repository: string) {
     return items
   }
 
-  return { enroll, resolve, authenticate, revoke, releaseStopped, list }
+  return { enroll, enrollMany, resolve, authenticate, revoke, releaseStopped, list }
 }
 
 function normalizeAddress(ip?: string) {

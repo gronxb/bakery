@@ -1,5 +1,7 @@
-import { lstatSync, readFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs'
 import { isIPv4 } from 'node:net'
+import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 
 export const slotPattern = /^[a-z0-9][a-z0-9_-]{0,31}@[a-f0-9-]{36}$/
@@ -103,50 +105,265 @@ export const workerActionDescriptions: Record<WorkerAction, string> = {
   candidate_report: 'Report verification evidence for the exact tested candidate SHA after stopping. Pass requires count > 0.',
 }
 
+const poolEntrySchema = z.object({
+  slot: z.string().regex(slotPattern),
+  token: z.string().min(1).optional(),
+  roles: z.array(z.string().min(1)).optional(),
+})
+
+export type PoolSlotEntry = z.infer<typeof poolEntrySchema>
+
+export function loadSlotPool(poolFile: string): PoolSlotEntry[] {
+  const info = lstatSync(poolFile)
+  if (!info.isFile()) throw Error('Slot pool file must be a regular file.')
+  const raw = JSON.parse(readFileSync(poolFile, 'utf8'))
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && Array.isArray(raw.slots)
+      ? raw.slots
+      : raw && typeof raw === 'object' && typeof raw.slot === 'string'
+        ? [raw]
+        : null
+  if (!list || !list.length) throw Error('Slot pool file must contain at least one slot.')
+  const entries = list.map((item) => poolEntrySchema.parse(item))
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    if (seen.has(entry.slot)) throw Error('Duplicate slot in slot pool file.')
+    seen.add(entry.slot)
+  }
+  return entries
+}
+
+function defaultIsAlive(pid: number) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+export function acquirePoolSlot(
+  poolFile: string,
+  options?: {
+    lockDir?: string
+    pid?: number
+    isAlive?: (pid: number) => boolean
+    now?: () => number
+  },
+) {
+  const entries = loadSlotPool(poolFile)
+  const lockDir =
+    options?.lockDir ??
+    process.env.BAKERY_WORKER_LOCK_DIR ??
+    join(dirname(resolve(poolFile)), '.bakery-slot-locks')
+  mkdirSync(lockDir, { recursive: true, mode: 0o700 })
+  if (!lstatSync(lockDir).isDirectory()) throw Error('Slot lock directory must be a real directory.')
+  const pid = options?.pid ?? process.pid
+  const isAlive = options?.isAlive ?? defaultIsAlive
+  const now = options?.now ?? Date.now
+  const leaseId = randomUUID()
+
+  const lockFileFor = (slot: string) =>
+    join(lockDir, createHash('sha256').update(slot, 'utf8').digest('hex').slice(0, 24) + '.lock')
+
+  const tryCreate = (path: string, id: string) => {
+    let fd: number | undefined
+    let created = false
+    try {
+      fd = openSync(path, 'wx', 0o600)
+      created = true
+      writeSync(fd, JSON.stringify({ pid, leaseId: id, acquiredAt: now() }) + '\n')
+      return true
+    } catch (error) {
+      if (fd !== undefined) {
+        closeSync(fd)
+        fd = undefined
+      }
+      if (created) {
+        try {
+          unlinkSync(path)
+        } catch {
+          // Best-effort cleanup of half-written lockfile.
+        }
+      }
+      if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') return false
+      throw error
+    } finally {
+      if (fd !== undefined) closeSync(fd)
+    }
+  }
+
+  const removeOwned = (path: string, id: string) => {
+    try {
+      if (!lstatSync(path).isFile()) return
+      const current = JSON.parse(readFileSync(path, 'utf8'))
+      if (current?.leaseId === id && current?.pid === pid) unlinkSync(path)
+    } catch {
+      // Already removed or replaced.
+    }
+  }
+
+  const makeLease = (entry: PoolSlotEntry, lockPath: string) => {
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      removeOwned(lockPath, leaseId)
+    }
+    return { ...entry, lockPath, release }
+  }
+
+  const isStaleLock = (path: string) => {
+    const stat = lstatSync(path)
+    if (!stat.isFile()) return false
+    const raw = readFileSync(path, 'utf8')
+    try {
+      const parsed = JSON.parse(raw)
+      if (typeof parsed?.pid === 'number') return !isAlive(parsed.pid)
+    } catch {
+      // Corrupt or truncated lockfile; only reclaim after grace window.
+    }
+    return now() - stat.mtimeMs > 5000
+  }
+
+  const tryAcquireReclaimGuard = (reclaimPath: string, guardId: string) => {
+    if (tryCreate(reclaimPath, guardId)) return true
+    try {
+      const stat = lstatSync(reclaimPath)
+      if (!stat.isFile()) return false
+      let stale = now() - stat.mtimeMs > 5000
+      if (stale) {
+        try {
+          const parsed = JSON.parse(readFileSync(reclaimPath, 'utf8'))
+          if (typeof parsed?.pid === 'number' && isAlive(parsed.pid)) stale = false
+        } catch {
+          // Truncated/corrupt reclaim guard older than grace window can be replaced.
+        }
+      }
+      if (stale) {
+        unlinkSync(reclaimPath)
+        return tryCreate(reclaimPath, guardId)
+      }
+    } catch {
+      return false
+    }
+    return false
+  }
+
+  // Pass 1: Prefer cleanly unlocked slots first.
+  for (const entry of entries) {
+    const lockPath = lockFileFor(entry.slot)
+    if (tryCreate(lockPath, leaseId)) return makeLease(entry, lockPath)
+  }
+
+  // Pass 2: Guarded dead-PID reclamation (coordinator still enforces active work reconciliation).
+  for (const entry of entries) {
+    const lockPath = lockFileFor(entry.slot)
+    const reclaimPath = lockPath + '.reclaim'
+    const guardId = randomUUID()
+    if (!tryAcquireReclaimGuard(reclaimPath, guardId)) continue
+    try {
+      let shouldUnlink = false
+      try {
+        shouldUnlink = isStaleLock(lockPath)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          if (tryCreate(lockPath, leaseId)) return makeLease(entry, lockPath)
+        }
+        continue
+      }
+      if (!shouldUnlink) continue
+      try {
+        unlinkSync(lockPath)
+      } catch {
+        continue
+      }
+      if (tryCreate(lockPath, leaseId)) return makeLease(entry, lockPath)
+    } finally {
+      removeOwned(reclaimPath, guardId)
+    }
+  }
+
+  throw Error(`All ${entries.length} local worker slot(s) in pool are currently leased.`)
+}
+
 // A remote worker never opens a local coordinator database, keyring or GitHub App key.
 export async function worker(options: {
   url?: string
   host?: string
   port?: number
   slot?: string
+  slotPool?: string
   tokenFile?: string
   fetchImpl?: typeof fetch
 }) {
   const endpoint = parseCoordinatorUrl(options)
-  const slot = options.slot ?? process.env.BAKERY_WORKER_SLOT
-  if (!slot || !slotPattern.test(slot)) throw Error('Provide a valid worker --slot or BAKERY_WORKER_SLOT.')
-  const token = readWorkerToken(options.tokenFile)
-  const send = options.fetchImpl ?? fetch
-  const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js')
-  const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js')
-  const server = new McpServer(
-    { name: 'bakery-worker', version: '0.1.3' },
-    {
-      instructions:
-        'Remote Bakery worker connected to a designated coordinator. Reuse the same requestId UUID on retries. Pass stopped: true only after stopping work. Never attempt to merge or push the default branch.',
-    },
-  )
-  for (const action of workerActionList) {
-    server.registerTool(
-      'bakery_' + action,
+  const poolFile = options.slotPool ?? process.env.BAKERY_WORKER_POOL
+  const explicitSlot = options.slot ?? process.env.BAKERY_WORKER_SLOT
+  if (poolFile && explicitSlot) throw Error('Use either --slot or --slot-pool, not both.')
+  let slot: string
+  let token: string | undefined
+  let releaseLease: (() => void) | undefined
+  const cleanup = () => releaseLease?.()
+  try {
+    if (poolFile) {
+      const leased = acquirePoolSlot(poolFile)
+      releaseLease = leased.release
+      slot = leased.slot
+      token = leased.token ?? readWorkerToken(options.tokenFile)
+    } else {
+      if (!explicitSlot || !slotPattern.test(explicitSlot))
+        throw Error('Provide a valid worker --slot, BAKERY_WORKER_SLOT, or --slot-pool.')
+      slot = explicitSlot
+      token = readWorkerToken(options.tokenFile)
+    }
+    process.once('exit', cleanup)
+    process.once('SIGINT', () => {
+      cleanup()
+      process.exit(130)
+    })
+    process.once('SIGTERM', () => {
+      cleanup()
+      process.exit(143)
+    })
+    const send = options.fetchImpl ?? fetch
+    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js')
+    const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js')
+    const server = new McpServer(
+      { name: 'bakery-worker', version: '0.1.3' },
       {
-        description: workerActionDescriptions[action],
-        inputSchema: workerActions[action].shape,
-        annotations: { readOnlyHint: false },
-      },
-      async (args) => {
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-        if (token) headers.Authorization = 'Bearer ' + token
-        const response = await send(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ slot, action, args }),
-          redirect: 'error',
-          signal: AbortSignal.timeout(120000),
-        })
-        return { isError: !response.ok, content: [{ type: 'text' as const, text: await response.text() }] }
+        instructions: `Remote Bakery worker (slot: ${slot}) connected to a designated coordinator. Reuse the same requestId UUID on retries. Pass stopped: true only after stopping work. When multiple workers share one machine, isolate each slot in its own git worktree (writable worktree for builds, detached read-only worktree for verification) and serialize exclusive devices. Never attempt to merge or push the default branch.`,
       },
     )
+    for (const action of workerActionList) {
+      server.registerTool(
+        'bakery_' + action,
+        {
+          description: workerActionDescriptions[action],
+          inputSchema: workerActions[action].shape,
+          annotations: { readOnlyHint: false },
+        },
+        async (args) => {
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+          if (token) headers.Authorization = 'Bearer ' + token
+          const response = await send(endpoint, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ slot, action, args }),
+            redirect: 'error',
+            signal: AbortSignal.timeout(120000),
+          })
+          return { isError: !response.ok, content: [{ type: 'text' as const, text: await response.text() }] }
+        },
+      )
+    }
+    const transport = new StdioServerTransport()
+    transport.onclose = cleanup
+    await server.connect(transport)
+  } catch (error) {
+    cleanup()
+    throw error
   }
-  await server.connect(new StdioServerTransport())
 }

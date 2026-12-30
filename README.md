@@ -126,19 +126,19 @@ Bakery supports a PR-free linear landing pipeline designed so **adding compute d
 ### Coordinator & worker commands
 
 ```sh
-# On the designated coordinator host
+# On the designated coordinator host (enroll multiple slots per machine with --count N; store outside checkouts with 0600)
 bakery host owner/repo --port 4388 --bind both --public-host coordinator.example
-bakery slot enroll owner/repo win-1 --cap build --cap windows --cap review --device <tailscale-stable-id> --no-token
-bakery slot enroll owner/repo linux-1 --cap build --cap linux --cap review
+(umask 077 && mkdir -p ~/.bakery && bakery slot enroll owner/repo win --cap build --cap windows --cap review --device <tailscale-stable-id> --no-token --count 4 > ~/.bakery/win-pool.json)
+(umask 077 && mkdir -p ~/.bakery && bakery slot enroll owner/repo linux --cap build --cap linux --cap review --count 4 > ~/.bakery/linux-pool.json)
 bakery slot list owner/repo
 bakery status owner/repo
 
 # Single designated merge writer (never run two writers for one repository)
 BAKERY_WRITER_REPO=owner/repo bakery integrate owner/repo --watch
 
-# On any remote worker (macOS, Windows, or cloud Linux VM)
-bakery worker --url http://<tailscale-ip>:4388/worker --slot win-1@<uuid>
-BAKERY_WORKER_SLOT=linux-1@<uuid> BAKERY_WORKER_TOKEN=<token> bakery worker --url https://coordinator.example/worker
+# On any worker machine: concurrent agents auto-lease distinct slots from --slot-pool (or pin one with --slot)
+bakery worker --url http://<tailscale-ip>:4388/worker --slot-pool ~/.bakery/win-pool.json
+BAKERY_WORKER_POOL=~/.bakery/linux-pool.json bakery worker --url https://coordinator.example/worker
 ```
 
 See [docs/operations.md](docs/operations.md) for the complete fleet runbook, `BAKERY_FLEET_FILE` schema, and unattended GitHub App `"directLanding": true` configuration.

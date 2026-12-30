@@ -11,10 +11,10 @@ bakery swarm owner/repo --limit 4
 bakery status owner/repo
 bakery mcp
 
-# Coordinator host & worker fleet
+# Coordinator host & multi-slot worker fleet (store pool files outside checkouts with 0600)
 bakery host owner/repo --port 4388 --bind both
-bakery slot enroll owner/repo worker-1 --cap build --cap linux --cap review
-bakery worker --url https://coordinator.example/worker --slot worker-1@<uuid>
+(umask 077 && mkdir -p ~/.bakery && bakery slot enroll owner/repo worker --cap build --cap linux --cap review --count 4 > ~/.bakery/pool.json)
+bakery worker --url https://coordinator.example/worker --slot-pool ~/.bakery/pool.json
 bakery integrate owner/repo --watch
 ```
 

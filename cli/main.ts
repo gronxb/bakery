@@ -27,8 +27,11 @@ const slotCommand = command(
         caps: multiple(option('--cap', cap), { min: 1, max: 5 }),
         device: optional(option('--device', string({ metavar: 'TAILSCALE_ID' }))),
         noToken: option('--no-token'),
+        count: withDefault(option('--count', integer({ min: 1, max: 16 })), 1),
       }),
-      { brief: message`Enroll a worker slot on this coordinator and print its one-time bearer token.` },
+      {
+        brief: message`Enroll one or more worker slots on this coordinator (use --count N to output a machine --slot-pool JSON).`,
+      },
     ),
     command(
       'revoke',
@@ -100,11 +103,12 @@ const parser = or(
       url: optional(option('--url', string({ metavar: 'URL' }))),
       host: optional(option('--host', string({ metavar: 'HOST' }))),
       slot: optional(option('--slot', string({ metavar: 'SLOT' }))),
+      slotPool: optional(option('--slot-pool', string({ metavar: 'PATH' }))),
       tokenFile: optional(option('--token-file', string({ metavar: 'PATH' }))),
       port,
     }),
     {
-      brief: message`Connect a worker slot to its coordinator (Tailscale, loopback tunnel, or HTTPS) and serve stdio MCP.`,
+      brief: message`Connect a worker slot (or auto-leased --slot-pool) to its coordinator and serve stdio MCP.`,
     },
   ),
   slotCommand,
@@ -154,6 +158,7 @@ if (args.action === 'worker') {
     host: args.host,
     port: args.port,
     slot: args.slot,
+    slotPool: args.slotPool,
     tokenFile: args.tokenFile,
   })
 } else if (args.action === 'host') {
@@ -208,18 +213,22 @@ if (args.action === 'worker') {
     } else {
       const slots = fleetSlots(db, repoSlug)
       if (args.action === 'slot_enroll') {
-        console.log(
-          JSON.stringify(
-            slots.enroll({
-              name: args.name,
-              roles: args.caps,
-              device: args.device,
-              withToken: !args.noToken,
-            }),
-            null,
-            2,
-          ),
-        )
+        const result =
+          args.count > 1
+            ? slots.enrollMany({
+                name: args.name,
+                count: args.count,
+                roles: args.caps,
+                device: args.device,
+                withToken: !args.noToken,
+              })
+            : slots.enroll({
+                name: args.name,
+                roles: args.caps,
+                device: args.device,
+                withToken: !args.noToken,
+              })
+        console.log(JSON.stringify(result, null, 2))
       } else if (args.action === 'slot_revoke') {
         console.log(JSON.stringify(slots.revoke(args.slot, args.releaseStopped), null, 2))
       } else if (args.action === 'slot_release') {

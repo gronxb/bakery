@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -14,7 +14,7 @@ import type { FleetConfig } from '../landing.ts'
 import { reservations } from '../queue.ts'
 import { ticket } from '../src/issues.ts'
 import { capacityFull, team } from '../team.ts'
-import { parseCoordinatorUrl, readWorkerToken } from '../worker.ts'
+import { acquirePoolSlot, loadSlotPool, parseCoordinatorUrl, readWorkerToken, worker } from '../worker.ts'
 
 const repo = 'org/repo'
 const cli = fileURLToPath(new URL('../cli/main.ts', import.meta.url))
@@ -499,4 +499,188 @@ test('opt-in directLanding installation signals direct fleet mode while keeping 
     direct({ account: 'app-2-3', path: 'graphql', query: 'mutation { change }' }),
     /Outside the installation repository/,
   )
+})
+
+test('enrollMany and acquirePoolSlot saturate one machine across distinct slots without leaking tokens or stealing live leases', (t) => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const slots = fleetSlots(db, repo)
+
+  // Atomic batch enrollment rejects invalid count or overlong generated names without partial inserts.
+  assert.throws(() => slots.enrollMany({ name: 'mac', count: 0, roles: ['build'] }), /between 1 and 16/)
+  assert.throws(() => slots.enrollMany({ name: 'a'.repeat(31), count: 2, roles: ['build'] }), /short lowercase/)
+  assert.equal(slots.list().length, 0)
+
+  const pool = slots.enrollMany({ name: 'win-box', count: 3, roles: ['build', 'windows', 'review'], device: 'n-win' })
+  assert.equal(pool.slots.length, 3)
+  assert.deepEqual(
+    pool.slots.map((s) => s.slot.split('@')[0]),
+    ['win-box-1', 'win-box-2', 'win-box-3'],
+  )
+
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-pool-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const poolFile = join(dir, 'pool.json')
+  writeFileSync(poolFile, JSON.stringify(pool, null, 2), { mode: 0o600 })
+  const linkFile = join(dir, 'pool-link.json')
+  symlinkSync(poolFile, linkFile)
+  assert.throws(() => loadSlotPool(linkFile), /regular file/)
+
+  const lockDir = join(dir, 'locks')
+  const alive = new Set([101, 102, 103, 104])
+  const isAlive = (pid: number) => alive.has(pid)
+
+  const l1 = acquirePoolSlot(poolFile, { lockDir, pid: 101, isAlive })
+  const l2 = acquirePoolSlot(poolFile, { lockDir, pid: 102, isAlive })
+  const l3 = acquirePoolSlot(poolFile, { lockDir, pid: 103, isAlive })
+  assert.equal(new Set([l1.slot, l2.slot, l3.slot]).size, 3)
+
+  // Lockfiles must never store worker tokens.
+  const lockBody = readFileSync(l1.lockPath, 'utf8')
+  assert.ok(!lockBody.includes(l1.token!))
+
+  // Pool exhaustion fails closed while all owning PIDs are alive.
+  assert.throws(
+    () => acquirePoolSlot(poolFile, { lockDir, pid: 104, isAlive }),
+    /All 3 local worker slot\(s\) in pool are currently leased/,
+  )
+
+  // Clean release frees the slot; stale release after re-lease cannot delete the new owner's lock.
+  l2.release()
+  const l4 = acquirePoolSlot(poolFile, { lockDir, pid: 104, isAlive })
+  assert.equal(l4.slot, l2.slot)
+  l2.release() // idempotent no-op
+  assert.throws(
+    () => acquirePoolSlot(poolFile, { lockDir, pid: 105, isAlive: (p) => alive.has(p) || p === 105 }),
+    /All 3 local worker slot\(s\)/,
+  )
+
+  // Dead PID lockfile is recovered cleanly when no unlocked slot remains.
+  alive.delete(101)
+  const recovered = acquirePoolSlot(poolFile, { lockDir, pid: 106, isAlive: (p) => alive.has(p) || p === 106 })
+  assert.equal(recovered.slot, l1.slot)
+
+  // Guarded reclaim refuses to touch a slot whose .reclaim guard is held by another live reclaimer.
+  alive.delete(106)
+  writeFileSync(recovered.lockPath + '.reclaim', JSON.stringify({ pid: 104, leaseId: uuid1, acquiredAt: Date.now() }))
+  assert.throws(
+    () => acquirePoolSlot(poolFile, { lockDir, pid: 107, isAlive: (p) => alive.has(p) || p === 107 }),
+    /All 3 local worker slot\(s\)/,
+  )
+  rmSync(recovered.lockPath + '.reclaim', { force: true })
+  const recovered2 = acquirePoolSlot(poolFile, { lockDir, pid: 107, isAlive: (p) => alive.has(p) || p === 107 })
+  assert.equal(recovered2.slot, l1.slot)
+
+  // Symlinked lockDir is rejected; single-slot (--count 1) JSON object is accepted by loadSlotPool.
+  const singleFile = join(dir, 'single.json')
+  writeFileSync(singleFile, JSON.stringify(pool.slots[0], null, 2), { mode: 0o600 })
+  assert.equal(loadSlotPool(singleFile).length, 1)
+  const symlinkLockDir = join(dir, 'locks-link')
+  symlinkSync(lockDir, symlinkLockDir)
+  assert.throws(() => acquirePoolSlot(singleFile, { lockDir: symlinkLockDir }), /real directory/)
+
+  l3.release()
+  l4.release()
+  recovered2.release()
+})
+
+test('worker releases leased pool slot immediately if post-acquire startup fails', async (t) => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const slots = fleetSlots(db, repo)
+  const single = slots.enroll({ name: 'win-only', roles: ['build', 'windows'], device: 'n-win', withToken: false })
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-worker-fail-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const poolFile = join(dir, 'single.json')
+  writeFileSync(poolFile, JSON.stringify(single, null, 2), { mode: 0o600 })
+
+  await assert.rejects(
+    worker({
+      url: 'http://127.0.0.1:4388/worker',
+      slotPool: poolFile,
+      tokenFile: join(dir, 'missing-token'),
+    }),
+    /ENOENT/,
+  )
+  // The slot must NOT remain leaked after failed startup.
+  const leased = acquirePoolSlot(poolFile)
+  assert.equal(leased.slot, single.slot)
+  leased.release()
+})
+
+test('concurrent bakery worker CLI processes auto-lease distinct slots from one --slot-pool file', async (t) => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const slots = fleetSlots(db, repo)
+  const pool = slots.enrollMany({ name: 'mac-pool', count: 2, roles: ['build', 'macos', 'review'] })
+  const config = makeConfig()
+  const seen: string[] = []
+  const server = await host(repo, {
+    port: 0,
+    bind: 'loopback',
+    db,
+    config,
+    run: async (action, args, slot) => {
+      seen.push(action + ':' + slot)
+      return { action, slot, requestId: args.requestId }
+    },
+  })
+  t.after(() => server.close())
+
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-mcp-pool-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const poolFile = join(dir, 'slots.json')
+  writeFileSync(poolFile, JSON.stringify(pool, null, 2), { mode: 0o600 })
+
+  const clientA = new Client({ name: 'worker-a', version: '1' })
+  const clientB = new Client({ name: 'worker-b', version: '1' })
+  const env = { ...process.env }
+  delete env.BAKERY_WORKER_SLOT
+  delete env.BAKERY_WORKER_TOKEN
+  delete env.BAKERY_WORKER_POOL
+
+  await Promise.all([
+    clientA.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [cli, 'worker', '--url', server.addresses[0], '--slot-pool', poolFile],
+        env,
+      }),
+    ),
+    clientB.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [cli, 'worker', '--url', server.addresses[0], '--slot-pool', poolFile],
+        env,
+      }),
+    ),
+  ])
+
+  const [resA, resB] = await Promise.all([
+    clientA.callTool({ name: 'bakery_work', arguments: { requestId: uuid1 } }),
+    clientB.callTool({ name: 'bakery_work', arguments: { requestId: uuid2 } }),
+  ])
+  assert.equal(resA.isError, false)
+  assert.equal(resB.isError, false)
+  const slotA = JSON.parse((resA.content as { type: string; text: string }[])[0].text).slot
+  const slotB = JSON.parse((resB.content as { type: string; text: string }[])[0].text).slot
+  assert.notEqual(slotA, slotB)
+  assert.equal(new Set([slotA, slotB]).size, 2)
+  assert.equal(seen.length, 2)
+
+  // Closing clientA releases its local lock so a third worker can lease the freed slot.
+  await clientA.close()
+  const clientC = new Client({ name: 'worker-c', version: '1' })
+  t.after(() => Promise.all([clientB.close(), clientC.close()]))
+  await clientC.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [cli, 'worker', '--url', server.addresses[0], '--slot-pool', poolFile],
+      env,
+    }),
+  )
+  const resC = await clientC.callTool({ name: 'bakery_work', arguments: { requestId: uuid3 } })
+  assert.equal(resC.isError, false)
+  const slotC = JSON.parse((resC.content as { type: string; text: string }[])[0].text).slot
+  assert.equal(slotC, slotA)
 })

@@ -80,7 +80,9 @@ Confirm `bakery_swarm` returns a fresh board with local coordinator authority. U
 
 One coordinator host runs `bakery host OWNER/REPO` and owns the coordination ledger and single integration writer (`bakery integrate`). Remote workers run `bakery worker` as a lightweight stdio MCP client that never opens SQLite, local keyrings or the GitHub App private key.
 
-Enroll each worker slot on the coordinator with `bakery slot enroll OWNER/REPO NAME --cap <role>...`:
+Enroll one or multiple worker slots per machine on the coordinator with `bakery slot enroll OWNER/REPO NAME --cap <role>... [--count N]`:
+
+- **Saturating each machine (`--count N` + `--slot-pool`)**: enroll multiple slots per host (at least 2 per OS gate so a machine never deadlocks on self-review) and write the JSON output outside checkouts with `0600` permissions (for example `(umask 077 && bakery slot enroll ... --count 4 > ~/.bakery/pool.json)`). Launch concurrent agents on that machine with `bakery worker --slot-pool <file>` (or `BAKERY_WORKER_POOL`); each process atomically leases a distinct unused slot via local lockfiles (override the lock directory with `BAKERY_WORKER_LOCK_DIR` when the pool file lives in a read-only secret directory) and releases its local lease on exit without bypassing coordinator stop/reconciliation rules. Keep each concurrent worker on the same machine in its own `git worktree` and serialize exclusive devices.
 
 - **Persistent Tailscale peers** (for example Windows or an extra Mac): bind to `--device <Tailscale Node.StableID>` (with or without a per-slot bearer token) and connect to `http://<tailscale-ip>:4388/worker`.
 - **Ephemeral, stop-resume or disk-forked cloud VMs** (for example Linux sandbox VMs): enroll a per-slot bearer token without a static device ID. Connect through a coordinator-initiated SSH reverse tunnel (`ssh -R 127.0.0.1:4388:127.0.0.1:4388 <vm>` with `--url http://127.0.0.1:4388/worker`), an operator TLS proxy / Tailscale Serve (`--public-host <hostname>` and `--url https://<hostname>/worker`), or ephemeral Tailscale (`http://<tailscale-ip>:4388/worker`). Plain HTTP to non-loopback, non-Tailscale hosts is rejected.
