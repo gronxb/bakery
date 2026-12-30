@@ -67,7 +67,7 @@ writeFileSync(
       private: true,
       bin: { bakery: 'cli/main.js' },
       engines: manifest.engines,
-      os: ['darwin', 'win32'],
+      os: ['darwin', 'win32', 'linux'],
       cpu: ['arm64', 'x64'],
       dependencies: Object.fromEntries(deps.map((name) => [name, manifest.dependencies[name]])),
     },
