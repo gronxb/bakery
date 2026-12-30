@@ -16,7 +16,18 @@ Use this as the GitHub work source for the installed `swarm` skill. Keep its fou
 - Give each PR inspection to one worker per repository, PR number, head SHA and target SHA. Check the target returned by `bakery_gate`, including stacked branches. A CI failure can be a policy gate. Inspect the evidence and never infer a product failure or a pass from a label. Skip repeated inspections already assigned by this lead.
 - Partition by scope. For an explicitly requested race, choose first pass, rank all or best-of before launch. Race only isolated, read-only attempts under one lead. Keep one writer per issue and exclusive resource.
 
-## One lead, registered workers
+## Direct-to-main batched fleet (PR-free mode)
+
+Use this workflow when workers connect via `bakery worker` (local Mac mini, Tailscale Windows/MacBook Air, or ephemeral cloud Linux VMs) to a coordinator running `bakery host` and `bakery integrate --watch`.
+
+1. **Before dispatching**: Check `bakery_next` (or `bakery status OWNER/REPO` on the coordinator) for `direct.batches`, `direct.staleChecks`, `direct.metrics.bottleneck`, and `direct.slots`. If issues lack a ```` ```bakery ``` ```` scope block or `bakery:ready`, run `bakery-triage` first.
+2. **Unified worker pull loop (`bakery_work`)**: Every worker calls `bakery_work({ requestId })` with a fresh UUID (reusing the same UUID on retry after a lost response). The coordinator applies finish-first scheduling automatically:
+   - **Priority 1 — Verification (`next: "verify"`)**: Returns `check` (`gate`, `fence`, `head`) and `candidate` (`ref: "refs/heads/bakery/check/<head>"`, `parent`, `head`, `issues`, `scope`, `core`). Fetch `ref`, check out exact `head` SHA read-only, run the assigned gate (`review`, `linux`, `macos`, or `windows`), stop work, and call `bakery_candidate_report({ fence, head, verdict: "pass" | "blocked" | "released", count, evidence, stopped: true })`. A `pass` requires `count > 0`. Never verify your own batch. If HTTP 409 returns `stale_assignment`, stop immediately and release with `verdict: "released"`.
+   - **Priority 2 — Implementation (`next: "implement"`)**: Returns `issue`, `claim` (`fence`, `revision`, `scope`), and `base`. Create one linear commit strictly inside `claim.scope.paths` on `base`, push the commit SHA to an input ref on the configured remote (never `main`), stop editing, and call `bakery_candidate_submit({ number, revision, fence, base, head, stopped: true })`. No PR is needed. Renew before expiry with `bakery_renew`, or release a stopped/lost claim with `bakery_release` / `bakery_recover({ requestId, kind: "issue", stopped: true })`.
+   - **Priority 3 — Wait (`next: "wait"`)**: Either capacity/WIP backpressure is full or no matching work exists. Wait for a queue change instead of spinning or starting duplicate work.
+3. **Single merge writer & recovery**: Only the coordinator's `bakery integrate --watch` batches normal changes (up to 3), isolates `core` changes alone, stacks speculative batches, runs automatic parallel bisection on failure, and advances `main` with `--force-with-lease` (`0` merge commits). Never push `main` from a worker. If an ephemeral VM is stopped or destroyed while holding work, confirm stop on the coordinator and run `bakery slot revoke OWNER/REPO SLOT --release-stopped` (or `bakery candidate withdraw OWNER/REPO CANDIDATE_ID --stopped` if a destroyed builder's candidate later becomes blocked).
+
+## One lead, registered workers (PR mode)
 
 Use this loop when the user has authorized execution and the workers have individual `bakery agent NAME` configurations on the same coordinator. The manual claim flow below is an alternative. Never apply both to the same assignment.
 
