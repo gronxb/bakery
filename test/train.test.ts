@@ -525,4 +525,85 @@ test('multi-run policy CI gate on the same head classifies checks passed without
   const withPriorTrainFailure = await runGate({ mainConclusion: 'success', trainFailure: true })
   assert.equal(withPriorTrainFailure.checksClassification, 'failed')
   assert.equal(withPriorTrainFailure.next, 'verify_full_ci_after_train_failure')
+
+  // Real GitHub behavior (#1653 live): GraphQL statusCheckRollup deduplicates same-named CI gate to 1 node (fast),
+  // while REST /check-runs?filter=latest returns BOTH fast (101) and full (102). REST annotations verify 102 cleanly,
+  // and fail closed if app !== github-actions or annotation is missing/unmatched.
+  const runDeduplicatedGate = async (opts: { appSlug: string; annotation: string | null }) => {
+    const query = async () => ({
+      pullRequest: {
+        commits: {
+          nodes: [
+            {
+              commit: {
+                oid: 'ad4908a194',
+                statusCheckRollup: {
+                  contexts: {
+                    pageInfo: { hasPreviousPage: false },
+                    nodes: [...fullJobs, fastGate],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+    })
+    const get = async (path: string) => {
+      if (path.endsWith('bake-native')) return { default_branch: 'main' }
+      if (path.includes('/branches/main')) return { commit: { sha: 'aa61ba799' } }
+      if (path.includes('/reviews?')) return []
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/check-runs/102/annotations')) {
+        return opts.annotation ? [{ message: opts.annotation }] : []
+      }
+      if (path.includes('/check-runs')) {
+        if (path.includes('/ad4908a194/')) {
+          const check_runs = [
+            ...fullJobs.map((j) => ({ id: j.databaseId, name: j.name, conclusion: 'success', html_url: '' })),
+            { id: 101, name: 'CI gate', conclusion: 'failure', app: { slug: 'github-actions' }, html_url: '' },
+            { id: 102, name: 'CI gate', conclusion: 'failure', app: { slug: opts.appSlug }, html_url: '' },
+          ]
+          return { total_count: check_runs.length, check_runs }
+        }
+        return { total_count: 1, check_runs: [{ id: 1, name: 'rust', conclusion: 'success', html_url: '' }] }
+      }
+      return {
+        number: 1653,
+        state: 'open',
+        draft: false,
+        merged: false,
+        head: { sha: 'ad4908a194', ref: 'fix/1652-gpui-flex' },
+        base: { ref: 'main', sha: 'aa61ba799' },
+        mergeable: true,
+        labels: [{ name: 'queue: repair' }],
+        user: { login: 'author' },
+      }
+    }
+    return inspect(get, 'gronxb/bake-native', 1653, query)
+  }
+
+  const verifiedDedup = await runDeduplicatedGate({
+    appSlug: 'github-actions',
+    annotation: 'CI gate: every Linux job passed, only a train merges.',
+  })
+  assert.equal(verifiedDedup.train?.fast, 'passed')
+  assert.equal(verifiedDedup.train?.scope, 'full')
+  assert.equal(verifiedDedup.train?.policyGateCount, 2)
+  assert.equal(verifiedDedup.checksClassification, 'checks_passed_awaiting_integration_policy')
+  assert.equal(verifiedDedup.next, 'request_independent_queue_approval')
+
+  const badAppDedup = await runDeduplicatedGate({
+    appSlug: 'other-bot',
+    annotation: 'CI gate: every Linux job passed, only a train merges.',
+  })
+  assert.equal(badAppDedup.train?.fast, 'unknown')
+  assert.equal(badAppDedup.next, 'check_ci_evidence')
+
+  const missingNoteDedup = await runDeduplicatedGate({
+    appSlug: 'github-actions',
+    annotation: null,
+  })
+  assert.equal(missingNoteDedup.train?.fast, 'unknown')
+  assert.equal(missingNoteDedup.next, 'check_ci_evidence')
 })

@@ -1,7 +1,14 @@
 import { profile } from './triage.ts'
-import { bakeNative, checkFields, trainAction, trainSignal, type Signal } from './bakeNative.ts'
+import {
+  bakeNative,
+  checkFields,
+  policyGateMessageKind,
+  trainAction,
+  trainSignal,
+  type Signal,
+} from './bakeNative.ts'
 type Get = (path: string) => Promise<any>
-type Check = { name: string; conclusion: string | null; html_url: string; id: number }
+type Check = { name: string; conclusion: string | null; html_url: string; id: number; app?: { slug?: string } }
 type Pull = {
   number: number
   title: string
@@ -23,14 +30,20 @@ export async function checks(get: Get, root: string, sha: string) {
     get(path + '/check-runs?filter=latest&per_page=100'),
     get(path + '/status?per_page=100'),
   ])
-  const items: { kind: 'check_run' | 'status'; name: string; result: string; url: string; id: number }[] = (
-    runs.check_runs as Check[]
-  ).map((c) => ({
+  const items: {
+    kind: 'check_run' | 'status'
+    name: string
+    result: string
+    url: string
+    id: number
+    app?: string
+  }[] = (runs.check_runs as Check[]).map((c) => ({
     kind: 'check_run',
     name: c.name,
     result: c.conclusion || 'pending',
     url: c.html_url,
     id: c.id,
+    ...(c.app?.slug ? { app: c.app.slug } : {}),
   }))
   for (const s of statuses.statuses)
     items.push({ kind: 'status', name: s.context, result: s.state, url: s.target_url, id: s.id })
@@ -348,30 +361,53 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
     const gates = head.problems.filter(
       (c) => c.kind === 'check_run' && c.name === 'CI gate' && c.result === 'failure',
     )
-    const verifiedGateIds = new Set(
-      (train.policyGateRuns ?? [])
-        .map((r) => r.checkRunId)
-        .filter((id): id is number => typeof id === 'number'),
-    )
+    const verifiedGates = new Map<number, 'fast' | 'full'>()
+    const verifiedRuns = [...(train.policyGateRuns ?? [])]
+    for (const run of verifiedRuns) {
+      if (typeof run.checkRunId === 'number') verifiedGates.set(run.checkRunId, run.kind)
+    }
+    // GitHub GraphQL statusCheckRollup deduplicates same-named check runs across workflow suites
+    // (e.g. fast PR run + full CI run on the same head). Verify every additional REST CI gate
+    // check run directly via its GitHub Actions app slug and /check-runs/{id}/annotations.
+    const extraGates = gates.filter((g) => typeof g.id === 'number' && !verifiedGates.has(g.id))
+    if (extraGates.length) {
+      await Promise.all(
+        extraGates.map(async (g) => {
+          if (g.app !== 'github-actions') return
+          try {
+            const notes = await get(root + '/check-runs/' + g.id + '/annotations?per_page=50')
+            if (!Array.isArray(notes) || notes.length >= 50) return
+            const kind = policyGateMessageKind(
+              notes.map((n: { message?: unknown }) => (typeof n?.message === 'string' ? n.message : '')),
+            )
+            if (kind) {
+              verifiedGates.set(g.id, kind)
+              verifiedRuns.push({ kind, checkRunId: g.id, workflowRunId: null, workflow: null })
+            }
+          } catch {
+            // Fail closed if annotations cannot be read.
+          }
+        }),
+      )
+    }
     const restGateIds = new Set(gates.map((g) => g.id).filter((id): id is number => typeof id === 'number'))
     const idsMatch =
-      verifiedGateIds.size === (train.policyGateCount ?? 0) &&
-      verifiedGateIds.size === gates.length &&
-      restGateIds.size === verifiedGateIds.size &&
-      gates.every((g) => typeof g.id === 'number' && verifiedGateIds.has(g.id))
+      gates.length >= 1 &&
+      restGateIds.size === gates.length &&
+      gates.every((g) => typeof g.id === 'number' && verifiedGates.has(g.id))
     const nonGateProblem = head.problems.some(
       (c) => !gates.includes(c) && !(c.name === 'merge-keeper/train' && train.previousFailure),
     )
-    if (
-      !confirmed ||
-      head.state !== 'failed' ||
-      gates.length < 1 ||
-      gates.length !== (train.policyGateCount ?? 0) ||
-      !idsMatch ||
-      review === 'unknown' ||
-      nonGateProblem
-    ) {
+    if (!confirmed || head.state !== 'failed' || !idsMatch || review === 'unknown' || nonGateProblem) {
       train = { ...train, fast: 'unknown', scope: 'unknown' }
+    } else {
+      const hasFull = gates.some((g) => verifiedGates.get(g.id) === 'full')
+      train = {
+        ...train,
+        scope: hasFull ? 'full' : 'fast',
+        policyGateCount: gates.length,
+        policyGateRuns: verifiedRuns.filter((r) => typeof r.checkRunId === 'number' && restGateIds.has(r.checkRunId)),
+      }
     }
   }
   const [now, branchNow] = await Promise.all([get(path), branchTip(get, root, meta.default_branch)])

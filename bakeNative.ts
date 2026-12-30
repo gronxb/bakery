@@ -29,15 +29,18 @@ export type PolicyGateRun = {
   workflow: string | null
 }
 
-function policyGateKind(c: Context): 'fast' | 'full' | null {
-  if (c.name !== 'CI gate' || c.conclusion !== 'FAILURE' || c.checkSuite?.app?.slug !== 'github-actions')
-    return null
-  const messages = c.annotations?.nodes?.map((a) => a.message) ?? []
+export function policyGateMessageKind(messages: readonly string[]): 'fast' | 'full' | null {
   if (!messages.length) return null
   const hasFull = messages.some((m) => fullGateRe.test(m))
   const hasFast = messages.some((m) => fastGateRe.test(m))
   if (!hasFull && !hasFast) return null
   return hasFull ? 'full' : 'fast'
+}
+
+function policyGateKind(c: Context): 'fast' | 'full' | null {
+  if (c.name !== 'CI gate' || c.conclusion !== 'FAILURE' || c.checkSuite?.app?.slug !== 'github-actions')
+    return null
+  return policyGateMessageKind(c.annotations?.nodes?.map((a) => a.message) ?? [])
 }
 
 export function trainSignal(contexts: Context[], complete: boolean, source: string | null) {

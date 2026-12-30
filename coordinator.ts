@@ -1123,17 +1123,19 @@ export function dashboard(
     }
   }
 
-  // Speculative batches chained linearly from current main tip are NOT stale to main.
+  // Speculative and parallel-bisect batches chained from current main tip are NOT stale to main.
   const chainedBatches = new Set<string>()
   if (direct) {
-    let tip = delivery.main.sha
-    const remaining = [...direct.batches]
-    for (;;) {
-      const idx = remaining.findIndex((b) => !b.blockReason && b.parent === tip)
-      if (idx < 0) break
-      const [hit] = remaining.splice(idx, 1)
-      chainedBatches.add(hit.id)
-      tip = hit.head
+    const tips = new Set([delivery.main.sha])
+    let progressed = true
+    while (progressed) {
+      progressed = false
+      for (const b of direct.batches) {
+        if (chainedBatches.has(b.id) || b.blockReason || !tips.has(b.parent)) continue
+        chainedBatches.add(b.id)
+        tips.add(b.head)
+        progressed = true
+      }
     }
   }
 
