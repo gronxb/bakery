@@ -12,7 +12,7 @@ export function defaultWakeFile() {
   return join(dataDir, 'wake', 'signal')
 }
 
-function readWakeToken(wakeFile: string): string {
+export function readWakeToken(wakeFile = defaultWakeFile()): string {
   try {
     return readFileSync(wakeFile, 'utf8').trim()
   } catch {
@@ -33,13 +33,16 @@ export function wakeCoordinator(wakeFile = defaultWakeFile()) {
 
 // Event-driven wakeup: resolves true within milliseconds when a coordination event fires (same process or cross-process),
 // or false on timeout / abort. Compares signal token to ignore delayed FSEvents from prior writes. Zero busy-polling.
+// Passing sinceToken captured before a slow step eliminates any lost-wakeup window between step start and wait start.
 export function waitForWake(
   timeoutMs: number,
   signal?: AbortSignal,
   wakeFile = defaultWakeFile(),
+  sinceToken?: string,
 ): Promise<boolean> {
   if (timeoutMs <= 0 || signal?.aborted) return Promise.resolve(false)
   const initialToken = readWakeToken(wakeFile)
+  if (sinceToken !== undefined && initialToken !== sinceToken) return Promise.resolve(true)
   return new Promise<boolean>((resolve) => {
     let settled = false
     let watcher: FSWatcher | null = null

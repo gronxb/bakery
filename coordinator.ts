@@ -255,6 +255,13 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       runtime: runtimeStatus(),
     }
   }
+  if (action === 'reconcile_request') {
+    if (!configured) throw Error('Connect to the designated coordinator.')
+    const actor = slot ?? process.env.BAKERY_AGENT
+    if (!actor) throw Error('Worker slot required.')
+    const { candidates } = await import('./candidates.ts')
+    return candidates(db, repo).inspectRequest(actor, args.requestId)
+  }
   let local: ReturnType<typeof coordinator> = null
   async function readDirectSnapshot() {
     const { candidates } = await import('./candidates.ts')
@@ -495,16 +502,18 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     }
     const runWithWait = async (step: () => Promise<unknown>) => {
       const waitSec = typeof args.waitSeconds === 'number' && args.waitSeconds > 0 ? Math.min(args.waitSeconds, 25) : 0
+      const { readWakeToken, waitForWake } = await import('./telemetry.ts')
+      let tokenBefore = waitSec ? readWakeToken(args.wakeFile) : ''
       let res = await step()
       if (!waitSec || !res || typeof res !== 'object' || (res as { next?: unknown }).next !== 'wait') return res
-      const { waitForWake } = await import('./telemetry.ts')
       const started = Date.now()
       const deadline = started + waitSec * 1000
       while (!args.signal?.aborted) {
         const remaining = deadline - Date.now()
         if (remaining <= 0) break
-        const woken = await waitForWake(remaining, args.signal, args.wakeFile)
+        const woken = await waitForWake(remaining, args.signal, args.wakeFile, tokenBefore)
         if (!woken || args.signal?.aborted) break
+        tokenBefore = readWakeToken(args.wakeFile)
         res = await step()
         if (!res || typeof res !== 'object' || (res as { next?: unknown }).next !== 'wait') return res
       }
@@ -831,6 +840,15 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       if (board.stale === true || board.truncated || !board.team) throw Error('Refresh before taking work.')
       const current = local.list().find((r) => r.owner === agent)
       const mainBroken = board.main.state === 'failed' || board.main.state === 'cancelled'
+      if (!current && board.main.state === 'action_required') {
+        return {
+          next: 'wait',
+          reason:
+            'Main CI workflow requires maintainer approval (action_required) on ' +
+            board.main.sha.slice(0, 7) +
+            '.',
+        }
+      }
       if (!current && args.repairOnly && !mainBroken) {
         return { next: 'wait', reason: 'Merge queue saturated.' }
       }
@@ -877,7 +895,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             owner: agent,
             requestId: args.requestId,
           })
-          return { ...implementationStep(readOnly && !directLanding), issue, claim, base: board.main.sha }
+          return { ...implementationStep(readOnly && !directLanding), repo, issue, claim, base: board.main.sha }
         } catch (error) {
           if (error.message === capacityFull) return { next: 'wait', reason: capacityFull }
           if (current || !local.list().some((c) => c.number === issue.number && c.owner !== agent))

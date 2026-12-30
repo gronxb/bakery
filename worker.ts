@@ -1,6 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs'
+import {
+  chmodSync,
+  closeSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
 import { isIPv4 } from 'node:net'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
@@ -40,6 +52,7 @@ export const workerActions = {
     evidence: z.string().trim().min(1).max(4000),
     stopped,
   }),
+  reconcile_request: z.strictObject({ requestId }),
 } as const
 
 export type WorkerAction = keyof typeof workerActions
@@ -114,6 +127,7 @@ export const workerActionDescriptions: Record<WorkerAction, string> = {
   candidate_take: 'Reserve one independent exact-commit verification check. Returns candidate ref, parent, head, issue number and scope.',
   candidate_recover: 'Release a lost candidate verification check by its original requestId after confirming stop.',
   candidate_report: 'Report verification evidence for the exact tested candidate SHA after stopping. Pass requires count > 0.',
+  reconcile_request: 'Read-only status check for one of this slot’s own requestIds (never exposes tokens or fences). Used on reconnect to resume active work or confirm an already-accepted report without re-running checks.',
 }
 
 const poolEntrySchema = z.object({
@@ -395,6 +409,475 @@ export async function postWorkerAction(
   }
 }
 
+const workerJournalSchema = z.strictObject({
+  version: z.literal(1),
+  slot: z.string().regex(slotPattern),
+  endpoint: z.string().min(1),
+  action: z.enum(['work', 'take', 'candidate_take']),
+  requestId,
+  repo: z.string().min(1).optional(),
+  gates: z.array(gateChoice).min(1).max(4).optional(),
+  state: z.enum(['taking', 'active']),
+  kind: z.enum(['verify', 'issue']).optional(),
+  gate: gateChoice.optional(),
+  head: head.optional(),
+  parent: head.optional(),
+  number: number.optional(),
+  expires: z.number().int().positive().optional(),
+  savedAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+})
+
+export type WorkerJournalEntry = z.infer<typeof workerJournalSchema>
+
+export type WorkerJournal = {
+  path: string
+  read: () =>
+    | { ok: true; entry: WorkerJournalEntry | null }
+    | { ok: false; reason: 'corrupt_journal' | 'slot_mismatch' }
+  save: (entry: WorkerJournalEntry) => void
+  clear: () => void
+}
+
+export function defaultWorkerStateDir(poolFile?: string, env: NodeJS.ProcessEnv = process.env) {
+  if (env.BAKERY_WORKER_STATE_DIR?.trim()) return resolve(env.BAKERY_WORKER_STATE_DIR.trim())
+  if (poolFile) return join(dirname(resolve(poolFile)), '.bakery-worker-state')
+  return join(homedir(), '.bakery', 'worker-state')
+}
+
+// Per-slot local recovery journal. Persists ONLY non-secret requestId/slot/repo/gate/head metadata
+// (never tokens or fences) atomically before taking work so a disconnected slot recovers only its
+// own active assignment without manual coordinator lookup or affecting sibling slots.
+export function workerJournal(
+  slot: string,
+  endpoint: string,
+  options?: { stateDir?: string; poolFile?: string; env?: NodeJS.ProcessEnv },
+): WorkerJournal {
+  if (!slotPattern.test(slot)) throw Error('Invalid worker slot.')
+  const stateDir = options?.stateDir ?? defaultWorkerStateDir(options?.poolFile, options?.env)
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+  if (!lstatSync(stateDir).isDirectory()) throw Error('Worker state directory must be a real directory.')
+  const path = join(stateDir, createHash('sha256').update(slot, 'utf8').digest('hex').slice(0, 24) + '.json')
+
+  function read(): ReturnType<WorkerJournal['read']> {
+    let info
+    try {
+      info = lstatSync(path)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { ok: true, entry: null }
+      return { ok: false, reason: 'corrupt_journal' }
+    }
+    if (!info.isFile()) return { ok: false, reason: 'corrupt_journal' }
+    try {
+      const parsed = workerJournalSchema.parse(JSON.parse(readFileSync(path, 'utf8')))
+      if (parsed.slot !== slot || parsed.endpoint !== endpoint) return { ok: false, reason: 'slot_mismatch' }
+      return { ok: true, entry: parsed }
+    } catch {
+      return { ok: false, reason: 'corrupt_journal' }
+    }
+  }
+
+  function save(entry: WorkerJournalEntry) {
+    // Strictly whitelist non-secret fields via schema parse; never persist tokens or fences.
+    const safe = workerJournalSchema.parse({
+      version: 1,
+      slot,
+      endpoint,
+      action: entry.action,
+      requestId: entry.requestId,
+      ...(entry.repo ? { repo: entry.repo } : {}),
+      ...(entry.gates?.length ? { gates: entry.gates } : {}),
+      state: entry.state,
+      ...(entry.kind ? { kind: entry.kind } : {}),
+      ...(entry.gate ? { gate: entry.gate } : {}),
+      ...(entry.head ? { head: entry.head } : {}),
+      ...(entry.parent ? { parent: entry.parent } : {}),
+      ...(typeof entry.number === 'number' ? { number: entry.number } : {}),
+      ...(typeof entry.expires === 'number' ? { expires: entry.expires } : {}),
+      savedAt: entry.savedAt,
+      updatedAt: entry.updatedAt,
+    })
+    const tmp = `${path}.tmp.${process.pid}.${randomUUID()}`
+    try {
+      writeFileSync(tmp, JSON.stringify(safe, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+      try {
+        chmodSync(tmp, 0o600)
+      } catch {
+        // Windows NTFS ignores POSIX chmod; file stays user-profile scoped.
+      }
+      renameSync(tmp, path)
+    } catch (error) {
+      try {
+        unlinkSync(tmp)
+      } catch {
+        // Best-effort cleanup of temp journal file on write/rename error.
+      }
+      throw error
+    }
+  }
+
+  function clear() {
+    try {
+      const info = lstatSync(path)
+      if (info.isFile()) unlinkSync(path)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+    }
+  }
+
+  return { path, read, save, clear }
+}
+
+type ReconcilePayload = {
+  status: 'active' | 'completed' | 'expired' | 'superseded' | 'slot_mismatch' | 'not_found'
+  kind?: 'verify' | 'issue'
+  repo?: string
+  requestId?: string
+  gate?: 'review' | 'linux' | 'macos' | 'windows'
+  head?: string
+  currentHead?: string | null
+  parent?: string | null
+  issues?: number[]
+  number?: number
+  outcome?: string
+  count?: number
+  batchState?: string
+  candidateId?: string
+  candidateState?: string
+  expires?: number
+  hasOtherActive?: boolean
+}
+
+function tryJson(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text)
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+  } catch {
+    return null
+  }
+}
+
+function failClosed(code: string, message: string, extra: Record<string, unknown> = {}) {
+  return {
+    isError: true,
+    text: JSON.stringify({
+      code,
+      next: 'stop_and_reconcile',
+      ...extra,
+      error: message,
+    }),
+  }
+}
+
+function updateJournalFromTakeResponse(
+  journal: WorkerJournal,
+  base: WorkerJournalEntry,
+  data: Record<string, unknown> | null,
+  now: number,
+) {
+  if (!data) {
+    journal.save({ ...base, state: 'active', updatedAt: now })
+    return
+  }
+  if (data.next === 'wait') {
+    journal.clear()
+    return
+  }
+  const repo = typeof data.repo === 'string' && data.repo ? data.repo : base.repo
+  const check = data.check && typeof data.check === 'object' ? (data.check as Record<string, unknown>) : null
+  const candidate =
+    data.candidate && typeof data.candidate === 'object' ? (data.candidate as Record<string, unknown>) : null
+  if (data.next === 'verify' && check && typeof check.head === 'string') {
+    const gate =
+      check.gate === 'review' || check.gate === 'linux' || check.gate === 'macos' || check.gate === 'windows'
+        ? check.gate
+        : base.gate
+    journal.save({
+      ...base,
+      state: 'active',
+      kind: 'verify',
+      ...(repo ? { repo } : {}),
+      ...(gate ? { gate } : {}),
+      head: check.head,
+      ...(typeof candidate?.parent === 'string' ? { parent: candidate.parent } : {}),
+      ...(typeof check.expires === 'number' ? { expires: check.expires } : {}),
+      updatedAt: now,
+    })
+    return
+  }
+  const claim = data.claim && typeof data.claim === 'object' ? (data.claim as Record<string, unknown>) : null
+  if (claim && typeof claim.number === 'number') {
+    const issue = data.issue && typeof data.issue === 'object' ? (data.issue as Record<string, unknown>) : null
+    const issueRepo = typeof issue?.repo === 'string' && issue.repo ? issue.repo : repo
+    journal.save({
+      ...base,
+      state: 'active',
+      kind: 'issue',
+      ...(issueRepo ? { repo: issueRepo } : {}),
+      number: claim.number,
+      ...(typeof claim.expires === 'number' ? { expires: claim.expires } : {}),
+      updatedAt: now,
+    })
+    return
+  }
+  // Custom test doubles or unknown OK shapes: clear non-assignment responses only if explicitly wait,
+  // otherwise keep no stale entry if neither verify nor claim metadata exists.
+  journal.clear()
+}
+
+export async function executeWorkerTool(options: {
+  slot: string
+  endpoint: string
+  token?: string
+  repo?: string
+  action: WorkerAction
+  args: Record<string, unknown>
+  journal: WorkerJournal
+  send: typeof fetch
+  retryDelaysMs?: readonly number[]
+  now?: () => number
+}): Promise<{ isError: boolean; text: string }> {
+  const { slot, endpoint, token, repo, action, args, journal, send, retryDelaysMs } = options
+  const now = options.now ?? Date.now
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (token) headers.Authorization = 'Bearer ' + token
+
+  const callCoordinator = (act: WorkerAction, actArgs: Record<string, unknown>) => {
+    const waitSec = typeof actArgs.waitSeconds === 'number' ? actArgs.waitSeconds : 0
+    return postWorkerAction(send, endpoint, headers, JSON.stringify({ slot, action: act, args: actArgs }), {
+      retryDelaysMs,
+      timeoutMs: 120000 + waitSec * 1000,
+    })
+  }
+
+  if (action === 'work' || action === 'candidate_take' || action === 'take') {
+    const loaded = journal.read()
+    if (!loaded.ok) {
+      return failClosed(
+        'reason' in loaded ? loaded.reason : 'corrupt_journal',
+        'Local worker journal is corrupted or belongs to another slot. Stop work and reconcile before taking new work.',
+      )
+    }
+    if (loaded.entry) {
+      const prior = loaded.entry
+      const recRes = await callCoordinator('reconcile_request', { requestId: prior.requestId })
+      if (!recRes.ok) {
+        if (recRes.status === 403) return { isError: true, text: recRes.text }
+        return failClosed(
+          'reconcile_unavailable',
+          'Could not verify saved requestId with coordinator. Retry with the same slot before taking new work.',
+          { requestId: prior.requestId },
+        )
+      }
+      const rec = tryJson(recRes.text) as ReconcilePayload | null
+      if (!rec || typeof rec.status !== 'string') {
+        return failClosed(
+          'reconcile_invalid',
+          'Malformed reconciliation response from coordinator. Stop and reconcile before taking new work.',
+          { requestId: prior.requestId },
+        )
+      }
+      if (rec.status === 'slot_mismatch') {
+        return failClosed(
+          'slot_mismatch',
+          'Saved requestId belongs to a different worker slot. Stop work and refuse new take.',
+          { requestId: prior.requestId },
+        )
+      }
+      if (rec.status === 'expired' || rec.status === 'superseded') {
+        return failClosed(
+          rec.status === 'expired' ? 'assignment_expired' : 'sha_mismatch',
+          rec.status === 'expired'
+            ? 'Prior assignment expired. Confirm stop and recover with the saved requestId before taking new work.'
+            : 'Prior assignment head was superseded or invalidated. Confirm stop and recover before taking new work.',
+          {
+            requestId: prior.requestId,
+            ...(rec.repo ? { repo: rec.repo } : {}),
+            ...(prior.head ? { expectedHead: prior.head } : {}),
+            ...(rec.head ? { head: rec.head } : {}),
+            ...(rec.currentHead ? { currentHead: rec.currentHead } : {}),
+            ...(rec.gate ? { gate: rec.gate } : {}),
+            ...(typeof rec.number === 'number' ? { number: rec.number } : {}),
+          },
+        )
+      }
+      if (rec.status === 'completed') {
+        journal.clear()
+        return {
+          isError: false,
+          text: JSON.stringify({
+            next: 'already_reported',
+            recovered: true,
+            requestId: prior.requestId,
+            ...(rec.repo ? { repo: rec.repo } : {}),
+            kind: rec.kind,
+            outcome: rec.outcome,
+            ...(rec.gate ? { gate: rec.gate } : {}),
+            ...(rec.head ? { head: rec.head } : {}),
+            ...(typeof rec.number === 'number' ? { number: rec.number } : {}),
+            ...(typeof rec.count === 'number' ? { count: rec.count } : {}),
+            ...(rec.batchState ? { batchState: rec.batchState } : {}),
+            ...(rec.candidateId ? { candidateId: rec.candidateId } : {}),
+            ...(rec.candidateState ? { candidateState: rec.candidateState } : {}),
+            message: 'Prior report was already accepted by the coordinator. Do not re-run work.',
+          }),
+        }
+      }
+      if (rec.status === 'active') {
+        if (prior.head && rec.head && prior.head !== rec.head) {
+          return failClosed(
+            'sha_mismatch',
+            'Saved candidate SHA does not match coordinator active assignment. Stop work and reconcile.',
+            { requestId: prior.requestId, expectedHead: prior.head, head: rec.head },
+          )
+        }
+        if (typeof prior.number === 'number' && typeof rec.number === 'number' && prior.number !== rec.number) {
+          return failClosed(
+            'issue_mismatch',
+            'Saved issue number does not match coordinator active assignment. Stop work and reconcile.',
+            { requestId: prior.requestId, expectedNumber: prior.number, number: rec.number },
+          )
+        }
+        if (prior.repo && rec.repo && prior.repo.toLowerCase() !== rec.repo.toLowerCase()) {
+          return failClosed(
+            'repo_mismatch',
+            'Saved repository does not match coordinator active assignment. Stop work and reconcile.',
+            { requestId: prior.requestId, expectedRepo: prior.repo, repo: rec.repo },
+          )
+        }
+        if (typeof rec.expires === 'number' && rec.expires <= now()) {
+          return failClosed(
+            'assignment_expired',
+            'Prior assignment expired before recovery. Confirm stop and recover before taking new work.',
+            { requestId: prior.requestId, ...(rec.head ? { head: rec.head } : {}) },
+          )
+        }
+        const replayArgs: Record<string, unknown> = {
+          requestId: prior.requestId,
+          ...(prior.gates?.length ? { gates: prior.gates } : {}),
+        }
+        const resumed = await callCoordinator(prior.action, replayArgs)
+        if (!resumed.ok) {
+          return failClosed(
+            'recovery_rejected',
+            'Coordinator refused to resume saved assignment. Confirm stop and reconcile before taking new work.',
+            { requestId: prior.requestId },
+          )
+        }
+        const resumedData = tryJson(resumed.text)
+        if (!resumedData || resumedData.next === 'wait') {
+          return failClosed(
+            'recovery_rejected',
+            'Saved assignment is no longer active on coordinator. Stop and reconcile before taking new work.',
+            { requestId: prior.requestId },
+          )
+        }
+        updateJournalFromTakeResponse(journal, prior, resumedData, now())
+        return {
+          isError: false,
+          text: JSON.stringify({ ...resumedData, recovered: true, recoveredRequestId: prior.requestId }),
+        }
+      }
+      // rec.status === 'not_found'
+      if (prior.state === 'taking' && !rec.hasOtherActive) {
+        journal.clear()
+      } else {
+        return failClosed(
+          'assignment_state_mismatch',
+          'Local journal or coordinator has an unresolved active assignment. Stop and reconcile before taking new work.',
+          { requestId: prior.requestId },
+        )
+      }
+    }
+
+    const reqId = String(args.requestId)
+    const gates = Array.isArray(args.gates)
+      ? (args.gates.filter((g): g is 'review' | 'linux' | 'macos' | 'windows' =>
+          ['review', 'linux', 'macos', 'windows'].includes(String(g)),
+        ) as ('review' | 'linux' | 'macos' | 'windows')[])
+      : undefined
+    const ts = now()
+    const entry: WorkerJournalEntry = {
+      version: 1,
+      slot,
+      endpoint,
+      action,
+      requestId: reqId,
+      ...(repo ? { repo } : {}),
+      ...(gates?.length ? { gates } : {}),
+      state: 'taking',
+      savedAt: ts,
+      updatedAt: ts,
+    }
+    journal.save(entry)
+    const result = await callCoordinator(action, args)
+    if (!result.ok) {
+      if (result.status === 400 || result.status === 403) journal.clear()
+      return { isError: true, text: result.text }
+    }
+    updateJournalFromTakeResponse(journal, entry, tryJson(result.text), now())
+    return { isError: false, text: result.text }
+  }
+
+  if (action === 'candidate_report') {
+    const loaded = journal.read()
+    if (!loaded.ok) {
+      return failClosed(
+        'reason' in loaded ? loaded.reason : 'corrupt_journal',
+        'Local worker journal is corrupted or mismatched. Stop work and reconcile before reporting.',
+      )
+    }
+    if (
+      loaded.entry?.head &&
+      args.verdict !== 'released' &&
+      typeof args.head === 'string' &&
+      loaded.entry.head !== args.head
+    ) {
+      return failClosed(
+        'sha_mismatch',
+        'Report head SHA does not match this slot’s locally recorded assignment SHA. Stop and reconcile.',
+        { expectedHead: loaded.entry.head, head: args.head },
+      )
+    }
+    const result = await callCoordinator(action, args)
+    if (result.ok) journal.clear()
+    return { isError: !result.ok, text: result.text }
+  }
+
+  if (action === 'candidate_recover' || action === 'recover') {
+    const result = await callCoordinator(action, args)
+    if (result.ok) {
+      const loaded = journal.read()
+      if (loaded.ok && loaded.entry && loaded.entry.requestId === args.requestId) journal.clear()
+    }
+    return { isError: !result.ok, text: result.text }
+  }
+
+  if (action === 'release' || action === 'candidate_submit') {
+    const result = await callCoordinator(action, args)
+    if (result.ok) {
+      const loaded = journal.read()
+      if (loaded.ok && loaded.entry && loaded.entry.kind === 'issue') journal.clear()
+    }
+    return { isError: !result.ok, text: result.text }
+  }
+
+  const result = await callCoordinator(action, args)
+  if (action === 'reconcile_request' && result.ok) {
+    const data = tryJson(result.text)
+    const loaded = journal.read()
+    if (
+      loaded.ok &&
+      loaded.entry &&
+      data?.status === 'completed' &&
+      data.requestId === loaded.entry.requestId
+    ) {
+      journal.clear()
+    }
+  }
+  return { isError: !result.ok, text: result.text }
+}
+
 // A remote worker never opens a local coordinator database, keyring or GitHub App key.
 export async function worker(options: {
   url?: string
@@ -403,6 +886,8 @@ export async function worker(options: {
   slot?: string
   slotPool?: string
   tokenFile?: string
+  repo?: string
+  stateDir?: string
   fetchImpl?: typeof fetch
   retryDelaysMs?: readonly number[]
 }) {
@@ -426,6 +911,8 @@ export async function worker(options: {
       slot = explicitSlot
       token = readWorkerToken(options.tokenFile)
     }
+    const journal = workerJournal(slot, endpoint, { stateDir: options.stateDir, poolFile })
+    const repoHint = options.repo ?? process.env.BAKERY_WORKER_REPO?.trim() ?? undefined
     process.once('exit', cleanup)
     process.once('SIGINT', () => {
       cleanup()
@@ -441,7 +928,7 @@ export async function worker(options: {
     const server = new McpServer(
       { name: 'bakery-worker', version: '0.1.4' },
       {
-        instructions: `Remote Bakery worker (slot: ${slot}) connected to a designated coordinator. Reuse the same requestId UUID on retries. Pass stopped: true only after stopping work. When multiple workers share one machine, isolate each slot in its own git worktree (writable worktree for builds, detached read-only worktree for verification) and serialize exclusive devices. Never attempt to merge or push the default branch.`,
+        instructions: `Remote Bakery worker (slot: ${slot}) connected to a designated coordinator. This worker atomically persists non-secret per-slot requestId/gate/head state locally before taking work and automatically resumes its own active assignment on reconnect without re-running already-accepted reports. Pass stopped: true only after stopping work. When multiple workers share one machine, isolate each slot in its own git worktree (writable worktree for builds, detached read-only worktree for verification) and serialize exclusive devices. Never attempt to merge or push the default branch.`,
       },
     )
     for (const action of workerActionList) {
@@ -450,20 +937,21 @@ export async function worker(options: {
         {
           description: workerActionDescriptions[action],
           inputSchema: workerActions[action].shape,
-          annotations: { readOnlyHint: false },
+          annotations: { readOnlyHint: action === 'reconcile_request' },
         },
         async (args) => {
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-          if (token) headers.Authorization = 'Bearer ' + token
-          const waitSec =
-            typeof (args as { waitSeconds?: unknown }).waitSeconds === 'number'
-              ? ((args as { waitSeconds: number }).waitSeconds)
-              : 0
-          const result = await postWorkerAction(send, endpoint, headers, JSON.stringify({ slot, action, args }), {
+          const outcome = await executeWorkerTool({
+            slot,
+            endpoint,
+            token,
+            repo: repoHint,
+            action,
+            args: args as Record<string, unknown>,
+            journal,
+            send,
             retryDelaysMs: options.retryDelaysMs,
-            timeoutMs: 120000 + waitSec * 1000,
           })
-          return { isError: !result.ok, content: [{ type: 'text' as const, text: result.text }] }
+          return { isError: outcome.isError, content: [{ type: 'text' as const, text: outcome.text }] }
         },
       )
     }

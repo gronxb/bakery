@@ -313,22 +313,23 @@ if (args.action === 'worker') {
   const { closeAuth } = await import('../auth.ts')
   try {
     if (args.action === 'integrate' && args.watch) {
-      const { waitForWake } = await import('../telemetry.ts')
+      const { readWakeToken, waitForWake } = await import('../telemetry.ts')
       const stop = new AbortController()
       const requestStop = () => stop.abort()
       process.once('SIGTERM', requestStop)
       process.once('SIGINT', requestStop)
       while (!stop.signal.aborted) {
+        const tokenBefore = readWakeToken()
         try {
           const result = (await coordinate('integrate', args)) as { next: string }
           console.log(JSON.stringify(result))
           if (stop.signal.aborted) break
-          if (result.next === 'wait') await waitForWake(15000, stop.signal)
-          else if (result.next === 'idle') await waitForWake(30000, stop.signal)
+          if (result.next === 'wait') await waitForWake(15000, stop.signal, undefined, tokenBefore)
+          else if (result.next === 'idle') await waitForWake(30000, stop.signal, undefined, tokenBefore)
         } catch (error) {
           if (stop.signal.aborted) break
           console.error(error instanceof Error ? error.message : 'Reconcile before retrying.')
-          await waitForWake(30000, stop.signal)
+          await waitForWake(30000, stop.signal, undefined, tokenBefore)
         }
       }
     } else {

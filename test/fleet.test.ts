@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -338,6 +338,8 @@ test('bakery worker CLI serves stdio MCP over loopback bearer auth without coord
   t.after(() => db.close())
   const slots = fleetSlots(db, repo)
   const boat = slots.enroll({ name: 'boat-mcp', roles: ['build', 'linux'] })
+  const stateDir = mkdtempSync(join(tmpdir(), 'bakery-worker-state-'))
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }))
   const config = makeConfig()
   const seen: string[] = []
   const server = await host(repo, {
@@ -362,6 +364,7 @@ test('bakery worker CLI serves stdio MCP over loopback bearer auth without coord
         ...process.env,
         BAKERY_WORKER_SLOT: boat.slot,
         BAKERY_WORKER_TOKEN: boat.token!,
+        BAKERY_WORKER_STATE_DIR: stateDir,
       },
     }),
   )
@@ -835,4 +838,392 @@ test('fleetRequest wakes idle bakery_work(waitSeconds) workers immediately on co
   await new Promise((r) => setTimeout(r, 60))
   // Only the initial attempt ran; no second dispatch happened after the client disconnected.
   assert.equal(calls, callsBefore + 1)
+
+  // Capturing tokenBefore before a slow step prevents lost wakeups when wakeCoordinator fires mid-step.
+  const { readWakeToken, waitForWake } = await import('../telemetry.ts')
+  const tokenBefore = readWakeToken(wakeFile)
+  wakeCoordinator(wakeFile)
+  const wakeStarted = Date.now()
+  assert.equal(await waitForWake(5000, undefined, wakeFile, tokenBefore), true)
+  assert.ok(Date.now() - wakeStarted < 500)
+})
+
+test('per-slot worker journal atomically persists requestId before take, recovers active work on restart, confirms already-accepted reports without re-run, fails closed on SHA/expiry/slot mismatch, and isolates 2 concurrent slots', async (t) => {
+  const { executeWorkerTool, workerJournal } = await import('../worker.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-journal-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+
+  const slots = fleetSlots(db, repo)
+  const air1 = slots.enroll({ name: 'air-macbook-1', roles: ['build', 'macos', 'review'] })
+  const air2 = slots.enroll({ name: 'air-macbook-2', roles: ['build', 'macos', 'review'] })
+  const builder = slots.enroll({ name: 'macmini-1', roles: ['build', 'macos', 'review'] })
+  const queue = candidates(db, repo)
+  const jobs = reservations(db, repo)
+
+  const rows = [makeIssue(1632, 'packages/a'), makeIssue(1633, 'packages/b')]
+  const claim1 = jobs.claim(rows, 1632, builder.slot, uuid1, 'r1', rows[0].scope)
+  const cid1 = queue.submit(claim1, shaA, shaB)
+  const batch1 = queue.stageBatch({
+    candidateIds: [cid1],
+    parent: shaB,
+    head: shaA,
+    commits: { [cid1]: shaA },
+    core: false,
+  })
+  const shaC = 'c'.repeat(40)
+  const claim2 = jobs.claim(rows, 1633, builder.slot, uuid2, 'r1', rows[1].scope)
+  const cid2 = queue.submit(claim2, shaC, shaA)
+  const batch2 = queue.stageBatch({
+    candidateIds: [cid2],
+    parent: shaA,
+    head: shaC,
+    commits: { [cid2]: shaC },
+    core: false,
+  })
+
+  const observedBeforeTake: { sawJournalOnDisk: boolean; journalState?: string; requestId?: string } = {
+    sawJournalOnDisk: false,
+  }
+  const server = await host(repo, {
+    port: 0,
+    bind: 'loopback',
+    db,
+    config: makeConfig(),
+    run: async (action, args, slot) => {
+      if (action === 'register') return { ok: true }
+      if (action === 'reconcile_request') return queue.inspectRequest(slot!, args.requestId)
+      if (action === 'candidate_take') {
+        if (slot === air2.slot && !observedBeforeTake.sawJournalOnDisk) {
+          const j = workerJournal(air2.slot, server.addresses[0], { stateDir: dir }).read()
+          if (j.ok && j.entry) {
+            observedBeforeTake.sawJournalOnDisk = true
+            observedBeforeTake.journalState = j.entry.state
+            observedBeforeTake.requestId = j.entry.requestId
+          }
+        }
+        return takeCandidate(queue, slot!, args.requestId, args.gates ?? ['macos'])
+      }
+      if (action === 'candidate_report')
+        return queue.report(slot!, args.fence, args.head, args.verdict, args.count, args.evidence)
+      if (action === 'candidate_recover') return queue.recover(slot!, args.requestId)
+      throw Error('Unexpected action ' + action)
+    },
+  })
+  t.after(() => server.close())
+
+  const endpoint = server.addresses[0]
+  const j1 = workerJournal(air1.slot, endpoint, { stateDir: dir })
+  const j2 = workerJournal(air2.slot, endpoint, { stateDir: dir })
+  const reqAir1 = '10000000-0000-4000-8000-000000000001'
+  const reqAir2 = '20000000-0000-4000-8000-000000000002'
+  const reqRestart = '30000000-0000-4000-8000-000000000003'
+  const reqAfterReport = '40000000-0000-4000-8000-000000000004'
+
+  // 1. Both concurrent slots on Air claim verification on batch1 and batch2.
+  const take1 = await executeWorkerTool({
+    slot: air1.slot,
+    endpoint,
+    token: air1.token,
+    repo,
+    action: 'candidate_take',
+    args: { requestId: reqAir1, gates: ['macos'] },
+    journal: j1,
+    send: fetch,
+  })
+  assert.equal(take1.isError, false)
+  const data1 = JSON.parse(take1.text)
+  assert.equal(data1.next, 'verify')
+  assert.equal(data1.check.head, batch1.head)
+
+  const take2 = await executeWorkerTool({
+    slot: air2.slot,
+    endpoint,
+    token: air2.token,
+    repo,
+    action: 'candidate_take',
+    args: { requestId: reqAir2, gates: ['macos'] },
+    journal: j2,
+    send: fetch,
+  })
+  assert.equal(take2.isError, false)
+  const data2 = JSON.parse(take2.text)
+  assert.equal(data2.next, 'verify')
+  assert.equal(data2.check.head, batch2.head)
+
+  // Atomic pre-take write happened BEFORE coordinator processed candidate_take.
+  assert.equal(observedBeforeTake.sawJournalOnDisk, true)
+  assert.equal(observedBeforeTake.journalState, 'taking')
+  assert.equal(observedBeforeTake.requestId, reqAir2)
+
+  // Journal file on disk NEVER contains token or fence, and is 0o600 on POSIX.
+  const rawJournal2 = readFileSync(j2.path, 'utf8')
+  assert.ok(!rawJournal2.includes(air2.token!))
+  assert.ok(!rawJournal2.includes(data2.check.fence))
+  assert.ok(rawJournal2.includes(reqAir2))
+  assert.ok(rawJournal2.includes(batch2.head))
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(j2.path).mode & 0o777, 0o600)
+  }
+
+  // 2. air-macbook-2 disconnects and restarts while air-macbook-1 keeps running cleanly.
+  // Restarted air-macbook-2 calls candidate_take with a brand-new requestId; journal auto-recovers
+  // ONLY air-macbook-2's active assignment with reqAir2!
+  const j2Restarted = workerJournal(air2.slot, endpoint, { stateDir: dir })
+  const resumed2 = await executeWorkerTool({
+    slot: air2.slot,
+    endpoint,
+    token: air2.token,
+    repo,
+    action: 'candidate_take',
+    args: { requestId: reqRestart, gates: ['macos'] },
+    journal: j2Restarted,
+    send: fetch,
+  })
+  assert.equal(resumed2.isError, false)
+  const resumedData2 = JSON.parse(resumed2.text)
+  assert.equal(resumedData2.recovered, true)
+  assert.equal(resumedData2.recoveredRequestId, reqAir2)
+  assert.equal(resumedData2.check.head, batch2.head)
+  assert.equal(resumedData2.check.fence, data2.check.fence)
+
+  // air-macbook-1's journal and assignment were completely untouched and it reports cleanly.
+  const j1Check = j1.read()
+  assert.equal(j1Check.ok, true)
+  assert.equal(j1Check.ok && j1Check.entry?.requestId, reqAir1)
+  const rep1 = await executeWorkerTool({
+    slot: air1.slot,
+    endpoint,
+    token: air1.token,
+    repo,
+    action: 'candidate_report',
+    args: { fence: data1.check.fence, head: batch1.head, verdict: 'pass', count: 47, evidence: '47/47 pass', stopped: true },
+    journal: j1,
+    send: fetch,
+  })
+  assert.equal(rep1.isError, false)
+  assert.equal(j1.read().ok && (j1.read() as { ok: true; entry: unknown }).entry, null)
+
+  // 3. Report head SHA mismatch fails closed before hitting coordinator.
+  const badShaReport = await executeWorkerTool({
+    slot: air2.slot,
+    endpoint,
+    token: air2.token,
+    repo,
+    action: 'candidate_report',
+    args: { fence: data2.check.fence, head: batch1.head, verdict: 'pass', count: 47, evidence: 'wrong sha', stopped: true },
+    journal: j2Restarted,
+    send: fetch,
+  })
+  assert.equal(badShaReport.isError, true)
+  assert.equal(JSON.parse(badShaReport.text).code, 'sha_mismatch')
+
+  // 4. Simulate report accepted on coordinator but response lost on the wire (journal still present).
+  queue.report(air2.slot, data2.check.fence, batch2.head, 'pass', 47, '47/47 macOS pass')
+  const afterAccepted = await executeWorkerTool({
+    slot: air2.slot,
+    endpoint,
+    token: air2.token,
+    repo,
+    action: 'candidate_take',
+    args: { requestId: reqAfterReport, gates: ['macos'] },
+    journal: j2Restarted,
+    send: fetch,
+  })
+  assert.equal(afterAccepted.isError, false)
+  const acceptedData = JSON.parse(afterAccepted.text)
+  assert.equal(acceptedData.next, 'already_reported')
+  assert.equal(acceptedData.recovered, true)
+  assert.equal(acceptedData.requestId, reqAir2)
+  assert.equal(acceptedData.outcome, 'pass')
+  assert.equal(acceptedData.count, 47)
+  assert.equal(acceptedData.head, batch2.head)
+  assert.ok(!afterAccepted.text.includes(air2.token!))
+  assert.ok(!afterAccepted.text.includes(data2.check.fence))
+  // Journal cleared now that worker observed the accepted report.
+  assert.equal((j2Restarted.read() as { ok: true; entry: unknown }).entry, null)
+
+  // 5. Superseded SHA, expiry, and slot mismatch all fail closed and refuse a new take.
+  const shaD = 'd'.repeat(40)
+  const rows2 = [makeIssue(1634, 'packages/c')]
+  const claim3 = jobs.claim(rows2, 1634, builder.slot, uuid3, 'r1', rows2[0].scope)
+  const cid3 = queue.submit(claim3, shaD, shaC)
+  const batch3 = queue.stageBatch({
+    candidateIds: [cid3],
+    parent: shaC,
+    head: shaD,
+    commits: { [cid3]: shaD },
+    core: false,
+  })
+  const reqSuperseded = '50000000-0000-4000-8000-000000000005'
+  const take3 = await executeWorkerTool({
+    slot: air2.slot,
+    endpoint,
+    token: air2.token,
+    repo,
+    action: 'candidate_take',
+    args: { requestId: reqSuperseded, gates: ['macos'] },
+    journal: j2Restarted,
+    send: fetch,
+  })
+  assert.equal(take3.isError, false)
+  const data3 = JSON.parse(take3.text)
+  // Supersede batch3 on coordinator (parent moved / invalidated).
+  queue.supersedeDownstream(batch3.parent, 'external_main_advance')
+  const blockedOnSuperseded = await executeWorkerTool({
+    slot: air2.slot,
+    endpoint,
+    token: air2.token,
+    repo,
+    action: 'candidate_take',
+    args: { requestId: '60000000-0000-4000-8000-000000000006', gates: ['macos'] },
+    journal: j2Restarted,
+    send: fetch,
+  })
+  assert.equal(blockedOnSuperseded.isError, true)
+  const supErr = JSON.parse(blockedOnSuperseded.text)
+  assert.equal(supErr.code, 'sha_mismatch')
+  assert.equal(supErr.next, 'stop_and_reconcile')
+  assert.equal(supErr.requestId, reqSuperseded)
+  assert.ok(!blockedOnSuperseded.text.includes(air2.token!))
+  assert.ok(!blockedOnSuperseded.text.includes(data3.check.fence))
+
+  // Recover with saved requestId clears the journal cleanly.
+  const recSup = await executeWorkerTool({
+    slot: air2.slot,
+    endpoint,
+    token: air2.token,
+    repo,
+    action: 'candidate_recover',
+    args: { requestId: reqSuperseded, stopped: true },
+    journal: j2Restarted,
+    send: fetch,
+  })
+  assert.equal(recSup.isError, false)
+  assert.equal((j2Restarted.read() as { ok: true; entry: unknown }).entry, null)
+
+  // Expired receipt fails closed and refuses new take.
+  const batch3Re = queue.stageBatch({
+    candidateIds: [cid3],
+    parent: shaC,
+    head: shaD,
+    commits: { [cid3]: shaD },
+    core: false,
+  })
+  const reqExpired = '70000000-0000-4000-8000-000000000007'
+  const takeExp = await executeWorkerTool({
+    slot: air2.slot,
+    endpoint,
+    token: air2.token,
+    repo,
+    action: 'candidate_take',
+    args: { requestId: reqExpired, gates: ['macos'] },
+    journal: j2Restarted,
+    send: fetch,
+  })
+  assert.equal(takeExp.isError, false)
+  const expData = JSON.parse(takeExp.text)
+  // Force expiry on coordinator.
+  db.prepare(
+    `UPDATE candidate_checks SET payload=json_set(payload,'$.expires',?) WHERE repo=? AND request=?`,
+  ).run(Date.now() - 1000, repo, reqExpired)
+  const blockedOnExpired = await executeWorkerTool({
+    slot: air2.slot,
+    endpoint,
+    token: air2.token,
+    repo,
+    action: 'candidate_take',
+    args: { requestId: '80000000-0000-4000-8000-000000000008', gates: ['macos'] },
+    journal: j2Restarted,
+    send: fetch,
+  })
+  assert.equal(blockedOnExpired.isError, true)
+  assert.equal(JSON.parse(blockedOnExpired.text).code, 'assignment_expired')
+  assert.equal(JSON.parse(blockedOnExpired.text).next, 'stop_and_reconcile')
+  assert.ok(!blockedOnExpired.text.includes(expData.check.fence))
+  assert.ok(batch3Re.head === shaD)
+
+  // Slot mismatch: cross-slot requestId lookup returns slot_mismatch (no leak) and local journal tampering fails closed.
+  const crossSlot = queue.inspectRequest(air1.slot, reqExpired)
+  assert.equal(crossSlot.status, 'slot_mismatch')
+  assert.ok(!JSON.stringify(crossSlot).includes(air2.slot))
+  assert.ok(!JSON.stringify(crossSlot).includes(expData.check.fence))
+  writeFileSync(
+    j2Restarted.path,
+    JSON.stringify({
+      version: 1,
+      slot: air1.slot,
+      endpoint,
+      action: 'candidate_take',
+      requestId: reqExpired,
+      state: 'active',
+      savedAt: Date.now(),
+      updatedAt: Date.now(),
+    }),
+  )
+  const blockedOnSlotMismatch = await executeWorkerTool({
+    slot: air2.slot,
+    endpoint,
+    token: air2.token,
+    repo,
+    action: 'candidate_take',
+    args: { requestId: '90000000-0000-4000-8000-000000000009', gates: ['macos'] },
+    journal: j2Restarted,
+    send: fetch,
+  })
+  assert.equal(blockedOnSlotMismatch.isError, true)
+  assert.equal(JSON.parse(blockedOnSlotMismatch.text).code, 'slot_mismatch')
+  assert.equal(JSON.parse(blockedOnSlotMismatch.text).next, 'stop_and_reconcile')
+
+  // 6. Builder lost-response recovery after candidate_submit committed on coordinator:
+  // fence rotation in reservations.finish must NOT misclassify a submitted candidate as 'released'.
+  const shaE = 'e'.repeat(40)
+  const buildIssue = makeIssue(1635, 'packages/d')
+  const reqBuild = 'a0000000-0000-4000-8000-00000000000a'
+  const reqBuildRestart = 'b0000000-0000-4000-8000-00000000000b'
+  const jBuilder = workerJournal(builder.slot, endpoint, { stateDir: dir })
+  const buildClaim = jobs.claim([buildIssue], 1635, builder.slot, reqBuild, 'r1', buildIssue.scope)
+  // Persist the active issue journal as worker would after take/work.
+  jBuilder.save({
+    version: 1,
+    slot: builder.slot,
+    endpoint,
+    action: 'take',
+    requestId: reqBuild,
+    repo,
+    state: 'active',
+    kind: 'issue',
+    number: 1635,
+    expires: buildClaim.expires,
+    savedAt: Date.now(),
+    updatedAt: Date.now(),
+  })
+  // Simulate candidate_submit committing on coordinator (which rotates fence in reservations)
+  // while the HTTP response is dropped before reaching the worker.
+  const submittedCid = queue.submit(buildClaim, shaE, shaD)
+  const builderAfterSubmit = await executeWorkerTool({
+    slot: builder.slot,
+    endpoint,
+    token: builder.token,
+    repo,
+    action: 'take',
+    args: { requestId: reqBuildRestart },
+    journal: jBuilder,
+    send: fetch,
+  })
+  assert.equal(builderAfterSubmit.isError, false)
+  const builderRes = JSON.parse(builderAfterSubmit.text)
+  assert.equal(builderRes.next, 'already_reported')
+  assert.equal(builderRes.recovered, true)
+  assert.equal(builderRes.requestId, reqBuild)
+  assert.equal(builderRes.kind, 'issue')
+  assert.equal(builderRes.outcome, 'submitted')
+  assert.equal(builderRes.candidateId, submittedCid)
+  assert.equal(builderRes.candidateState, 'queued')
+  assert.equal(builderRes.head, shaE)
+  assert.equal(builderRes.number, 1635)
+  assert.ok(!builderAfterSubmit.text.includes(builder.token!))
+  assert.ok(!builderAfterSubmit.text.includes(buildClaim.fence))
+  assert.equal((jBuilder.read() as { ok: true; entry: unknown }).entry, null)
 })

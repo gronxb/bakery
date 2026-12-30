@@ -38,6 +38,7 @@ export type Gate = (typeof gates)[number]
 
 export type Candidate = {
   id: string
+  requestId?: string
   claim: Claim
   source: string
   base: string
@@ -371,8 +372,13 @@ export function candidates(db: DatabaseSync, repository: string) {
         )
           throw Error('A repair candidate is already active for this main SHA.')
       }
+      const resRow = db
+        .prepare("SELECT request FROM reservations WHERE repo=? AND number=? AND released=0 AND json_extract(payload,'$.fence')=?")
+        .get(repo, claim.number, claim.fence) as { request?: string } | undefined
+      const requestId = typeof resRow?.request === 'string' ? resRow.request : undefined
       const c: Candidate = {
         id: randomUUID(),
+        ...(requestId ? { requestId } : {}),
         claim,
         source,
         base,
@@ -846,6 +852,127 @@ export function candidates(db: DatabaseSync, repository: string) {
     return summarizeTelemetry(db, repo, options)
   }
 
+  function inspectRequest(agent: string, request: string) {
+    const records = receipts()
+    const hasOtherActive =
+      records.some((r) => r.agent === agent && r.outcome === 'active' && r.request !== request) ||
+      jobs.list().some((j) => j.owner === agent && !j.candidate)
+    const check = records.find((r) => r.request === request)
+    if (check) {
+      if (check.agent !== agent) {
+        return { status: 'slot_mismatch' as const, repo, requestId: request, hasOtherActive }
+      }
+      const b = batches().find((x) => x.id === check.id)
+      if (check.outcome !== 'active') {
+        return {
+          status: 'completed' as const,
+          kind: 'verify' as const,
+          repo,
+          requestId: request,
+          gate: check.gate,
+          head: check.head,
+          parent: b?.parent ?? null,
+          issues: b?.issues ?? [],
+          outcome: check.outcome,
+          count: check.count ?? 0,
+          batchState: b?.state ?? 'unknown',
+          hasOtherActive,
+        }
+      }
+      if (!b || b.state !== 'checking' || b.head !== check.head || Boolean(b.blockReason)) {
+        return {
+          status: 'superseded' as const,
+          kind: 'verify' as const,
+          repo,
+          requestId: request,
+          gate: check.gate,
+          head: check.head,
+          currentHead: b?.head ?? null,
+          batchState: b?.state ?? 'missing',
+          expires: check.expires,
+          hasOtherActive,
+        }
+      }
+      if (check.expires <= Date.now()) {
+        return {
+          status: 'expired' as const,
+          kind: 'verify' as const,
+          repo,
+          requestId: request,
+          gate: check.gate,
+          head: check.head,
+          batchState: b.state,
+          expires: check.expires,
+          hasOtherActive,
+        }
+      }
+      return {
+        status: 'active' as const,
+        kind: 'verify' as const,
+        repo,
+        requestId: request,
+        gate: check.gate,
+        head: check.head,
+        parent: b.parent,
+        issues: b.issues,
+        batchState: b.state,
+        expires: check.expires,
+        hasOtherActive,
+      }
+    }
+    const resRow = db
+      .prepare('SELECT payload, released FROM reservations WHERE repo=? AND request=?')
+      .get(repo, request)
+    if (resRow) {
+      const claim = JSON.parse(String(resRow.payload)) as Claim
+      if (claim.owner !== agent) {
+        return { status: 'slot_mismatch' as const, repo, requestId: request, hasOtherActive }
+      }
+      const hasOther =
+        records.some((r) => r.agent === agent && r.outcome === 'active') ||
+        jobs.list().some((j) => j.owner === agent && !j.candidate && j.fence !== claim.fence)
+      const submitted = list().find(
+        (c) => c.claim.owner === agent && (c.requestId === request || c.claim.fence === claim.fence),
+      )
+      if (Number(resRow.released)) {
+        return {
+          status: 'completed' as const,
+          kind: 'issue' as const,
+          repo,
+          requestId: request,
+          number: claim.number,
+          revision: claim.revision,
+          outcome: submitted ? ('submitted' as const) : ('released' as const),
+          ...(submitted ? { candidateId: submitted.id, candidateState: submitted.state, head: submitted.source } : {}),
+          hasOtherActive: hasOther,
+        }
+      }
+      if (claim.expires <= Date.now()) {
+        return {
+          status: 'expired' as const,
+          kind: 'issue' as const,
+          repo,
+          requestId: request,
+          number: claim.number,
+          revision: claim.revision,
+          expires: claim.expires,
+          hasOtherActive: hasOther,
+        }
+      }
+      return {
+        status: 'active' as const,
+        kind: 'issue' as const,
+        repo,
+        requestId: request,
+        number: claim.number,
+        revision: claim.revision,
+        expires: claim.expires,
+        hasOtherActive: hasOther,
+      }
+    }
+    return { status: 'not_found' as const, repo, requestId: request, hasOtherActive }
+  }
+
   function clearBisect(id: string) {
     atomic(() => {
       db.prepare('DELETE FROM candidate_bisects WHERE repo=? AND id=?').run(repo, id)
@@ -853,6 +980,7 @@ export function candidates(db: DatabaseSync, repository: string) {
   }
 
   return {
+    repo,
     list,
     receipts,
     recordAcceptance,
@@ -864,6 +992,7 @@ export function candidates(db: DatabaseSync, repository: string) {
     telemetry,
     recordHold,
     hasActiveRepair,
+    inspectRequest,
     submit,
     stageBatch,
     take,
@@ -968,6 +1097,7 @@ export function takeCandidate(
     const batch = queue.batches().find((b) => b.id === check.id)
     return {
       next: 'verify' as const,
+      repo: queue.repo,
       check,
       ...(batch
         ? {

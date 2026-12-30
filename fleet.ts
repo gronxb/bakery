@@ -11,7 +11,7 @@ import { candidates } from './candidates.ts'
 import { fleetConfig, fleetRole, type FleetConfig, type FleetRole } from './landing.ts'
 import { dataDir } from './paths.ts'
 import { team } from './team.ts'
-import { waitForWake, wakeCoordinator } from './telemetry.ts'
+import { readWakeToken, waitForWake, wakeCoordinator } from './telemetry.ts'
 import {
   builderActions,
   isTailscaleIPv4,
@@ -397,6 +397,7 @@ export async function fleetRequest(
         ? params.waitSeconds
         : 0
     if (options?.signal?.aborted) return { next: 'wait', aborted: true }
+    let tokenBefore = options?.run && waitSec > 0 ? readWakeToken(options?.wakeFile) : ''
     let result = await dispatch(
       action,
       { ...params, repo, ...(options?.run ? {} : { signal: options?.signal, wakeFile: options?.wakeFile }) },
@@ -417,8 +418,9 @@ export async function fleetRequest(
       while (!options?.signal?.aborted) {
         const remaining = deadline - Date.now()
         if (remaining <= 0) break
-        const woken = await waitForWake(remaining, options?.signal, options?.wakeFile)
+        const woken = await waitForWake(remaining, options?.signal, options?.wakeFile, tokenBefore)
         if (!woken || options?.signal?.aborted) break
+        tokenBefore = readWakeToken(options?.wakeFile)
         result = await dispatch(action, { ...params, repo }, slot)
         if (!result || typeof result !== 'object' || (result as { next?: unknown }).next !== 'wait') break
       }
