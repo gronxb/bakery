@@ -29,6 +29,12 @@ function tool(action, description, inputSchema, workflow = false) {
       inputSchema,
       annotations: {
         readOnlyHint: ![
+          'work',
+          'candidate_recover',
+          'candidate_submit',
+          'candidate_take',
+          'candidate_report',
+          'candidate_withdraw',
           'recover',
           'refresh_handoff',
           'register',
@@ -101,6 +107,20 @@ tool('set_priority', 'Stage local priority only. No GitHub publish.', {
 const number = issue.number
 const revision = z.string().min(1)
 const fence = z.string().uuid()
+const commit = z.string().regex(/^[a-f0-9]{40}$/)
+tool('candidate_status', 'Inspect direct batches, submissions, missing exact-commit checks and throughput metrics.', { repo }, true)
+tool('work', 'Unified pull-loop step: assigns the highest-leverage verification check first, or an independent ready issue when verification is caught up.', { repo, requestId: z.string().uuid() }, true)
+tool('candidate_submit', 'Hand off one reserved, scoped commit from the configured remote. No PR or merge.',
+  { repo, number, revision, fence, base: commit, head: commit, stopped: z.literal(true) }, true)
+tool('candidate_take', 'Reserve one independent candidate check for the pinned slot. Reuse requestId on retry.',
+  { repo, requestId: z.string().uuid() }, true)
+tool('candidate_report', 'Report evidence for the exact tested candidate after stopping. A pass requires nonzero work.',
+  { repo, fence, head: commit, verdict: z.enum(['pass', 'blocked', 'released']), count: z.number().int().nonnegative(),
+    evidence: z.string().trim().min(1).max(4000), stopped: z.literal(true) }, true)
+tool('candidate_recover', 'Release a lost candidate assignment only after confirming the worker stopped.',
+  { repo, requestId: z.string().uuid(), stopped: z.literal(true) }, true)
+tool('candidate_withdraw', 'Withdraw your unmerged submission after all checks stop.',
+  { repo, candidate: z.string().uuid(), stopped: z.literal(true) }, true)
 tool(
   'register',
   'Register this MCP connection with a stable, unique name or use the identity pinned by bakery agent. Roles do not authorize GitHub approval.',

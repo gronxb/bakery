@@ -23,6 +23,7 @@ export function matchesTask(ticket: Ticket, expected: TaskIdentity) {
   )
 }
 export type Claim = TaskIdentity & {
+  candidate?: string
   starting?: boolean
   started?: boolean
   generation: number
@@ -86,7 +87,8 @@ export function plan(rows: Ticket[], claims: Claim[], limit: number, linked: Lin
     const claim = claims.find((c) => c.number === number)
     const wait = (reason: string) =>
       held.push({ number, reason, owner: claim?.owner || row.owners.join(',') || undefined })
-    if (claim) wait(claim.expires <= Date.now() ? 'confirm_worker_stopped' : 'claimed')
+    if (claim?.candidate) wait('candidate ' + claim.candidate)
+    else if (claim) wait(claim.expires <= Date.now() ? 'confirm_worker_stopped' : 'claimed')
     else if (linked.has(number)) {
       const { direct, possible } = linked.get(number)
       wait([
@@ -138,11 +140,23 @@ export function reservations(db: DatabaseSync, repository: string) {
   db.exec(`CREATE TABLE IF NOT EXISTS reservations (
     repo TEXT, request TEXT, number INTEGER, payload TEXT, released INTEGER DEFAULT 0,
     PRIMARY KEY(repo,request))`)
-  const list = (): Claim[] =>
-    db
+  db.exec('CREATE TABLE IF NOT EXISTS candidates(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id))')
+  const list = (): Claim[] => [
+    ...db
       .prepare('SELECT payload FROM reservations WHERE repo=? AND released=0')
       .all(repo)
-      .map((r) => JSON.parse(String(r.payload)))
+      .map((r) => JSON.parse(String(r.payload))),
+    ...db.prepare("SELECT payload FROM candidates WHERE repo=? AND json_extract(payload,'$.state') NOT IN ('withdrawn','complete')")
+      .all(repo).map(row => {
+        const { id, claim, head } = JSON.parse(String(row.payload))
+        return { ...claim, fence: 'candidate/' + id, owner: 'candidate/' + id, candidate: head, expires: Number.MAX_SAFE_INTEGER }
+      }),
+  ]
+  function reconcileClosed(rows: Ticket[]) {
+    const release = db.prepare(`UPDATE candidates SET payload=json_set(payload,'$.state','complete')
+      WHERE repo=? AND json_extract(payload,'$.state')='landed' AND json_extract(payload,'$.claim.number')=?`)
+    for (const row of rows) if (row.group === 'Closed') release.run(repo, row.number)
+  }
   function validate(rows: Ticket[], own: Claim, linked: Links) {
     if (!validClaim(rows, own, list(), linked))
       throw Error('Reservation conflicted. Stop the worker and reconcile.')
@@ -212,7 +226,7 @@ export function reservations(db: DatabaseSync, repository: string) {
     linked: Links = new Map(),
   ) {
     const current = list().find((c) => c.number === number && c.fence === fence)
-    if (!current || (!stopped && current.expires <= Date.now())) throw Error('Stale reservation')
+    if (!current || current.candidate || (!stopped && current.expires <= Date.now())) throw Error('Stale reservation')
     if (!stopped) {
       if (!rows) throw Error('Refresh required')
       validate(rows, current, linked)
@@ -248,5 +262,5 @@ export function reservations(db: DatabaseSync, repository: string) {
       throw Error('Worker changed. Reconcile before starting.')
     return next
   }
-  return { list, claim, finish, started, request }
+  return { list, claim, finish, started, request, reconcileClosed }
 }

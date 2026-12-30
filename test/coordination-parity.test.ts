@@ -254,7 +254,7 @@ test('active workflow labels protect paths even if GitHub still shows Backlog', 
 })
 
 test('zero open items requires complete live evidence, healthy main and no coordinator work',()=>{
-  const team={maxActive:null,roster:[],checks:[],work:[],awaitingMain:[],canMerge:false,canApprove:false}
+  const team={activeCandidateChecks:0,maxActive:null,roster:[],checks:[],work:[],awaitingMain:[],canMerge:false,canApprove:false}
   const board=dashboard(repo,authority,delivery,[],[],4,[],team)
   assert.equal(frame(board,4).next,'complete')
   assert.notEqual(dashboard(repo,'recommendation-only',delivery,[],[],4).next,'complete')

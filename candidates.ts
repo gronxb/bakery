@@ -1,0 +1,723 @@
+import { randomUUID } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
+import { reservations, type Claim } from './queue.ts'
+import { capacityFull, team } from './team.ts'
+
+export class CandidateInvalidError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'CandidateInvalidError'
+  }
+}
+
+export class MergeConflictError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'MergeConflictError'
+  }
+}
+
+export const gates = ['review', 'linux', 'macos', 'windows'] as const
+export type Gate = (typeof gates)[number]
+
+export type Candidate = {
+  id: string
+  claim: Claim
+  source: string
+  base: string
+  head: string
+  core: boolean
+  state: 'queued' | 'batched' | 'blocked' | 'landed' | 'withdrawn' | 'complete'
+  blockReason?: string
+  batchId?: string
+  passedAloneOn?: string
+  landedSha?: string
+  submittedAt: number
+  landedAt?: number
+}
+
+export type Batch = {
+  id: string
+  candidateIds: string[]
+  authors: string[]
+  issues: number[]
+  paths: string[]
+  core: boolean
+  parent: string
+  head: string
+  commits: Record<string, string>
+  bisectOf?: string
+  state: 'checking' | 'publishing' | 'landed' | 'bisected' | 'superseded'
+  blockReason?: string
+  createdAt: number
+  landedAt?: number
+}
+
+export type BisectGroup = {
+  id: string
+  parentBatchId: string
+  candidateIds: string[]
+}
+
+export type Receipt = {
+  id: string
+  head: string
+  gate: Gate
+  agent: string
+  request: string
+  fence: string
+  expires: number
+  outcome: 'active' | 'pass' | 'blocked' | 'released'
+  count?: number
+  evidence?: string
+}
+
+export function candidates(db: DatabaseSync, repository: string) {
+  const repo = repository.toLowerCase()
+  const jobs = reservations(db, repo)
+  team(db, repo)
+  db.exec(`CREATE TABLE IF NOT EXISTS candidate_batches(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id));
+    CREATE TABLE IF NOT EXISTS candidate_bisects(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id));`)
+
+  function atomic<T>(run: () => T) {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = run()
+      db.exec('COMMIT')
+      return result
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  const list = (): Candidate[] =>
+    db
+      .prepare('SELECT payload FROM candidates WHERE repo=? ORDER BY rowid')
+      .all(repo)
+      .map((row) => JSON.parse(String(row.payload)))
+
+  const batches = (): Batch[] =>
+    db
+      .prepare('SELECT payload FROM candidate_batches WHERE repo=? ORDER BY rowid')
+      .all(repo)
+      .map((row) => JSON.parse(String(row.payload)))
+
+  const bisects = (): BisectGroup[] =>
+    db
+      .prepare('SELECT payload FROM candidate_bisects WHERE repo=? ORDER BY rowid')
+      .all(repo)
+      .map((row) => JSON.parse(String(row.payload)))
+
+  const receipts = (): Receipt[] =>
+    db
+      .prepare('SELECT payload FROM candidate_checks WHERE repo=? ORDER BY rowid')
+      .all(repo)
+      .map((row) => JSON.parse(String(row.payload)))
+
+  function saveCandidate(c: Candidate) {
+    db.prepare('UPDATE candidates SET payload=? WHERE repo=? AND id=?').run(JSON.stringify(c), repo, c.id)
+  }
+
+  function saveBatch(b: Batch) {
+    db.prepare('UPDATE candidate_batches SET payload=? WHERE repo=? AND id=?').run(JSON.stringify(b), repo, b.id)
+  }
+
+  function missingFor(b: Batch, records: Receipt[]) {
+    return gates.filter(
+      (gate) =>
+        !records.some(
+          (r) =>
+            r.id === b.id &&
+            r.head === b.head &&
+            r.gate === gate &&
+            r.outcome === 'pass' &&
+            !b.authors.includes(r.agent) &&
+            (r.count ?? 0) > 0,
+        ),
+    )
+  }
+
+  function downstreamIds(rootHead: string, allBatches: Batch[]) {
+    const affected = new Set<string>()
+    const frontier = [rootHead]
+    while (frontier.length) {
+      const parent = frontier.shift()!
+      for (const b of allBatches) {
+        if (b.state !== 'checking' || affected.has(b.id) || b.parent !== parent) continue
+        affected.add(b.id)
+        frontier.push(b.head)
+      }
+    }
+    return affected
+  }
+
+  function supersedeLocked(batchIds: Set<string>, excludeCandidate?: string) {
+    if (!batchIds.size) return [] as string[]
+    const allCandidates = new Map(list().map((c) => [c.id, c]))
+    const pruned: string[] = []
+    for (const b of batches()) {
+      if (!batchIds.has(b.id) || b.state !== 'checking') continue
+      saveBatch({ ...b, state: 'superseded' })
+      pruned.push(b.head)
+      for (const cid of b.candidateIds) {
+        if (cid === excludeCandidate) continue
+        const c = allCandidates.get(cid)
+        if (c && c.state === 'batched') saveCandidate({ ...c, state: 'queued', batchId: undefined })
+      }
+    }
+    return pruned
+  }
+
+  function status() {
+    const records = receipts()
+    const activeBatches = batches().filter((b) => b.state === 'checking' || b.state === 'publishing')
+    const activeCandidates = list().filter((c) => c.state !== 'withdrawn' && c.state !== 'complete')
+    return {
+      batches: activeBatches.map((b) => ({
+        id: b.id,
+        candidateIds: b.candidateIds,
+        issues: b.issues,
+        core: b.core,
+        parent: b.parent,
+        head: b.head,
+        ref: 'refs/heads/bakery/check/' + b.head,
+        state: b.state,
+        ...(b.blockReason ? { blockReason: b.blockReason } : {}),
+        ...(b.bisectOf ? { bisectOf: b.bisectOf } : {}),
+        missing: missingFor(b, records),
+        checks: records
+          .filter((r) => r.id === b.id && r.head === b.head && r.outcome !== 'released')
+          .map(({ fence, request, ...r }) => ({ ...r, reconcile: r.outcome === 'active' && r.expires <= Date.now() })),
+      })),
+      candidates: activeCandidates.map((c) => ({
+        id: c.id,
+        number: c.claim.number,
+        source: c.source,
+        base: c.base,
+        core: c.core,
+        state: c.state,
+        ...(c.batchId ? { batchId: c.batchId } : {}),
+        ...(c.blockReason ? { blockReason: c.blockReason } : {}),
+        ...(c.landedSha ? { landedSha: c.landedSha } : {}),
+      })),
+      pendingBisects: bisects().length,
+    }
+  }
+
+  function metrics(slotCaps?: readonly (readonly string[])[]) {
+    const allCandidates = list()
+    const allBatches = batches()
+    const records = receipts()
+    const landedBatches = allBatches.filter((b) => b.state === 'landed')
+    const activeBatches = allBatches.filter((b) => b.state === 'checking' && !b.blockReason)
+    const landedCandidates = allCandidates.filter((c) => c.state === 'landed' || c.state === 'complete')
+    const avgBatchSize = landedBatches.length
+      ? Number((landedBatches.reduce((sum, b) => sum + b.candidateIds.length, 0) / landedBatches.length).toFixed(2))
+      : 0
+    const gateStats = Object.fromEntries(
+      gates.map((g) => {
+        const waiting = activeBatches.filter(
+          (b) =>
+            missingFor(b, records).includes(g) &&
+            !records.some((r) => r.id === b.id && r.head === b.head && r.gate === g && r.outcome === 'active'),
+        ).length
+        const active = activeBatches.filter((b) =>
+          records.some((r) => r.id === b.id && r.head === b.head && r.gate === g && r.outcome === 'active'),
+        ).length
+        const slots = slotCaps ? slotCaps.filter((caps) => caps.includes(g)).length : undefined
+        return [g, { waiting, active, ...(slots !== undefined ? { slots } : {}) }]
+      }),
+    ) as Record<Gate, { waiting: number; active: number; slots?: number }>
+
+    const sortedGates = [...gates].sort((a, b) => gateStats[b].waiting - gateStats[a].waiting)
+    const topGate = sortedGates[0]
+    const queuedCount = allCandidates.filter((c) => c.state === 'queued').length
+    const blockedCount = allCandidates.filter((c) => c.state === 'blocked').length
+    const bottleneck =
+      gateStats[topGate].waiting > 0
+        ? `${topGate} verification (${gateStats[topGate].waiting} batch(es) waiting)`
+        : queuedCount > 0
+          ? `integration staging (${queuedCount} candidate(s) queued)`
+          : 'builders (merge queue has spare capacity)'
+
+    return {
+      landedCandidates: landedCandidates.length,
+      landedBatches: landedBatches.length,
+      avgBatchSize,
+      bisectedBatches: allBatches.filter((b) => b.state === 'bisected').length,
+      supersededBatches: allBatches.filter((b) => b.state === 'superseded').length,
+      activeBatches: activeBatches.length,
+      queuedCandidates: queuedCount,
+      blockedCandidates: blockedCount,
+      pendingBisects: bisects().length,
+      gates: gateStats,
+      bottleneck,
+    }
+  }
+
+  function submit(claim: Claim, source: string, base: string, options?: { core?: boolean }) {
+    return atomic(() => {
+      const prior = list().find((c) => c.claim.fence === claim.fence)
+      if (prior) {
+        if (prior.source !== source || prior.claim.owner !== claim.owner) throw Error('Submission changed.')
+        return prior.id
+      }
+      const current = jobs.list().find((j) => j.fence === claim.fence)
+      if (!current || current.expires <= Date.now() || JSON.stringify(current) !== JSON.stringify(claim))
+        throw Error('Reservation changed.')
+      const c: Candidate = {
+        id: randomUUID(),
+        claim,
+        source,
+        base,
+        head: source,
+        core: Boolean(options?.core || claim.scope.devices.length > 0),
+        state: 'queued',
+        submittedAt: Date.now(),
+      }
+      jobs.finish(claim.number, claim.fence, true)
+      db.prepare('INSERT INTO candidates VALUES(?,?,?)').run(repo, c.id, JSON.stringify(c))
+      return c.id
+    })
+  }
+
+  function stageBatch(input: {
+    candidateIds: string[]
+    parent: string
+    head: string
+    commits: Record<string, string>
+    core: boolean
+    bisectOf?: string
+    bisectGroupId?: string
+  }) {
+    return atomic(() => {
+      if (!input.candidateIds.length) throw Error('Empty batch.')
+      const all = new Map(list().map((c) => [c.id, c]))
+      const items = input.candidateIds.map((id) => {
+        const c = all.get(id)
+        if (!c || c.state !== 'queued') throw Error('Candidate changed before staging.')
+        return c
+      })
+      const batch: Batch = {
+        id: randomUUID(),
+        candidateIds: [...input.candidateIds],
+        authors: [...new Set(items.map((c) => c.claim.owner))],
+        issues: items.map((c) => c.claim.number),
+        paths: [...new Set(items.flatMap((c) => c.claim.scope.paths))],
+        core: input.core,
+        parent: input.parent,
+        head: input.head,
+        commits: { ...input.commits },
+        ...(input.bisectOf ? { bisectOf: input.bisectOf } : {}),
+        state: 'checking',
+        createdAt: Date.now(),
+      }
+      db.prepare('INSERT INTO candidate_batches VALUES(?,?,?)').run(repo, batch.id, JSON.stringify(batch))
+      for (const c of items) saveCandidate({ ...c, state: 'batched', batchId: batch.id })
+      if (input.bisectGroupId)
+        db.prepare('DELETE FROM candidate_bisects WHERE repo=? AND id=?').run(repo, input.bisectGroupId)
+      return batch
+    })
+  }
+
+  function take(agent: string, request: string, allowed: readonly Gate[]) {
+    return atomic(() => {
+      const records = receipts()
+      const activeBatches = batches().filter((b) => b.state === 'checking' && !b.blockReason)
+      const old = records.find((r) => r.request === request)
+      if (old) {
+        if (
+          old.agent !== agent ||
+          old.outcome !== 'active' ||
+          old.expires <= Date.now() ||
+          !allowed.includes(old.gate) ||
+          !activeBatches.some((b) => b.id === old.id && b.head === old.head && !b.authors.includes(agent))
+        )
+          throw Error('Reconcile the prior assignment.')
+        return old
+      }
+      if (
+        records.some((r) => r.agent === agent && r.outcome === 'active') ||
+        jobs.list().some((j) => j.owner === agent)
+      )
+        throw Error('Finish active work first.')
+
+      // Finish-first ordering: prioritize batches closest to landing (fewest missing gates),
+      // breaking ties by queue order (front of speculative chain first).
+      const ranked = activeBatches
+        .map((b, index) => ({ b, index, missing: missingFor(b, records) }))
+        .filter((x) => !x.b.authors.includes(agent) && x.missing.length > 0)
+        .sort((a, b) => a.missing.length - b.missing.length || a.index - b.index)
+
+      for (const { b, missing } of ranked) {
+        const gate = missing.find(
+          (g) =>
+            allowed.includes(g) &&
+            !records.some((r) => r.id === b.id && r.head === b.head && r.gate === g && r.outcome === 'active'),
+        )
+        if (!gate) continue
+        const item: Receipt = {
+          id: b.id,
+          head: b.head,
+          agent,
+          request,
+          gate,
+          fence: randomUUID(),
+          expires: Date.now() + 900000,
+          outcome: 'active',
+        }
+        db.prepare('INSERT INTO candidate_checks VALUES(?,?,?)').run(repo, request, JSON.stringify(item))
+        return item
+      }
+      return null
+    })
+  }
+
+  function report(
+    agent: string,
+    fence: string,
+    head: string,
+    outcome: 'pass' | 'blocked' | 'released',
+    count: number,
+    evidence: string,
+  ) {
+    return atomic(() => {
+      const records = receipts()
+      const r = records.find((x) => x.fence === fence && x.agent === agent && x.head === head)
+      if (!r) throw Error('Wrong worker or candidate.')
+      if (r.outcome !== 'active') {
+        if (r.outcome === outcome && r.count === count && r.evidence === evidence) return outcome
+        throw Error('Report changed.')
+      }
+      const b = batches().find((x) => x.id === r.id)
+      if (
+        outcome !== 'released' &&
+        (!b ||
+          b.state !== 'checking' ||
+          b.head !== head ||
+          r.expires <= Date.now() ||
+          !evidence.trim() ||
+          !Number.isSafeInteger(count) ||
+          count < 0 ||
+          (outcome === 'pass' && !count))
+      )
+        throw Error('Stale or empty result. Stop and release.')
+      const updated = { ...r, outcome, count, evidence }
+      db.prepare('UPDATE candidate_checks SET payload=? WHERE repo=? AND request=?').run(
+        JSON.stringify(updated),
+        repo,
+        r.request,
+      )
+      if (b && outcome === 'blocked' && !b.blockReason) {
+        saveBatch({ ...b, blockReason: `${r.gate}: ${evidence}` })
+      } else if (b && outcome === 'pass' && b.candidateIds.length === 1) {
+        const nextRecords = records.map((x) => (x.request === r.request ? updated : x))
+        if (!missingFor(b, nextRecords).length) {
+          const c = list().find((x) => x.id === b.candidateIds[0])
+          if (c) saveCandidate({ ...c, passedAloneOn: b.parent })
+        }
+      }
+      return outcome
+    })
+  }
+
+  function recover(agent: string, request: string) {
+    const prior = receipts().find((r) => r.agent === agent && r.request === request)
+    if (!prior || !['released', 'active'].includes(prior.outcome)) throw Error('Unknown or completed assignment.')
+    if (prior.outcome === 'active') report(agent, prior.fence, prior.head, 'released', 0, 'Confirmed stopped')
+    return { released: true }
+  }
+
+  function bisect(batchId: string) {
+    return atomic(() => {
+      const allBatches = batches()
+      const b = allBatches.find((x) => x.id === batchId)
+      if (!b || b.state !== 'checking' || !b.blockReason) throw Error('Batch is not awaiting bisection.')
+      const downstream = downstreamIds(b.head, allBatches)
+      const pruned = [b.head, ...supersedeLocked(downstream)]
+      saveBatch({ ...b, state: 'bisected' })
+
+      const allCandidates = new Map(list().map((c) => [c.id, c]))
+      if (b.candidateIds.length === 1) {
+        const c = allCandidates.get(b.candidateIds[0])!
+        const interaction = c.passedAloneOn && c.passedAloneOn !== b.parent
+        const reason = interaction ? `interaction_conflict: ${b.blockReason}` : b.blockReason
+        saveCandidate({ ...c, state: 'blocked', blockReason: reason, batchId: undefined })
+        return { action: 'isolated' as const, candidateId: c.id, issue: c.claim.number, reason, pruned }
+      }
+
+      const mid = Math.floor(b.candidateIds.length / 2)
+      const left = b.candidateIds.slice(0, mid)
+      const right = b.candidateIds.slice(mid)
+      for (const cid of b.candidateIds) {
+        const c = allCandidates.get(cid)
+        if (c && c.state === 'batched') saveCandidate({ ...c, state: 'queued', batchId: undefined })
+      }
+      for (const groupIds of [left, right]) {
+        const group: BisectGroup = { id: randomUUID(), parentBatchId: b.id, candidateIds: groupIds }
+        db.prepare('INSERT INTO candidate_bisects VALUES(?,?,?)').run(repo, group.id, JSON.stringify(group))
+      }
+      return { action: 'bisected' as const, left, right, parentBatchId: b.id, pruned }
+    })
+  }
+
+  function supersedeStale(tip: string) {
+    return atomic(() => {
+      const allBatches = batches()
+      const checking = allBatches.filter((b) => b.state === 'checking')
+      const valid = new Set<string>()
+      const validHeads = new Set<string>([tip])
+      let grew = true
+      while (grew) {
+        grew = false
+        for (const b of checking) {
+          if (valid.has(b.id) || !validHeads.has(b.parent)) continue
+          valid.add(b.id)
+          validHeads.add(b.head)
+          grew = true
+        }
+      }
+      const stale = new Set(checking.filter((b) => !valid.has(b.id)).map((b) => b.id))
+      return supersedeLocked(stale)
+    })
+  }
+
+  function blockCandidate(id: string, reason: string) {
+    return atomic(() => {
+      const c = list().find((x) => x.id === id)
+      if (!c || !['queued', 'batched'].includes(c.state)) return [] as string[]
+      let pruned: string[] = []
+      if (c.state === 'batched' && c.batchId) {
+        const allBatches = batches()
+        const b = allBatches.find((x) => x.id === c.batchId)
+        if (b && b.state === 'checking') {
+          const affected = new Set<string>([b.id, ...downstreamIds(b.head, allBatches)])
+          pruned = supersedeLocked(affected, id)
+        }
+      }
+      saveCandidate({ ...c, state: 'blocked', blockReason: reason, batchId: undefined })
+      return pruned
+    })
+  }
+
+  function withdrawLocked(id: string, owner?: string) {
+    const c = list().find((x) => x.id === id && (owner === undefined || x.claim.owner === owner))
+    if (!c || !['queued', 'batched', 'blocked', 'withdrawn'].includes(c.state))
+      throw Error('Stop active checks and reconcile publication first.')
+    if (c.state === 'withdrawn') return { id: c.id, number: c.claim.number, state: 'withdrawn' as const }
+    if (c.state === 'batched' && c.batchId) {
+      const allBatches = batches()
+      const b = allBatches.find((x) => x.id === c.batchId)
+      if (!b || b.state === 'publishing' || b.state === 'landed')
+        throw Error('Stop active checks and reconcile publication first.')
+      const affected = new Set<string>([b.id, ...downstreamIds(b.head, allBatches)])
+      if (receipts().some((r) => affected.has(r.id) && r.outcome === 'active'))
+        throw Error('Stop active checks and reconcile publication first.')
+      supersedeLocked(affected, id)
+    }
+    // Remove candidate from any pending bisect groups so it isn't re-staged.
+    for (const g of bisects()) {
+      if (!g.candidateIds.includes(id)) continue
+      const remaining = g.candidateIds.filter((cid) => cid !== id)
+      if (remaining.length)
+        db.prepare('UPDATE candidate_bisects SET payload=? WHERE repo=? AND id=?').run(
+          JSON.stringify({ ...g, candidateIds: remaining }),
+          repo,
+          g.id,
+        )
+      else db.prepare('DELETE FROM candidate_bisects WHERE repo=? AND id=?').run(repo, g.id)
+    }
+    saveCandidate({ ...c, state: 'withdrawn', batchId: undefined })
+    return { id: c.id, number: c.claim.number, state: 'withdrawn' as const }
+  }
+
+  function withdraw(id: string, owner: string) {
+    return atomic(() => withdrawLocked(id, owner))
+  }
+
+  function operatorWithdraw(id: string) {
+    return atomic(() => withdrawLocked(id))
+  }
+
+  function beginBatch(id: string, tip: string) {
+    return atomic(() => {
+      const all = batches()
+      const b = all.find((x) => x.id === id)
+      if (
+        !b ||
+        b.state !== 'checking' ||
+        b.blockReason ||
+        b.parent !== tip ||
+        missingFor(b, receipts()).length ||
+        all.some((other) => other.state === 'publishing')
+      )
+        throw Error('Not ready to publish.')
+      saveBatch({ ...b, state: 'publishing' })
+    })
+  }
+
+  function landBatch(id: string, tip: string) {
+    return atomic(() => {
+      const b = batches().find((x) => x.id === id)
+      if (!b || b.head !== tip || !['publishing', 'landed'].includes(b.state))
+        throw Error('Reconcile the remote tip.')
+      const landedAt = b.landedAt ?? Date.now()
+      saveBatch({ ...b, state: 'landed', landedAt })
+      const allCandidates = new Map(list().map((c) => [c.id, c]))
+      for (const cid of b.candidateIds) {
+        const c = allCandidates.get(cid)
+        if (!c) continue
+        saveCandidate({
+          ...c,
+          state: 'landed',
+          batchId: undefined,
+          landedSha: b.commits[cid] ?? tip,
+          landedAt,
+        })
+      }
+      return b
+    })
+  }
+
+  function pendingCount() {
+    return list().filter((c) => c.state === 'queued' || c.state === 'batched').length
+  }
+
+  function supersedeDownstream(rootHead: string) {
+    return atomic(() => supersedeLocked(downstreamIds(rootHead, batches())))
+  }
+
+  function abortPublishing(id: string) {
+    return atomic(() => {
+      const allBatches = batches()
+      const b = allBatches.find((x) => x.id === id)
+      if (!b || b.state !== 'publishing') throw Error('Batch is not publishing.')
+      const downstream = downstreamIds(b.head, allBatches)
+      const pruned = [b.head, ...supersedeLocked(downstream)]
+      saveBatch({ ...b, state: 'superseded' })
+      const allCandidates = new Map(list().map((c) => [c.id, c]))
+      for (const cid of b.candidateIds) {
+        const c = allCandidates.get(cid)
+        if (c && c.state === 'batched') saveCandidate({ ...c, state: 'queued', batchId: undefined })
+      }
+      return pruned
+    })
+  }
+
+  function clearBisect(id: string) {
+    atomic(() => {
+      db.prepare('DELETE FROM candidate_bisects WHERE repo=? AND id=?').run(repo, id)
+    })
+  }
+
+  return {
+    list,
+    batches,
+    bisects,
+    missingFor: (b: Batch) => missingFor(b, receipts()),
+    status,
+    metrics,
+    submit,
+    stageBatch,
+    take,
+    report,
+    recover,
+    bisect,
+    clearBisect,
+    supersedeStale,
+    supersedeDownstream,
+    abortPublishing,
+    blockCandidate,
+    withdraw,
+    operatorWithdraw,
+    beginBatch,
+    landBatch,
+    pendingCount,
+  }
+}
+
+export async function takeWork(options: {
+  queue: ReturnType<typeof candidates>
+  agent: string
+  requestId: string
+  allowed: readonly ('build' | Gate)[]
+  maxPending: number
+  hasActiveReservation: () => boolean
+  registerRole: (role: 'implement' | 'verify') => Promise<void> | void
+  takeBuild: () => Promise<unknown>
+}) {
+  const { queue, agent, requestId, allowed, maxPending, hasActiveReservation, registerRole, takeBuild } = options
+  const gatesAllowed = allowed.filter((g): g is Gate => g !== 'build')
+
+  // If this requestId already reserved an issue, resume that build path directly.
+  if (allowed.includes('build') && hasActiveReservation()) {
+    await registerRole('implement')
+    return takeBuild()
+  }
+
+  // Priority 1: Finish-first verification (unblocks front of merge queue, then parallel speculative batches).
+  if (gatesAllowed.length) {
+    await registerRole('verify')
+    const check = takeCandidate(queue, agent, requestId, allowed)
+    if (check.next === 'verify') return check
+    if ('reason' in check && check.reason === capacityFull) return check
+  }
+
+  // Priority 2: Build an independent ready issue unless merge queue WIP backpressure is reached.
+  if (allowed.includes('build')) {
+    const pending = queue.pendingCount()
+    if (pending >= maxPending) {
+      return {
+        next: 'wait' as const,
+        reason: `Merge queue saturated (${pending}/${maxPending} pending). Add verification compute or wait for landings.`,
+      }
+    }
+    await registerRole('implement')
+    return takeBuild()
+  }
+
+  return { next: 'wait' as const, reason: 'No verification check matches this worker.' }
+}
+
+export function takeCandidate(
+  queue: ReturnType<typeof candidates>,
+  agent: string,
+  requestId: string,
+  allowed: readonly ('build' | Gate)[],
+) {
+  try {
+    const check = queue.take(
+      agent,
+      requestId,
+      allowed.filter((g): g is Gate => g !== 'build'),
+    )
+    if (!check) return { next: 'wait' as const }
+    const batch = queue.batches().find((b) => b.id === check.id)
+    return {
+      next: 'verify' as const,
+      check,
+      ...(batch
+        ? {
+            candidate: {
+              id: batch.id,
+              batchId: batch.id,
+              number: batch.issues[0],
+              issues: batch.issues,
+              candidateIds: batch.candidateIds,
+              core: batch.core,
+              parent: batch.parent,
+              head: batch.head,
+              ref: 'refs/heads/bakery/check/' + batch.head,
+              scope: { paths: batch.paths, devices: [] as string[], dependsOn: [] as number[] },
+              commits: batch.commits,
+            },
+          }
+        : {}),
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message === capacityFull)
+      return { next: 'wait' as const, reason: capacityFull }
+    throw error
+  }
+}

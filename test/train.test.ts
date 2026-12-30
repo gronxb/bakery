@@ -114,7 +114,7 @@ test('intentional deferred CI cannot request approval before independent verific
   assert.equal(delivery.pulls[0].nextAction,'Request independent queue approval')
   const handoff={number:5,agent:'worker',issue:3,evidence:'built',at:1,base:p.base,head:p.head,
     next:'Return to owner',missing:['acceptance']}
-  const roster={maxActive:null,roster:[],checks:[],work:[handoff],awaitingMain:[],canMerge:false,canApprove:false}
+  const roster={activeCandidateChecks:0,maxActive:null,roster:[],checks:[],work:[handoff],awaitingMain:[],canMerge:false,canApprove:false}
   const next=()=>dashboard('o/r','local-coordinator-only',delivery,[],[],8,[],roster).pulls[0].nextAction
   assert.equal(next(),'Return to owner')
   handoff.next='Verify changes'

@@ -1,0 +1,667 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { CandidateInvalidError, candidates, gates } from '../candidates.ts'
+import { landingGit, integrate, isCoreScope } from '../landing.ts'
+import { reservations, plan } from '../queue.ts'
+import { team } from '../team.ts'
+import { ticket } from '../src/issues.ts'
+
+const repo = 'org/repo'
+const validate = async () => {}
+
+function fixture(t: test.TestContext, count = 12) {
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-direct-'))
+  const remote = join(dir, 'remote.git')
+  const directory = join(dir, 'writer.git')
+  const db = new DatabaseSync(join(dir, 'ledger'))
+  const peer = new DatabaseSync(join(dir, 'ledger'))
+  t.after(() => {
+    db.close()
+    peer.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim()
+  git('init', '--bare', '--initial-branch=main', remote)
+  git('init', '--bare', directory)
+  git('init', '--initial-branch=main')
+  for (const path of [dir, directory]) {
+    git('-C', path, 'config', 'user.name', 'Test')
+    git('-C', path, 'config', 'user.email', 'test@example.invalid')
+  }
+  git('commit', '--allow-empty', '-m', 'root')
+  git('push', remote, 'HEAD:main')
+  const base = git('rev-parse', 'HEAD')
+  const queue = candidates(db, repo)
+  const other = candidates(peer, repo)
+  const jobs = reservations(db, repo)
+  const writer = landingGit({ repo, directory, remote, target: 'main', workers: {} })
+  const rows = Array.from({ length: count }, (_, idx) => {
+    const number = idx + 1
+    return ticket({
+      number,
+      title: 'Change ' + number,
+      url: 'issue/' + number,
+      repository: { nameWithOwner: repo },
+      state: 'OPEN',
+      updatedAt: 'r1',
+      labels: { nodes: [{ name: 'bakery:ready' }] },
+      assignees: { nodes: [] },
+      subIssues: { totalCount: 0 },
+      body: '```bakery\n{"paths":["file' + number + '"]}\n```',
+    })
+  })
+  const submit = (n: number, opts?: { core?: boolean; fromBase?: string; content?: string }) => {
+    const parent = opts?.fromBase ?? base
+    git('switch', '--detach', parent)
+    writeFileSync(join(dir, 'file' + n), opts?.content ?? 'value ' + n)
+    git('add', 'file' + n)
+    git('commit', '-m', 'change ' + n)
+    const source = git('rev-parse', 'HEAD')
+    git('push', remote, 'HEAD:refs/heads/input/' + n)
+    const claim = jobs.claim(rows, n, 'worker' + n, 'request' + n, 'r1', rows[n - 1].scope)
+    assert.throws(() => writer.inspect(source, { ...claim, scope: { ...claim.scope, paths: ['other'] } }, parent))
+    writer.inspect(source, claim, parent)
+    const id = queue.submit(claim, source, parent, { core: opts?.core })
+    assert.equal(queue.submit(claim, source, parent, { core: opts?.core }), id)
+    assert.throws(() => jobs.finish(n, claim.fence, true))
+    return id
+  }
+  let seq = 0
+  function passBatch(head: string) {
+    for (const gate of gates) {
+      const r = queue.take('reader-' + gate, `pass-${++seq}-${gate}`, [gate])
+      assert.ok(r, 'expected check for ' + gate)
+      assert.equal(r.head, head)
+      queue.report(r.agent, r.fence, head, 'pass', 1, 'checked')
+    }
+  }
+  return { db, dir, queue, other, submit, jobs, rows, base, writer, passBatch, git, remote }
+}
+
+test('distinct devices share a fenced assignment and reject self-review, empty, expired and replayed results', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 })
+  const { db, queue, other, submit, jobs, rows, writer } = fixture(t, 3)
+  const id = submit(1)
+  assert.deepEqual(
+    plan(rows, jobs.list(), 3).ready.map((r) => r.number),
+    [2, 3],
+  )
+  assert.equal(queue.take('linux', 'early', ['linux']), null)
+  await integrate(queue, writer, validate)
+  assert.equal(queue.take('worker1', 'self', ['review']), null)
+  const r = queue.take('one', 'retry', ['linux'])
+  assert.ok(r)
+  assert.deepEqual(other.take('one', 'retry', ['linux']), r)
+  assert.equal(other.take('two', 'other', ['linux']), null)
+  team(db, repo).setCapacity(1)
+  assert.throws(() => other.take('two', 'more', ['windows']), /capacity/)
+  assert.throws(() => jobs.claim(rows, 2, 'another', 'another', 'r1', rows[1].scope), /capacity/)
+  assert.throws(() => queue.report('two', r.fence, r.head, 'pass', 1, 'wrong worker'))
+  assert.throws(() => queue.report('one', r.fence, r.head, 'pass', 0, 'no tests'))
+  t.mock.timers.tick(901000)
+  assert.equal(other.take('two', 'takeover', ['linux']), null)
+  assert.throws(() => queue.report('one', r.fence, r.head, 'pass', 1, 'late'))
+  assert.throws(() => queue.withdraw(id, 'worker1'))
+  other.report('one', r.fence, r.head, 'released', 0, 'stopped')
+  const retry = other.take('two', 'new', ['linux'])
+  assert.ok(retry)
+  assert.notEqual(retry.fence, r.fence)
+  other.report('two', retry.fence, retry.head, 'pass', 2, 'ran suite')
+  queue.report('two', retry.fence, retry.head, 'pass', 2, 'ran suite')
+  assert.throws(() => other.report('two', retry.fence, retry.head, 'blocked', 2, 'changed'))
+  assert.ok(!JSON.stringify(queue.status()).includes(retry.fence))
+})
+
+test('test two speculative batches in parallel and recover a lost acknowledgement without replaying a push', async (t) => {
+  const { queue, other, submit, base, writer, git, remote } = fixture(t, 3)
+  submit(1)
+  submit(2)
+  const staged = await integrate(queue, writer, validate, { maxBatchSize: 1, pipelineDepth: 2 })
+  assert.equal(staged.next, 'verify')
+  assert.equal(staged.batches.length, 2)
+  const [first, second] = staged.batches
+  assert.equal(writer.tip(), base)
+
+  for (const gate of gates) {
+    const r = queue.take(gate, 'first' + gate, [gate])
+    const s = other.take('peer-' + gate, 'second' + gate, [gate])
+    assert.equal(r.head, first.head)
+    assert.equal(s.head, second.head)
+    other.report(s.agent, s.fence, s.head, 'pass', 2, 'passed')
+    queue.report(gate, r.fence, first.head, 'pass', 1, 'checked')
+  }
+
+  // Lost acknowledgement during advance is recovered cleanly without replaying.
+  await assert.rejects(
+    integrate(
+      queue,
+      {
+        ...writer,
+        advance(parent, head, count) {
+          writer.advance(parent, head, count)
+          throw Error('lost acknowledgement')
+        },
+      },
+      validate,
+    ),
+    /lost/,
+  )
+  assert.equal((await integrate(other, writer, validate)).next, 'recovered')
+  assert.equal(writer.tip(), first.head)
+  assert.equal((await integrate(other, writer, validate)).head, second.head)
+  assert.equal(writer.tip(), second.head)
+  assert.throws(() => writer.advance(base, second.head, 1))
+  assert.equal(git('-C', remote, 'rev-list', '--merges', '--count', 'main'), '0')
+  assert.equal(git('-C', remote, 'for-each-ref', 'refs/heads/bakery/check/'), '')
+  assert.equal((await integrate(queue, writer, validate)).next, 'idle')
+})
+
+test('a failed predecessor is isolated and invalidates every downstream pass on the old SHA', async (t) => {
+  const { queue, submit, writer, passBatch, base } = fixture(t, 3)
+  submit(1)
+  submit(2)
+  const staged = await integrate(queue, writer, validate, { maxBatchSize: 1, pipelineDepth: 2 })
+  assert.equal(staged.next, 'verify')
+  const [first, second] = staged.batches
+
+  const checks = gates.map((g) => queue.take(g, 'old' + g, [g]))
+  // Second batch passes on top of first before first fails Windows.
+  for (const g of gates) {
+    const r = queue.take('peer-' + g, 'sec-' + g, [g])
+    assert.equal(r.head, second.head)
+    queue.report(r.agent, r.fence, second.head, 'pass', 1, 'ok')
+  }
+  for (const r of checks)
+    queue.report(r.agent, r.fence, first.head, r.gate === 'windows' ? 'blocked' : 'pass', 1, 'result')
+
+  const rebuilt = await integrate(queue, writer, validate, { maxBatchSize: 1, pipelineDepth: 2 })
+  assert.equal(rebuilt.next, 'verify')
+  assert.notEqual(rebuilt.head, second.head)
+  assert.deepEqual(queue.status().batches[0].missing, gates)
+  assert.equal((await integrate(queue, writer, validate)).next, 'wait')
+  assert.equal(writer.tip(), base)
+  passBatch(rebuilt.head)
+  assert.equal((await integrate(queue, writer, validate)).next, 'landed')
+  assert.equal(writer.tip(), rebuilt.head)
+})
+
+test('a parallel builder whose base is an ancestor of an advanced main still stacks cleanly and orphan bases fail', async (t) => {
+  const { queue, submit, writer, passBatch, base, git } = fixture(t, 3)
+  submit(1)
+  const first = await integrate(queue, writer, validate)
+  assert.equal(first.next, 'verify')
+  passBatch(first.head)
+  assert.equal((await integrate(queue, writer, validate)).next, 'landed')
+  const advanced = writer.tip()
+  assert.notEqual(advanced, base)
+  writer.fetchCommit(advanced)
+  writer.isAncestor(base, advanced)
+
+  submit(2)
+  const stacked = await integrate(queue, writer, validate)
+  assert.equal(stacked.next, 'verify')
+  assert.notEqual(stacked.head, base)
+  passBatch(stacked.head)
+  assert.equal((await integrate(queue, writer, validate)).next, 'landed')
+  assert.equal(writer.tip(), stacked.head)
+
+  git('checkout', '--orphan', 'orphan-test')
+  git('rm', '-rf', '.')
+  git('commit', '--allow-empty', '-m', 'orphan')
+  const orphan = git('rev-parse', 'HEAD')
+  assert.throws(() => writer.isAncestor(orphan, writer.tip()), /not on the target branch/)
+})
+
+test('batches up to 3 normal changes, isolates core changes alone, stacks speculatively and lands linearly', async (t) => {
+  assert.equal(isCoreScope(['packages/core/runtime.ts'], [], ['packages/core']), true)
+  assert.equal(isCoreScope(['src/ui/button.tsx'], ['ios-sim'], []), true)
+  assert.equal(isCoreScope(['src/ui/button.tsx'], [], ['packages/core']), false)
+
+  const { queue, submit, writer, base, git, remote } = fixture(t, 7)
+  submit(1)
+  submit(2)
+  submit(3)
+  submit(4, { core: true })
+  submit(5)
+  submit(6)
+  submit(7)
+
+  const staged = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 4 })
+  assert.equal(staged.next, 'verify')
+  assert.equal(staged.batches.length, 3)
+  assert.deepEqual(staged.batches[0].issues, [1, 2, 3])
+  assert.equal(staged.batches[0].core, false)
+  assert.deepEqual(staged.batches[1].issues, [4])
+  assert.equal(staged.batches[1].core, true)
+  assert.deepEqual(staged.batches[2].issues, [5, 6, 7])
+  assert.equal(staged.batches[2].core, false)
+
+  // Verify all 3 batches in parallel (12 checks total for 7 commits instead of 28).
+  let checksRun = 0
+  for (let b = 0; b < 3; b++) {
+    for (const gate of gates) {
+      const r = queue.take(`v-${b}-${gate}`, `req-${b}-${gate}`, [gate])
+      assert.ok(r)
+      queue.report(r.agent, r.fence, r.head, 'pass', 1, 'passed')
+      checksRun++
+    }
+  }
+  assert.equal(checksRun, 12)
+
+  // Land all 3 batches consecutively without re-verifying!
+  for (const expectedIssues of [[1, 2, 3], [4], [5, 6, 7]]) {
+    const landed = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 4 })
+    assert.equal(landed.next, 'landed')
+    assert.deepEqual(landed.landed, expectedIssues)
+  }
+  assert.equal(git('-C', remote, 'rev-list', '--count', base + '..main'), '7')
+  assert.equal(git('-C', remote, 'rev-list', '--merges', '--count', 'main'), '0')
+  assert.equal(git('-C', remote, 'for-each-ref', 'refs/heads/bakery/check/'), '')
+  assert.equal(queue.metrics().landedCandidates, 7)
+  assert.equal(queue.metrics().landedBatches, 3)
+})
+
+test('automatic parallel bisection isolates one faulty change inside a batch of 3 and lands both clean siblings', async (t) => {
+  const { queue, submit, writer, base, git, remote } = fixture(t, 3)
+  submit(1)
+  submit(2) // faulty on windows
+  submit(3)
+
+  const initial = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 3 })
+  assert.equal(initial.next, 'verify')
+  assert.deepEqual(initial.batches[0].issues, [1, 2, 3])
+
+  // Windows fails the batch of 3 -> immediately stops further checks on the broken batch.
+  const win1 = queue.take('win-a', 'w1', ['windows'])
+  assert.ok(win1)
+  queue.report('win-a', win1.fence, win1.head, 'blocked', 1, 'test_2 failed on windows')
+  assert.equal(queue.take('mac-a', 'm1', ['macos']), null)
+
+  // Integrate bisects [1, 2, 3] into [1] and [2, 3] in parallel directly on base!
+  const split1 = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 3 })
+  assert.equal(split1.next, 'verify')
+  assert.equal(split1.batches.length, 2)
+  assert.deepEqual(split1.batches[0].issues, [1])
+  assert.deepEqual(split1.batches[1].issues, [2, 3])
+  assert.equal(split1.batches[0].parent, base)
+  assert.equal(split1.batches[1].parent, base)
+
+  // [1] passes all 4 gates, while [2, 3] fails Windows in the SAME parallel wave!
+  for (const gate of gates) {
+    const r = queue.take('v1-' + gate, 'r1-' + gate, [gate])
+    assert.equal(r.head, split1.batches[0].head)
+    queue.report(r.agent, r.fence, r.head, 'pass', 1, 'ok')
+  }
+  const win2 = queue.take('win-b', 'w2', ['windows'])
+  assert.equal(win2.head, split1.batches[1].head)
+  queue.report('win-b', win2.fence, win2.head, 'blocked', 1, 'test_2 failed on windows')
+
+  // Next integrate bisects [2, 3] AND lands [1] immediately!
+  const land1 = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 3 })
+  assert.equal(land1.next, 'landed')
+  assert.deepEqual(land1.landed, [1])
+
+  // Next integrate stages [2] and [3] in parallel directly on top of [1]!
+  const split2 = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 3 })
+  assert.equal(split2.next, 'verify')
+  assert.equal(split2.batches.length, 2)
+  assert.deepEqual(split2.batches[0].issues, [2])
+  assert.deepEqual(split2.batches[1].issues, [3])
+
+  // [2] fails windows; [3] passes all 4 gates!
+  const win3 = queue.take('win-c', 'w3', ['windows'])
+  assert.equal(win3.head, split2.batches[0].head)
+  queue.report('win-c', win3.fence, win3.head, 'blocked', 1, 'test_2 failed on windows')
+  for (const gate of gates) {
+    const r = queue.take('v3-' + gate, 'r3-' + gate, [gate])
+    assert.equal(r.head, split2.batches[1].head)
+    queue.report(r.agent, r.fence, r.head, 'pass', 1, 'ok')
+  }
+
+  // Integrate isolates [2] as blocked AND lands [3]!
+  const land3 = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 3 })
+  assert.equal(land3.next, 'landed')
+  assert.deepEqual(land3.landed, [3])
+  assert.equal((await integrate(queue, writer, validate)).next, 'idle')
+
+  const states = Object.fromEntries(queue.list().map((c) => [c.claim.number, c.state]))
+  assert.deepEqual(states, { 1: 'landed', 2: 'blocked', 3: 'landed' })
+  assert.match(queue.list().find((c) => c.claim.number === 2)!.blockReason!, /windows: test_2 failed/)
+  assert.equal(git('-C', remote, 'rev-list', '--count', base + '..main'), '2')
+  assert.equal(git('-C', remote, 'rev-list', '--merges', '--count', 'main'), '0')
+})
+
+test('interaction quarantine lands one change and never lands an untested incompatible pair', async (t) => {
+  const { queue, submit, writer, base, git, remote } = fixture(t, 2)
+  submit(1)
+  submit(2)
+
+  // Batch [1, 2] fails linux together.
+  const b1 = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 3 })
+  assert.equal(b1.next, 'verify')
+  const l1 = queue.take('lin-1', 'l1', ['linux'])
+  queue.report('lin-1', l1.fence, l1.head, 'blocked', 1, 'symbol clash when combined')
+
+  // Parallel bisect stages [1] and [2] on base; BOTH pass individually on base!
+  const split = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 3 })
+  assert.equal(split.next, 'verify')
+  assert.equal(split.batches.length, 2)
+  for (let i = 0; i < 2; i++) {
+    for (const gate of gates) {
+      const r = queue.take(`v-${i}-${gate}`, `p-${i}-${gate}`, [gate])
+      queue.report(r.agent, r.fence, r.head, 'pass', 1, 'ok alone')
+    }
+  }
+
+  // [1] lands on main; [2] is invalidated because main moved and must be retested on top of [1]!
+  const land1 = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 3 })
+  assert.equal(land1.next, 'landed')
+  assert.deepEqual(land1.landed, [1])
+
+  const retest2 = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 3 })
+  assert.equal(retest2.next, 'verify')
+  assert.deepEqual(retest2.batches[0].issues, [2])
+  assert.equal(retest2.batches[0].parent, land1.head)
+
+  // [2] fails again when stacked on [1] -> quarantined specifically as interaction_conflict!
+  const l2 = queue.take('lin-2', 'l2', ['linux'])
+  queue.report('lin-2', l2.fence, l2.head, 'blocked', 1, 'symbol clash when combined')
+  const done = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 3 })
+  assert.equal(done.next, 'idle')
+
+  const c2 = queue.list().find((c) => c.claim.number === 2)!
+  assert.equal(c2.state, 'blocked')
+  assert.match(c2.blockReason!, /^interaction_conflict: linux: symbol clash/)
+  assert.equal(git('-C', remote, 'rev-list', '--count', base + '..main'), '1')
+})
+
+test('a merge conflict or invalidated issue is auto-blocked without head-of-line stalling clean work', async (t) => {
+  const { dir, queue, submit, writer, passBatch, base, git, remote } = fixture(t, 3)
+  submit(1, { content: 'candidate 1 version\n' })
+  submit(2)
+  submit(3)
+
+  // External push to main modifies file1 with conflicting content.
+  git('switch', '--detach', base)
+  writeFileSync(join(dir, 'file1'), 'conflicting main version\n')
+  git('add', 'file1')
+  git('commit', '-m', 'external main edit')
+  git('push', remote, 'HEAD:main')
+
+  // Issue #2 also becomes invalid on GitHub; #3 is clean.
+  const customValidate = async (c: { claim: { number: number } }) => {
+    if (c.claim.number === 2) throw new CandidateInvalidError('issue_closed')
+  }
+  const staged = await integrate(queue, writer, customValidate, { maxBatchSize: 3, pipelineDepth: 3 })
+  assert.equal(staged.next, 'verify')
+  assert.equal(staged.batches.length, 1)
+  assert.deepEqual(staged.batches[0].issues, [3])
+
+  passBatch(staged.batches[0].head)
+  const landed = await integrate(queue, writer, customValidate)
+  assert.equal(landed.next, 'landed')
+  assert.deepEqual(landed.landed, [3])
+
+  const byNum = Object.fromEntries(queue.list().map((c) => [c.claim.number, c]))
+  assert.equal(byNum[1].state, 'blocked')
+  assert.equal(byNum[1].blockReason, 'merge_conflict')
+  assert.equal(byNum[2].state, 'blocked')
+  assert.equal(byNum[2].blockReason, 'issue_closed')
+  assert.equal(byNum[3].state, 'landed')
+})
+
+test('scaling compute from 1x serial to 4x batched speculative fleet reduces waves and check runs while landing all clean work', async (t) => {
+  async function runScenario(opts: { workersPerGate: number; maxBatchSize: number; pipelineDepth: number }) {
+    const f = fixture(t, 12)
+    // 10 normal clean + 1 core clean (#5) + 1 faulty Windows change (#8)
+    for (let n = 1; n <= 12; n++) f.submit(n, { core: n === 5 })
+
+    let waves = 0
+    let totalChecks = 0
+    let reqSeq = 0
+    while (waves < 100) {
+      // Drain all ready landings and stage up to pipelineDepth.
+      let step = await integrate(f.queue, f.writer, validate, {
+        maxBatchSize: opts.maxBatchSize,
+        pipelineDepth: opts.pipelineDepth,
+      })
+      while (step.next === 'landed' || step.next === 'recovered') {
+        step = await integrate(f.queue, f.writer, validate, {
+          maxBatchSize: opts.maxBatchSize,
+          pipelineDepth: opts.pipelineDepth,
+        })
+      }
+      if (step.next === 'idle') break
+
+      // One parallel verification wave across all workersPerGate × 4 gates.
+      waves++
+      const taken: { agent: string; fence: string; head: string; gate: string; issues: number[] }[] = []
+      const batchById = new Map(f.queue.batches().map((b) => [b.id, b]))
+      for (const gate of gates) {
+        for (let w = 0; w < opts.workersPerGate; w++) {
+          const agent = `fleet-${gate}-${w}`
+          const r = f.queue.take(agent, `w-${++reqSeq}`, [gate])
+          if (!r) break
+          taken.push({ agent, fence: r.fence, head: r.head, gate, issues: batchById.get(r.id)!.issues })
+        }
+      }
+      assert.ok(taken.length > 0, 'expected verification progress in wave ' + waves)
+      for (const item of taken) {
+        totalChecks++
+        const fails = item.gate === 'windows' && item.issues.includes(8)
+        f.queue.report(item.agent, item.fence, item.head, fails ? 'blocked' : 'pass', 1, fails ? 'bug #8' : 'ok')
+      }
+    }
+
+    const landed = f.queue.list().filter((c) => c.state === 'landed').map((c) => c.claim.number)
+    const blocked = f.queue.list().filter((c) => c.state === 'blocked').map((c) => c.claim.number)
+    assert.deepEqual(landed, [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12])
+    assert.deepEqual(blocked, [8])
+    assert.equal(f.git('-C', f.remote, 'rev-list', '--count', f.base + '..main'), '11')
+    assert.equal(f.git('-C', f.remote, 'rev-list', '--merges', '--count', 'main'), '0')
+    return { waves, totalChecks, metrics: f.queue.metrics() }
+  }
+
+  const serial1x = await runScenario({ workersPerGate: 1, maxBatchSize: 1, pipelineDepth: 1 })
+  const scaled4x = await runScenario({ workersPerGate: 4, maxBatchSize: 3, pipelineDepth: 4 })
+
+  assert.ok(
+    scaled4x.waves < serial1x.waves,
+    `expected 4x fleet waves (${scaled4x.waves}) < 1x serial waves (${serial1x.waves})`,
+  )
+  assert.ok(
+    scaled4x.totalChecks < serial1x.totalChecks,
+    `expected 4x batched checks (${scaled4x.totalChecks}) < 1x unbatched checks (${serial1x.totalChecks})`,
+  )
+  assert.equal(scaled4x.metrics.landedCandidates, 11)
+  assert.ok(scaled4x.metrics.avgBatchSize > 1)
+  assert.ok(scaled4x.metrics.bisectedBatches > 0)
+})
+
+test('speculative downstream failure never permanently quarantines a clean singleton behind a broken predecessor', async (t) => {
+  const { queue, submit, writer, passBatch } = fixture(t, 4)
+  submit(1) // broken on linux
+  submit(2)
+  submit(3)
+  submit(4, { core: true }) // clean singleton stacked speculatively on [1,2,3]
+
+  const staged = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 2 })
+  assert.equal(staged.next, 'verify')
+  assert.equal(staged.batches.length, 2)
+  const [front, spec] = staged.batches
+  assert.deepEqual(front.issues, [1, 2, 3])
+  assert.deepEqual(spec.issues, [4])
+
+  // Speculative batch [4] reports blocked 1s BEFORE front batch [1, 2, 3] fails!
+  const l0 = queue.take('lin-a', 'la', ['linux'])
+  const l1 = queue.take('lin-b', 'lb', ['linux'])
+  assert.equal(l0.head, front.head)
+  assert.equal(l1.head, spec.head)
+  queue.report('lin-b', l1.fence, l1.head, 'blocked', 1, 'inherited bug from #1')
+
+  // Integrate must NOT isolate clean #4 yet because spec.parent !== tip!
+  const waiting = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 2 })
+  assert.equal(waiting.next, 'wait')
+  assert.equal(queue.list().find((c) => c.claim.number === 4)?.state, 'batched')
+
+  // Now front batch fails -> bisects [1, 2, 3] and supersedes spec [4] back to queued!
+  queue.report('lin-a', l0.fence, l0.head, 'blocked', 1, 'bug in #1')
+  const split = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 2 })
+  assert.equal(split.next, 'verify')
+  assert.equal(queue.list().find((c) => c.claim.number === 4)?.state, 'queued')
+
+  // #1 fails alone, [2, 3] passes, and clean #4 later stages on main and lands!
+  const f1 = queue.take('lin-c', 'lc', ['linux'])
+  assert.equal(f1.head, split.batches[0].head)
+  queue.report('lin-c', f1.fence, f1.head, 'blocked', 1, 'bug in #1')
+  for (const gate of gates) {
+    const r = queue.take('v23-' + gate, 'r23-' + gate, [gate])
+    assert.equal(r.head, split.batches[1].head)
+    queue.report(r.agent, r.fence, r.head, 'pass', 1, 'ok')
+  }
+  const landed23 = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 2 })
+  assert.equal(landed23.next, 'landed')
+  assert.deepEqual(landed23.landed, [2, 3])
+
+  const staged4 = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 2 })
+  assert.equal(staged4.next, 'verify')
+  assert.deepEqual(staged4.batches[0].issues, [4])
+  passBatch(staged4.batches[0].head)
+  const landed4 = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 2 })
+  assert.equal(landed4.next, 'landed')
+  assert.deepEqual(landed4.landed, [4])
+  assert.equal(queue.list().find((c) => c.claim.number === 1)?.state, 'blocked')
+})
+
+test('transient GitHub outages abort integrate without blocking clean candidates', async (t) => {
+  const { queue, submit, writer, passBatch } = fixture(t, 2)
+  submit(1)
+  submit(2)
+  const outage = async () => {
+    throw Error('GitHub App request failed (502).')
+  }
+  await assert.rejects(integrate(queue, writer, outage, { maxBatchSize: 3, pipelineDepth: 2 }), /502/)
+  assert.deepEqual(
+    queue.list().map((c) => c.state),
+    ['queued', 'queued'],
+  )
+
+  // Once GitHub recovers, stage and verify; an outage right before landing must also preserve the batch!
+  const staged = await integrate(queue, writer, validate, { maxBatchSize: 3, pipelineDepth: 2 })
+  assert.equal(staged.next, 'verify')
+  passBatch(staged.batches[0].head)
+  await assert.rejects(integrate(queue, writer, outage), /502/)
+  assert.equal(queue.batches()[0].state, 'checking')
+
+  const landed = await integrate(queue, writer, validate)
+  assert.equal(landed.next, 'landed')
+  assert.deepEqual(landed.landed, [1, 2])
+})
+
+test('batch packing preserves at least one independent verifier per gate on mixed build+linux fleets', async (t) => {
+  const { queue, submit, writer } = fixture(t, 3)
+  submit(1) // worker1
+  submit(2) // worker2
+  submit(3) // worker3
+  // Fleet has 3 mixed Linux workers (matching authors worker1/worker2/worker3) plus macos/windows/review peers.
+  const activeSlots = [
+    { slot: 'worker1', roles: ['build', 'linux'] as const },
+    { slot: 'worker2', roles: ['build', 'linux'] as const },
+    { slot: 'worker3', roles: ['build', 'linux'] as const },
+    { slot: 'win-1', roles: ['windows', 'review'] as const },
+    { slot: 'mac-1', roles: ['macos'] as const },
+  ]
+  const staged = await integrate(queue, writer, validate, {
+    maxBatchSize: 3,
+    pipelineDepth: 2,
+    activeSlots,
+  })
+  assert.equal(staged.next, 'verify')
+  assert.equal(staged.batches.length, 2)
+  // Batch 1 caps at [1, 2] so worker3 remains an independent linux verifier; Batch 2 holds [3] for worker1/worker2!
+  assert.deepEqual(staged.batches[0].issues, [1, 2])
+  assert.deepEqual(staged.batches[1].issues, [3])
+
+  const l1 = queue.take('worker3', 'lin-b1', ['linux'])
+  assert.equal(l1?.head, staged.batches[0].head)
+  const l2 = queue.take('worker1', 'lin-b2', ['linux'])
+  assert.equal(l2?.head, staged.batches[1].head)
+})
+
+test('external fast-forward advance during publishing recovers cleanly both before and after advance', async (t) => {
+  // Case A: external commit lands BEFORE our advance (--force-with-lease rejects push).
+  {
+    const { dir, queue, submit, writer, passBatch, base, git, remote } = fixture(t, 2)
+    submit(1)
+    const staged = await integrate(queue, writer, validate)
+    assert.equal(staged.next, 'verify')
+    passBatch(staged.batches[0].head)
+
+    // External fast-forward to an unrelated file right before advance().
+    await assert.rejects(
+      integrate(
+        queue,
+        {
+          ...writer,
+          advance(parent, head, count) {
+            git('switch', '--detach', base)
+            writeFileSync(join(dir, 'external.txt'), 'ext\n')
+            git('add', 'external.txt')
+            git('commit', '-m', 'external push')
+            git('push', remote, 'HEAD:main')
+            writer.advance(parent, head, count)
+          },
+        },
+        validate,
+      ),
+    )
+    assert.equal(queue.batches()[0].state, 'publishing')
+
+    // Next integrate aborts publishing, restacks #1 onto external commit, and lands cleanly!
+    const restacked = await integrate(queue, writer, validate)
+    assert.equal(restacked.next, 'verify')
+    assert.notEqual(restacked.head, staged.batches[0].head)
+    passBatch(restacked.head)
+    const landed = await integrate(queue, writer, validate)
+    assert.equal(landed.next, 'landed')
+    assert.deepEqual(landed.landed, [1])
+  }
+
+  // Case B: our push succeeds, then an external commit lands ON TOP of our head before we record landed.
+  {
+    const { dir, queue, submit, writer, passBatch, git, remote } = fixture(t, 2)
+    submit(1)
+    const staged = await integrate(queue, writer, validate)
+    assert.equal(staged.next, 'verify')
+    passBatch(staged.batches[0].head)
+
+    await assert.rejects(
+      integrate(
+        queue,
+        {
+          ...writer,
+          advance(parent, head, count) {
+            writer.advance(parent, head, count)
+            git('switch', '--detach', head)
+            writeFileSync(join(dir, 'after.txt'), 'after\n')
+            git('add', 'after.txt')
+            git('commit', '-m', 'external after')
+            git('push', remote, 'HEAD:main')
+            throw Error('lost ack after external push')
+          },
+        },
+        validate,
+      ),
+      /lost ack/,
+    )
+    const recovered = await integrate(queue, writer, validate)
+    assert.equal(recovered.next, 'recovered')
+    assert.equal(recovered.head, staged.batches[0].head)
+    assert.equal(queue.list().find((c) => c.claim.number === 1)?.state, 'landed')
+  }
+})

@@ -28,18 +28,35 @@ export function team(db: DatabaseSync, repo: string) {
   db.exec(`CREATE TABLE IF NOT EXISTS agents(repo TEXT, agent TEXT, payload TEXT, seen INTEGER, PRIMARY KEY(repo,agent));
     CREATE TABLE IF NOT EXISTS landings(repo TEXT, issue INTEGER, number INTEGER, head TEXT, sha TEXT, PRIMARY KEY(repo,issue));
     CREATE TABLE IF NOT EXISTS reports(repo TEXT, fence TEXT, payload TEXT, PRIMARY KEY(repo,fence));
+    CREATE TABLE IF NOT EXISTS candidate_checks(repo TEXT, request TEXT, payload TEXT, PRIMARY KEY(repo,request));
+    CREATE TABLE IF NOT EXISTS candidate_batches(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id));
     CREATE TABLE IF NOT EXISTS slices(repo TEXT, request TEXT, payload TEXT, PRIMARY KEY(repo,request));`)
   db.exec('CREATE TABLE IF NOT EXISTS capacity(repo TEXT PRIMARY KEY, slots INTEGER CHECK(slots BETWEEN 1 AND 64))')
   // Check at insertion under the writer lock, including claims from other MCP processes.
-  for (const table of ['reservations', 'inspections', 'slices']) {
-    db.exec(`CREATE TRIGGER IF NOT EXISTS limit_${table} BEFORE INSERT ON ${table}
+  for (const table of ['reservations', 'inspections', 'slices', 'candidate_checks']) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS fleet_limit_${table} BEFORE INSERT ON ${table}
       WHEN (SELECT slots FROM capacity WHERE repo=NEW.repo) IS NOT NULL
       BEGIN
         SELECT RAISE(ABORT, '${capacityFull}') WHERE
           (SELECT count(*) FROM reservations WHERE repo=NEW.repo AND released=0) +
           (SELECT count(*) FROM inspections WHERE repo=NEW.repo AND json_extract(payload,'$.outcome')='active') +
+          (SELECT count(*) FROM candidate_checks WHERE repo=NEW.repo AND json_extract(payload,'$.outcome')='active') +
           (SELECT count(*) FROM slices WHERE repo=NEW.repo AND json_extract(payload,'$.outcome')='active')
           >= (SELECT slots FROM capacity WHERE repo=NEW.repo);
+      END`)
+  }
+  // A slot is exclusive across implementation, PR inspection and both verification paths.
+  for (const [table, field] of Object.entries({
+    reservations: 'owner', inspections: 'owner', slices: 'agent', candidate_checks: 'agent',
+  })) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS slot_${table} BEFORE INSERT ON ${table}
+      WHEN instr(json_extract(NEW.payload,'$.${field}'),'@') > 0
+      BEGIN
+        SELECT RAISE(ABORT,'Finish active work first.') WHERE
+          EXISTS (SELECT 1 FROM reservations WHERE repo=NEW.repo AND released=0 AND json_extract(payload,'$.owner')=json_extract(NEW.payload,'$.${field}'))
+          OR EXISTS (SELECT 1 FROM inspections WHERE repo=NEW.repo AND json_extract(payload,'$.outcome')='active' AND json_extract(payload,'$.owner')=json_extract(NEW.payload,'$.${field}'))
+          OR EXISTS (SELECT 1 FROM slices WHERE repo=NEW.repo AND json_extract(payload,'$.outcome')='active' AND json_extract(payload,'$.agent')=json_extract(NEW.payload,'$.${field}'))
+          OR EXISTS (SELECT 1 FROM candidate_checks WHERE repo=NEW.repo AND json_extract(payload,'$.outcome')='active' AND json_extract(payload,'$.agent')=json_extract(NEW.payload,'$.${field}'));
       END`)
   }
   function maxActive() {
@@ -52,7 +69,7 @@ export function team(db: DatabaseSync, repo: string) {
   }
   // Publish a wake-up in the same transaction as a reservation or handoff.
   db.exec('CREATE TABLE IF NOT EXISTS queue_changes(repo TEXT PRIMARY KEY, revision INTEGER NOT NULL)')
-  for (const table of ['reservations', 'inspections', 'reports', 'slices', 'landings', 'agents', 'capacity']) {
+  for (const table of ['reservations', 'inspections', 'reports', 'slices', 'landings', 'agents', 'capacity', 'candidates', 'candidate_batches', 'candidate_checks']) {
     for (const event of ['INSERT', 'UPDATE']) {
       if (table === 'agents' && event === 'UPDATE') continue // Last-seen heartbeats.
       db.exec(`CREATE TRIGGER IF NOT EXISTS notify_${table}_${event} AFTER ${event} ON ${table}
@@ -97,7 +114,15 @@ export function team(db: DatabaseSync, repo: string) {
     }
     if (
       jobs.list().some((j) => j.owner === agent) ||
-      checks().some((c) => c.agent === agent && c.outcome === 'active')
+      checks().some((c) => c.agent === agent && c.outcome === 'active') ||
+      reviews.list().some((r) => r.owner === agent && r.outcome === 'active') ||
+      Number(
+        db
+          .prepare(
+            "SELECT count(*) AS n FROM candidate_checks WHERE repo=? AND json_extract(payload,'$.agent')=? AND json_extract(payload,'$.outcome')='active'",
+          )
+          .get(repo, agent).n,
+      ) > 0
     )
       throw Error('Stop active work before changing roles.')
     db.prepare('INSERT OR REPLACE INTO agents VALUES(?,?,?,?)').run(repo, agent, JSON.stringify(entry), Date.now())
@@ -330,6 +355,9 @@ export function team(db: DatabaseSync, repo: string) {
       .map((r) => ({ ...r, next: 'Check closure and main evidence' }))
     const work = handoffs(pulls, submissions, all)
     return {
+      activeCandidateChecks: Number(db.prepare(
+        "SELECT count(*) AS n FROM candidate_checks WHERE repo=? AND json_extract(payload,'$.outcome')='active'",
+      ).get(repo).n),
       maxActive: maxActive(),
       roster,
       work,

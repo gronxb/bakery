@@ -2,7 +2,7 @@
 import { argument, command, constant, option } from '@optique/core/primitives'
 import { object, or } from '@optique/core/constructs'
 import { multiple, withDefault, optional } from '@optique/core/modifiers'
-import { integer, string } from '@optique/core/valueparser'
+import { choice, integer, string } from '@optique/core/valueparser'
 import { message } from '@optique/core/message'
 import { agentId } from '../agentId.ts'
 import { fileURLToPath } from 'node:url'
@@ -11,7 +11,104 @@ import { run } from '@optique/run'
 const repo = argument(string({ metavar: 'OWNER/REPO' }))
 const number = integer({ min: 1, metavar: 'PR' })
 const limit = withDefault(option('-l', '--limit', integer({ min: 1, max: 64 })), 8)
+const port = withDefault(option('--port', integer({ min: 1024, max: 65535 })), 4388)
+const bind = withDefault(option('--bind', choice(['auto', 'both', 'tailscale', 'loopback'] as const)), 'auto' as const)
+const cap = choice(['build', 'review', 'linux', 'macos', 'windows'] as const)
+
+const slotCommand = command(
+  'slot',
+  or(
+    command(
+      'enroll',
+      object({
+        action: constant('slot_enroll' as const),
+        repo,
+        name: argument(string({ metavar: 'NAME' })),
+        caps: multiple(option('--cap', cap), { min: 1, max: 5 }),
+        device: optional(option('--device', string({ metavar: 'TAILSCALE_ID' }))),
+        noToken: option('--no-token'),
+      }),
+      { brief: message`Enroll a worker slot on this coordinator and print its one-time bearer token.` },
+    ),
+    command(
+      'revoke',
+      object({
+        action: constant('slot_revoke' as const),
+        repo,
+        slot: argument(string({ metavar: 'SLOT' })),
+        releaseStopped: option('--release-stopped'),
+      }),
+      { brief: message`Revoke a worker slot immediately and optionally release its stopped work.` },
+    ),
+    command(
+      'release',
+      object({
+        action: constant('slot_release' as const),
+        repo,
+        slot: argument(string({ metavar: 'SLOT' })),
+        stopped: option('--stopped'),
+      }),
+      { brief: message`Release active reservations and checks after confirming the worker stopped.` },
+    ),
+    command(
+      'list',
+      object({
+        action: constant('slot_list' as const),
+        repo,
+      }),
+      { brief: message`List enrolled and configured worker slots without printing secrets.` },
+    ),
+  ),
+  { brief: message`Manage worker slots on the coordinator host.` },
+)
+
+const candidateCommand = command(
+  'candidate',
+  or(
+    command(
+      'withdraw',
+      object({
+        action: constant('candidate_operator_withdraw' as const),
+        repo,
+        candidate: argument(string({ metavar: 'CANDIDATE_ID' })),
+        stopped: option('--stopped'),
+      }),
+      { brief: message`Withdraw a blocked or unmerged candidate on the coordinator after all checks stop.` },
+    ),
+  ),
+  { brief: message`Manage direct candidates on the coordinator host.` },
+)
+
 const parser = or(
+  command(
+    'host',
+    object({
+      action: constant('host' as const),
+      repo,
+      port,
+      bind,
+      publicHost: optional(option('--public-host', string({ metavar: 'HOSTNAME' }))),
+    }),
+    {
+      brief: message`Serve registered worker slots on loopback, Tailscale, or both.`,
+    },
+  ),
+  command(
+    'worker',
+    object({
+      action: constant('worker' as const),
+      url: optional(option('--url', string({ metavar: 'URL' }))),
+      host: optional(option('--host', string({ metavar: 'HOST' }))),
+      slot: optional(option('--slot', string({ metavar: 'SLOT' }))),
+      tokenFile: optional(option('--token-file', string({ metavar: 'PATH' }))),
+      port,
+    }),
+    {
+      brief: message`Connect a worker slot to its coordinator (Tailscale, loopback tunnel, or HTTPS) and serve stdio MCP.`,
+    },
+  ),
+  slotCommand,
+  candidateCommand,
   command(
     'agent',
     object({
@@ -23,6 +120,12 @@ const parser = or(
   ),
   command('mcp', object({ action: constant('mcp' as const), agent: optional(option('--agent', string())) }), {
     brief: message`Serve Bakery over stdio.`,
+  }),
+  command('integrate', object({ action: constant('integrate' as const), repo, watch: option('--watch') }), {
+    brief: message`Advance one direct queue step on the designated writer.`,
+  }),
+  command('status', object({ action: constant('fleet_status' as const), repo }), {
+    brief: message`Inspect direct-to-main queue batches, throughput metrics and verification bottlenecks.`,
   }),
   command('next', object({ action: constant('next' as const), repo, limit }), {
     brief: message`Show live checks, PRs and work candidates.`,
@@ -44,7 +147,100 @@ const parser = or(
   ),
 )
 const args = run(parser, { programName: 'bakery', help: 'both', completion: 'command' })
-if (args.action === 'agent') {
+if (args.action === 'worker') {
+  const { worker } = await import('../worker.ts')
+  await worker({
+    url: args.url,
+    host: args.host,
+    port: args.port,
+    slot: args.slot,
+    tokenFile: args.tokenFile,
+  })
+} else if (args.action === 'host') {
+  const { host } = await import('../fleet.ts')
+  const started = await host(args.repo, {
+    port: args.port,
+    bind: args.bind,
+    publicHost: args.publicHost,
+  })
+  console.log('Bakery coordinator listening on ' + started.addresses.join(', '))
+} else if (
+  args.action === 'slot_enroll' ||
+  args.action === 'slot_revoke' ||
+  args.action === 'slot_release' ||
+  args.action === 'slot_list' ||
+  args.action === 'candidate_operator_withdraw' ||
+  args.action === 'fleet_status'
+) {
+  const { repository } = await import('../github.ts')
+  const { fleetSlots, openCoordinationDb } = await import('../fleet.ts')
+  const repoSlug = args.repo.toLowerCase()
+  let db
+  try {
+    repository(repoSlug)
+    db = openCoordinationDb()
+    if (args.action === 'candidate_operator_withdraw') {
+      if (!args.stopped) throw Error('Pass --stopped only after confirming all checks on this candidate stopped.')
+      const { candidates } = await import('../candidates.ts')
+      console.log(JSON.stringify(candidates(db, repoSlug).operatorWithdraw(args.candidate), null, 2))
+    } else if (args.action === 'fleet_status') {
+      const { candidates } = await import('../candidates.ts')
+      let config
+      if (process.env.BAKERY_FLEET_FILE) {
+        const { fleetConfig } = await import('../landing.ts')
+        config = fleetConfig(repoSlug)
+      }
+      const listed = fleetSlots(db, repoSlug).list(config)
+      const queue = candidates(db, repoSlug)
+      const activeCaps = listed.filter((s) => !s.revoked).map((s) => s.roles)
+      console.log(
+        JSON.stringify(
+          {
+            repo: repoSlug,
+            ...queue.status(),
+            metrics: queue.metrics(activeCaps),
+            slots: listed,
+          },
+          null,
+          2,
+        ),
+      )
+    } else {
+      const slots = fleetSlots(db, repoSlug)
+      if (args.action === 'slot_enroll') {
+        console.log(
+          JSON.stringify(
+            slots.enroll({
+              name: args.name,
+              roles: args.caps,
+              device: args.device,
+              withToken: !args.noToken,
+            }),
+            null,
+            2,
+          ),
+        )
+      } else if (args.action === 'slot_revoke') {
+        console.log(JSON.stringify(slots.revoke(args.slot, args.releaseStopped), null, 2))
+      } else if (args.action === 'slot_release') {
+        if (!args.stopped) throw Error('Pass --stopped only after confirming the worker process or VM stopped.')
+        console.log(JSON.stringify(slots.releaseStopped(args.slot), null, 2))
+      } else {
+        let config
+        if (process.env.BAKERY_FLEET_FILE) {
+          const { fleetConfig } = await import('../landing.ts')
+          config = fleetConfig(repoSlug)
+        }
+        console.log(JSON.stringify(slots.list(config), null, 2))
+      }
+    }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Coordinator command failed.')
+    process.exitCode = 1
+  } finally {
+    db?.close()
+  }
+} else if (args.action === 'agent') {
   if (args.via && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(args.via)) throw Error('Use an SSH host alias.')
   const agent = agentId(args.name)
   const command = args.via ? 'ssh' : process.execPath
@@ -68,6 +264,19 @@ if (args.action === 'agent') {
   const { coordinate } = await import('../coordinator.ts')
   const { closeAuth } = await import('../auth.ts')
   try {
+    if (args.action === 'integrate' && args.watch) {
+      const { setTimeout: delay } = await import('node:timers/promises')
+      while (true) {
+        try {
+          const result = (await coordinate('integrate', args)) as { next: string }
+          console.log(JSON.stringify(result))
+          if (['idle', 'wait'].includes(result.next)) await delay(10000)
+        } catch (error) {
+          console.error(error instanceof Error ? error.message : 'Reconcile before retrying.')
+          await delay(30000)
+        }
+      }
+    }
     const result = await coordinate(args.action, args)
     console.log(JSON.stringify(result, null, 2))
     if (result && typeof result === 'object' && 'stale' in result && result.stale) process.exitCode = 1

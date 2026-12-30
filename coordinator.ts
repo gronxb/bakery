@@ -1,3 +1,4 @@
+import { CandidateInvalidError } from './candidates.ts'
 import { advance, boundRead, completeDelivery } from './lifecycle.ts'
 import { verificationSlices } from './triage.ts'
 import { capacityFull, team, type Member } from './team.ts'
@@ -25,6 +26,8 @@ export const previewLimit = 16
 
 type Args = {
   repo: string
+  candidate?: string
+  count?: number
   role?: Member['role']
   capabilities?: string[]
   verdict?: 'pass' | 'blocked' | 'released'
@@ -63,14 +66,14 @@ function coordinator(repo: string, account: string) {
   return reservations(db, repo)
 }
 
-export async function liveIssues(root: string, get: (path: string) => Promise<any>) {
+export async function liveIssues(root: string, get: (path: string) => Promise<any>, held: number[] = []) {
   const rows: Ticket[] = []
   for (let page = 1; ; page++) {
     const batch = await get(root + '/issues?state=open&sort=created&direction=asc&per_page=100&page=' + page)
     for (const item of batch) if (!item.pull_request) rows.push(row(item))
     if (batch.length < 100) break
   }
-  const missing = new Set(rows.flatMap((r) => r.scope?.dependsOn ?? []))
+  const missing = new Set([...held, ...rows.flatMap((r) => r.scope?.dependsOn ?? [])])
   for (const item of rows) missing.delete(item.number)
   if (missing.size > 100) throw Error('Too many unresolved dependencies. Split the queue.')
   for (const n of missing) {
@@ -97,11 +100,14 @@ export function implementationStep(readOnly: boolean) {
     : { next: 'implement' }
 }
 
-export async function coordinate(action: string, args: Args): Promise<unknown> {
+export async function coordinate(action: string, args: Args, slot?: string): Promise<unknown> {
   const repo = args.repo.toLowerCase()
   repository(repo)
-  const { id, readOnly } = await auth('status', repo)
-  if (readOnly && (args.apply || ['start', 'submit', 'verify_main'].includes(action)))
+  const statusInfo = await auth('status', repo)
+  const { id, readOnly } = statusInfo
+  const directLanding = Boolean(statusInfo.directLanding)
+  const directAction = ['candidate_submit', 'integrate'].includes(action)
+  if (readOnly && (args.apply || ['start', 'submit', 'verify_main'].includes(action) || (directAction && !directLanding)))
     throw Error('Read-only installation. Use reservations and planning only.')
   if (args.account && args.account !== (id || 'public')) throw Error('Account changed. Reopen Bakery.')
   const get = (path: string) => (id ? api(id, path) : publicGet(path))
@@ -147,6 +153,12 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     return team(db, repo).wait(args.cursor, args.seconds ?? 20)
   }
   let local: ReturnType<typeof coordinator> = null
+  async function readIssues() {
+    const held = local?.list().filter(c => c.candidate).map(c => c.number) ?? []
+    const rows = await liveIssues(root, get, held)
+    if (held.length) local.reconcileClosed(rows)
+    return rows
+  }
   // Never select work from a local draft or a stale search result.
   async function loadBoard(maxActive?: number | null): Promise<Dashboard> {
     const store = database(id)
@@ -155,7 +167,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     let snapshot: { rows: Ticket[]; delivery: Awaited<ReturnType<typeof overview>> }
     try {
       local = configured && (await designated(repo, get, coordinatorLabel())) ? configured : null
-      const rows = await liveIssues(root, get)
+      const rows = await readIssues()
       const delivery = await overview(get, repo, id ? repository(repo, id) : undefined)
       if (
         local &&
@@ -211,7 +223,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     const board = await loadBoard()
     return action === 'next' ? board : frame(board, args.limit ?? 6, readOnly)
   }
-  const stopping = action === 'recover' || (action === 'report_check' && args.verdict === 'released')
+  const stopping = action === 'candidate_recover' || (action === 'candidate_report' && args.verdict === 'released') || action === 'recover' || (action === 'report_check' && args.verdict === 'released')
   const releasingPull = action === 'finish_pull' && args.outcome === 'released'
   local =
     configured &&
@@ -219,6 +231,108 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
       ? configured
       : null
   if (!local) throw Error('Use the designated BAKERY_COORDINATOR for this repository.')
+  if (action === 'integrate' || action === 'work' || action.startsWith('candidate_')) {
+    const { candidates, takeCandidate, takeWork } = await import('./candidates.ts')
+    const { fleetConfig, isCoreScope, landingGit, integrate } = await import('./landing.ts')
+    const { fleetSlots } = await import('./fleet.ts')
+    const config = fleetConfig(repo)
+    const queue = candidates(db, repo)
+    const slotsStore = fleetSlots(db, repo)
+    if (action === 'candidate_status') {
+      const activeCaps = slotsStore
+        .list(config)
+        .filter((s) => !s.revoked)
+        .map((s) => s.roles)
+      return { ...queue.status(), metrics: queue.metrics(activeCaps) }
+    }
+    if (action === 'integrate') {
+      if (process.env.BAKERY_WRITER_REPO?.toLowerCase() !== repo) throw Error('Dedicated writer required.')
+      let extraEnv: Record<string, string> = {}
+      if (
+        directLanding &&
+        process.env.BAKERY_INSTALLATION_FILE &&
+        config.remote === 'https://github.com/' + config.repo + '.git'
+      ) {
+        const { installationWriterGitEnv } = await import('./installation.ts')
+        extraEnv = await installationWriterGitEnv(process.env.BAKERY_INSTALLATION_FILE, repo)
+      }
+      const activeSlots = slotsStore
+        .list(config)
+        .filter((s) => !s.revoked)
+        .map((s) => ({ slot: s.slot, roles: s.roles }))
+      return integrate(
+        queue,
+        landingGit(config, extraEnv),
+        async (c) => {
+          await coordinate('validate_candidate', {
+            repo,
+            account: id,
+            number: c.claim.number,
+            revision: c.claim.revision,
+            candidate: c.head,
+          })
+        },
+        { maxBatchSize: config.maxBatchSize, pipelineDepth: config.pipelineDepth, activeSlots },
+      )
+    }
+    const agent = slot ?? process.env.BAKERY_FLEET_SLOT
+    const resolved = agent ? slotsStore.resolve(agent, config) : null
+    if (!agent || (!slot && process.env.BAKERY_AGENT !== agent) || resolved?.status !== 'active')
+      throw Error('Use an operator-pinned worker connection.')
+    const allowed = resolved.roles
+    if (action === 'work') {
+      const maxPending =
+        config.maxPendingCandidates ?? (config.pipelineDepth ?? 3) * (config.maxBatchSize ?? 3) * 2
+      const members = team(db, repo)
+      return takeWork({
+        queue,
+        agent,
+        requestId: args.requestId,
+        allowed,
+        maxPending,
+        hasActiveReservation: () => Boolean(local.request(agent, args.requestId)),
+        registerRole: (role) => {
+          members.register({ agent, role, capabilities: allowed })
+        },
+        takeBuild: () => coordinate('take_build', { repo, account: id, requestId: args.requestId }, agent),
+      })
+    }
+    if (action === 'candidate_take') return takeCandidate(queue, agent, args.requestId, allowed)
+    if (!args.stopped) throw Error('Confirm the worker stopped.')
+    if (action === 'candidate_recover') return queue.recover(agent, args.requestId)
+    if (action === 'candidate_report')
+      return queue.report(agent, args.fence, args.head, args.verdict, args.count, args.evidence)
+    if (action === 'candidate_withdraw') {
+      queue.withdraw(args.candidate, agent)
+      return { withdrawn: true }
+    }
+    if (action !== 'candidate_submit' || !allowed.includes('build')) throw Error('Builder required.')
+    const prior = queue.list().find((c) => c.claim.fence === args.fence && c.claim.owner === agent)
+    if (prior) {
+      if (prior.source !== args.head || prior.claim.number !== args.number) throw Error('Submission changed.')
+      return { id: prior.id, state: prior.state }
+    }
+    const claim = (await coordinate('validate_start', { ...args, account: id })) as Claim
+    if (claim.owner !== agent || claim.started || claim.starting) throw Error('Use your direct build reservation.')
+    let readerEnv: Record<string, string> = {}
+    if (
+      directLanding &&
+      process.env.BAKERY_INSTALLATION_FILE &&
+      config.remote === 'https://github.com/' + config.repo + '.git'
+    ) {
+      const { installationReaderGitEnv } = await import('./installation.ts')
+      readerEnv = await installationReaderGitEnv(process.env.BAKERY_INSTALLATION_FILE, repo)
+    }
+    const git = landingGit(config, readerEnv)
+    await git.exclusive(async () => {
+      git.inspect(args.head, claim, args.base)
+      const tip = git.tip()
+      git.fetchCommit(tip)
+      git.isAncestor(args.base, tip)
+    })
+    const core = isCoreScope(claim.scope.paths, claim.scope.devices, config.corePaths)
+    return { id: queue.submit(claim, args.head, args.base, { core }), state: 'queued', core }
+  }
   if (
     [
       'orchestrate',
@@ -228,6 +342,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
       'register',
       'team',
       'take',
+      'take_build',
       'start',
       'submit',
       'report_check',
@@ -235,7 +350,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     ].includes(action)
   ) {
     const members = team(db, repo)
-    const agent = process.env.BAKERY_AGENT
+    const agent = slot ?? process.env.BAKERY_AGENT
     if (action === 'team') {
       const cursor = members.cursor()
       const board = await loadBoard()
@@ -439,7 +554,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
         throw Error('Assignment changed before execution.')
       return { next: 'implement', issue, claim, branch, base }
     }
-    if (action === 'take' && worker.role === 'implement') {
+    if ((action === 'take' && worker.role === 'implement') || action === 'take_build') {
       const board = await loadBoard()
       if (board.stale === true || board.truncated || !board.team) throw Error('Refresh before taking work.')
       const current = local.list().find((r) => r.owner === agent)
@@ -462,7 +577,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
             owner: agent,
             requestId: args.requestId,
           })
-          return { ...implementationStep(readOnly), issue, claim, base: board.main.sha }
+          return { ...implementationStep(readOnly && !directLanding), issue, claim, base: board.main.sha }
         } catch (error) {
           if (error.message === capacityFull) return { next: 'wait', reason: capacityFull }
           if (current || !local.list().some((c) => c.number === issue.number && c.owner !== agent))
@@ -518,11 +633,14 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     if (action === 'claim_pull') return ledger.claim({ number, head, base, owner, requestId }, live)
     return ledger.finish({ number, fence, stopped: true, outcome, evidence }, live)
   }
+  if (slot && ['release','renew'].includes(action) &&
+      !local.list().some(c => c.owner === slot && c.fence === args.fence && c.number === args.number))
+    throw Error('Slot does not own this reservation.')
   if (action === 'release') {
     if (!args.stopped) throw Error('Confirm the worker has stopped.')
     return local.finish(args.number, args.fence, true)
   }
-  const rows = await liveIssues(root, get)
+  const rows = await readIssues()
   const claims = local.list()
   const authority = 'local-coordinator-only'
   const path = root + '/issues/' + args.number
@@ -536,6 +654,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     (action === 'renew' || action === 'validate_start') &&
     claims.some((c) => c.started && c.fence === args.fence && c.number === args.number)
   const index = rows.findIndex((r) => r.number === args.number)
+  if (blockers.length >= 100) throw Error('Incomplete blocker list. Reconcile on GitHub.')
   if (
     index < 0 ||
     issue.pull_request ||
@@ -546,15 +665,16 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
     live.children ||
     live.owners.length ||
     !live.scope ||
-    blockers.length >= 100 ||
     blockers.some((b) => b.state !== 'closed')
-  )
-    throw Error('Issue or dependencies changed. Reconcile on GitHub.')
-  if (
-    timeline.length >= 100 ||
-    timeline.some((event) => event.source?.issue?.pull_request && event.source.issue.state !== 'closed')
-  )
-    throw Error('Review linked pull requests or incomplete history before claiming.')
+  ) {
+    const msg = 'Issue or dependencies changed. Reconcile on GitHub.'
+    throw action === 'validate_candidate' ? new CandidateInvalidError(msg) : Error(msg)
+  }
+  if (timeline.length >= 100) throw Error('Incomplete issue history. Reconcile on GitHub.')
+  if (timeline.some((event) => event.source?.issue?.pull_request && event.source.issue.state !== 'closed')) {
+    const msg = 'Review linked pull requests before claiming.'
+    throw action === 'validate_candidate' ? new CandidateInvalidError(msg) : Error(msg)
+  }
   if (!id) throw Error('Sign in to verify pull request links before claiming.')
   const pulls = await openPulls(get, repo, repository(repo, id))
   if (pulls.truncated) throw Error('Incomplete PR links. Reconcile before claiming.')
@@ -562,6 +682,13 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
   const linked = pullLinks(pulls.rows, rows)
   if ((await auth('status')).id !== id) throw Error('Account changed')
   if (!(await designated(repo, get, coordinatorLabel()))) throw Error('Coordinator changed')
+  if (action === 'validate_candidate') {
+    const current = local.list()
+    const claim = current.find(c => c.number === args.number && c.candidate === args.candidate)
+    if (!claim || !validClaim(rows, claim, current.filter(c => c !== claim), linked))
+      throw new CandidateInvalidError('Candidate scope or issue changed. Reconcile before landing.')
+    return claim
+  }
   if (action === 'validate_start') {
     const current = local.list()
     const claim = current.find((c) => c.number === args.number && c.fence === args.fence)
@@ -578,7 +705,7 @@ export async function coordinate(action: string, args: Args): Promise<unknown> {
   if (action !== 'claim') throw Error('Unknown operation')
   return {
     authority,
-    ...(readOnly ? implementationStep(true) : {}),
+    ...(readOnly && !directLanding ? implementationStep(true) : {}),
     ...local.claim(rows, args.number, args.owner, args.requestId, args.revision, args.scope, linked),
   }
 }
@@ -691,7 +818,8 @@ export function dashboard(
     pulls: pulls.length,
     awaitingMain: roster?.awaitingMain.length ?? 0,
     active:
-      claims.length +
+      claims.filter(c => !c.candidate).length +
+      (roster?.activeCandidateChecks ?? 0) +
       records.filter((r) => r.outcome === 'active').length +
       (roster?.checks.filter((c) => c.outcome === 'active').length ?? 0),
     ready: ready.length + held.filter((h) => h.reason === 'capacity').length,
@@ -747,7 +875,7 @@ export function dashboard(
     held,
     reservations: claims.map((claim) => {
       const { fence, ...visible } = claim
-      return { ...visible, conflicted: delivery.truncated || !validClaim(rows, claim, claims, linked) }
+      return { ...visible, conflicted: delivery.truncated || (!claim.candidate && !validClaim(rows, claim, claims, linked)) }
     }),
   }
 }

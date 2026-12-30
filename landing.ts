@@ -1,0 +1,477 @@
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
+import { isAbsolute, join } from 'node:path'
+import { z } from 'zod'
+import {
+  CandidateInvalidError,
+  MergeConflictError,
+  gates,
+  type Batch,
+  type Candidate,
+  type candidates,
+} from './candidates.ts'
+import type { Claim } from './queue.ts'
+
+const sha = z.string().regex(/^[a-f0-9]{40}$/)
+export const fleetRole = z.enum(['build', ...gates])
+export type FleetRole = z.infer<typeof fleetRole>
+
+const config = z.object({
+  repo: z.string(),
+  directory: z.string(),
+  remote: z.string(),
+  target: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9/_-]*$/),
+  maxBatchSize: z.number().int().min(1).max(8).optional(),
+  pipelineDepth: z.number().int().min(1).max(12).optional(),
+  maxPendingCandidates: z.number().int().min(1).max(64).optional(),
+  corePaths: z.array(z.string().min(1)).optional(),
+  devices: z.record(z.string(), z.string().min(1)).optional(),
+  tokens: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)).optional(),
+  workers: z.record(z.string(), z.array(fleetRole).min(1)).optional(),
+})
+export type FleetConfig = z.infer<typeof config>
+
+export function fleetConfig(repo: string): FleetConfig {
+  const path = process.env.BAKERY_FLEET_FILE
+  if (!path) throw Error('Configure a dedicated fleet coordinator first.')
+  const value = config.parse(JSON.parse(readFileSync(path, 'utf8')))
+  const normalized = repo.toLowerCase()
+  const allowedRemotes = [
+    'git@github.com:' + value.repo + '.git',
+    'https://github.com/' + value.repo + '.git',
+  ]
+  if (
+    value.repo.toLowerCase() !== normalized ||
+    !isAbsolute(value.directory) ||
+    !(isAbsolute(value.remote) || allowedRemotes.includes(value.remote))
+  )
+    throw Error('Fleet repository mismatch.')
+  return value
+}
+
+export function isCoreScope(
+  paths: readonly string[],
+  devices: readonly string[],
+  corePaths: readonly string[] = [],
+) {
+  if (devices.length > 0) return true
+  return paths.some((p) =>
+    corePaths.some((cp) => p === cp || p.startsWith(cp + '/') || cp.startsWith(p + '/')),
+  )
+}
+
+function pathsOverlap(a: readonly string[], b: readonly string[]) {
+  return a.some((left) =>
+    b.some((right) => left === right || left.startsWith(right + '/') || right.startsWith(left + '/')),
+  )
+}
+
+function preservesVerifiers(
+  currentAuthors: ReadonlySet<string>,
+  nextAuthor: string,
+  activeSlots?: readonly { slot: string; roles: readonly FleetRole[] }[],
+) {
+  if (!activeSlots?.length || currentAuthors.has(nextAuthor)) return true
+  const nextAuthors = new Set([...currentAuthors, nextAuthor])
+  for (const gate of gates) {
+    const hadVerifier = activeSlots.some((s) => s.roles.includes(gate) && !currentAuthors.has(s.slot))
+    if (!hadVerifier) continue
+    const stillHasVerifier = activeSlots.some((s) => s.roles.includes(gate) && !nextAuthors.has(s.slot))
+    if (!stillHasVerifier) return false
+  }
+  return true
+}
+
+export function landingGit(
+  { directory, remote, target }: FleetConfig,
+  extraEnv: Record<string, string> = {},
+) {
+  const git = (...args: string[]) =>
+    execFileSync('git', ['--no-replace-objects', ...args], {
+      cwd: directory,
+      encoding: 'utf8',
+      stdio: 'pipe',
+      timeout: 45000,
+      env: { ...process.env, ...extraEnv, GIT_TERMINAL_PROMPT: '0' },
+    }).trimEnd()
+
+  if (git('rev-parse', '--is-bare-repository') !== 'true') throw Error('Use a dedicated bare repository.')
+  const ref = 'refs/heads/' + target
+  git('check-ref-format', ref)
+
+  const tip = () => sha.parse(git('ls-remote', '--exit-code', remote, ref).split('\t')[0])
+
+  function fetchCommit(head: string) {
+    sha.parse(head)
+    git('fetch', '--no-tags', '--no-write-fetch-head', remote, head)
+    if (git('cat-file', '-t', head) !== 'commit') throw Error('Expected a commit.')
+  }
+
+  function hasAncestor(ancestor: string, commit: string) {
+    sha.parse(ancestor)
+    sha.parse(commit)
+    if (ancestor === commit) return true
+    try {
+      git('merge-base', '--is-ancestor', ancestor, commit)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  function isAncestor(base: string, commit: string) {
+    if (!hasAncestor(base, commit))
+      throw Error('Base is not on the target branch. Rebuild on the current tip.')
+  }
+
+  function paths(base: string, head: string, claim: Claim) {
+    const files = git('diff', '--no-renames', '--name-only', '-z', base, head, '--').split('\0').filter(Boolean)
+    if (!files.length || files.some((file) => !claim.scope.paths.some((p) => file === p || file.startsWith(p + '/'))))
+      throw new MergeConflictError('Empty or out-of-scope candidate.')
+  }
+
+  function inspect(source: string, claim: Claim, base: string) {
+    fetchCommit(source)
+    const parents = git('show', '-s', '--format=%P', source)
+    if (parents !== sha.parse(base)) throw Error('Submit one linear commit on the declared base.')
+    paths(base, source, claim)
+  }
+
+  function ensureLocalCommit(commit: string) {
+    const targetSha = sha.parse(commit)
+    try {
+      if (git('cat-file', '-t', targetSha) === 'commit') return
+    } catch {
+      // Missing locally; fetch from remote (network/auth errors propagate as plain Error, never MergeConflictError).
+    }
+    fetchCommit(targetSha)
+  }
+
+  function stack(c: Candidate, parent: string) {
+    const source = sha.parse(c.source)
+    ensureLocalCommit(source)
+    const original = sha.parse(git('show', '-s', '--format=%P', source))
+    if (original === parent) return source
+    if (!hasAncestor(original, sha.parse(parent)))
+      throw new MergeConflictError('Candidate base is not an ancestor of target.')
+    let tree: string
+    try {
+      tree = sha.parse(git('merge-tree', '--write-tree', '--no-messages', parent, source).split('\n')[0])
+    } catch {
+      throw new MergeConflictError('merge_conflict')
+    }
+    paths(parent, tree, c.claim)
+    return sha.parse(git('commit-tree', tree, '-p', parent, '-m', 'Issue #' + c.claim.number + ' from ' + source))
+  }
+
+  function stage(head: string) {
+    git('push', remote, sha.parse(head) + ':refs/heads/bakery/check/' + head)
+  }
+
+  function prune(head: string) {
+    try {
+      git('push', remote, ':refs/heads/bakery/check/' + sha.parse(head))
+    } catch {
+      // Best-effort cleanup of stale verification refs.
+    }
+  }
+
+  function advance(parent: string, head: string, expectedCommits = 1) {
+    sha.parse(parent)
+    sha.parse(head)
+    isAncestor(parent, head)
+    if (git('rev-list', '--merges', '--count', parent + '..' + head) !== '0')
+      throw Error('Only a linear commit sequence can land.')
+    if (git('rev-list', '--count', parent + '..' + head) !== String(expectedCommits))
+      throw Error('Unexpected commit count in candidate batch.')
+    git('push', '--force-with-lease=' + ref + ':' + parent, remote, head + ':' + ref)
+  }
+
+  async function exclusive<T>(run: () => Promise<T>) {
+    const lock = new DatabaseSync(join(directory, 'bakery-writer.sqlite'))
+    try {
+      lock.exec('PRAGMA busy_timeout=5000')
+      lock.exec('BEGIN EXCLUSIVE')
+      return await run()
+    } finally {
+      lock.close()
+    }
+  }
+
+  return { tip, fetchCommit, hasAncestor, isAncestor, inspect, stack, stage, prune, advance, exclusive }
+}
+
+export type IntegrateOptions = {
+  maxBatchSize?: number
+  pipelineDepth?: number
+  activeSlots?: readonly { slot: string; roles: readonly FleetRole[] }[]
+}
+
+// Only a coordinator process can call this. A lost push response leaves a durable intent.
+export async function integrate(
+  queue: ReturnType<typeof candidates>,
+  git: ReturnType<typeof landingGit>,
+  validate: (c: Candidate) => Promise<void>,
+  options?: IntegrateOptions,
+) {
+  return git.exclusive(() => cycle(queue, git, validate, options))
+}
+
+async function cycle(
+  queue: ReturnType<typeof candidates>,
+  git: ReturnType<typeof landingGit>,
+  validate: (c: Candidate) => Promise<void>,
+  options?: IntegrateOptions,
+) {
+  const maxBatchSize = options?.maxBatchSize ?? 3
+  const pipelineDepth = options?.pipelineDepth ?? 3
+  const activeSlots = options?.activeSlots
+  const tip = git.tip()
+  git.fetchCommit(tip)
+
+  // 1. Recover any interrupted publication first (including external fast-forward advances on main).
+  const pending = queue.batches().find((b) => b.state === 'publishing')
+  if (pending) {
+    if (pending.head === tip || git.hasAncestor(pending.head, tip)) {
+      queue.landBatch(pending.id, pending.head)
+      git.prune(pending.head)
+      for (const h of queue.supersedeStale(tip)) git.prune(h)
+      return { next: 'recovered' as const, head: pending.head, batchId: pending.id, landed: pending.issues }
+    }
+    if (pending.parent === tip) {
+      git.advance(tip, pending.head, pending.candidateIds.length)
+      queue.landBatch(pending.id, pending.head)
+      git.prune(pending.head)
+      for (const h of queue.supersedeStale(git.tip())) git.prune(h)
+      return { next: 'landed' as const, head: pending.head, batchId: pending.id, landed: pending.issues }
+    }
+    if (git.hasAncestor(pending.parent, tip)) {
+      // External fast-forward landed before our push; --force-with-lease kept pending off main.
+      // Return pending's candidates to queued and continue cleanly on the new tip.
+      for (const h of queue.abortPublishing(pending.id)) git.prune(h)
+    } else {
+      throw Error('Unexpected remote change during publication.')
+    }
+  }
+
+  // 2. Bisect ONLY front batches (b.parent === tip) that received a blocked verdict.
+  // A speculative downstream batch (b.parent !== tip) may have inherited an upstream failure;
+  // supersede anything behind it to avoid wasted work, and wait for its predecessor to resolve.
+  let bisected: ReturnType<typeof queue.bisect> | undefined
+  while (true) {
+    const failedFront = queue.batches().find((b) => b.state === 'checking' && b.blockReason && b.parent === tip)
+    if (!failedFront) break
+    const res = queue.bisect(failedFront.id)
+    for (const h of res.pruned) git.prune(h)
+    bisected ??= res
+  }
+  for (const failedSpec of queue.batches().filter((b) => b.state === 'checking' && b.blockReason && b.parent !== tip)) {
+    for (const h of queue.supersedeDownstream(failedSpec.head)) git.prune(h)
+  }
+
+  // 3. Land the front batch immediately if all gates passed on the current target tip.
+  const ready = queue
+    .batches()
+    .find((b) => b.state === 'checking' && !b.blockReason && b.parent === tip && !queue.missingFor(b).length)
+  if (ready) {
+    const allById = new Map(queue.list().map((c) => [c.id, c]))
+    let invalid = false
+    for (const cid of ready.candidateIds) {
+      const c = allById.get(cid)
+      if (!c) continue
+      try {
+        await validate(c)
+      } catch (error) {
+        if (!(error instanceof CandidateInvalidError)) throw error
+        for (const h of queue.blockCandidate(c.id, error.message)) git.prune(h)
+        invalid = true
+      }
+    }
+    if (!invalid) {
+      queue.beginBatch(ready.id, tip)
+      git.advance(tip, ready.head, ready.candidateIds.length)
+      queue.landBatch(ready.id, ready.head)
+      git.prune(ready.head)
+      for (const h of queue.supersedeStale(git.tip())) git.prune(h)
+      return { next: 'landed' as const, head: ready.head, batchId: ready.id, landed: ready.issues }
+    }
+  }
+
+  // 4. Prune any checking batches whose parent is no longer reachable from live tip.
+  for (const h of queue.supersedeStale(tip)) git.prune(h)
+
+  // 5. Stage pending parallel bisect groups on live tip, then fill speculative pipeline up to pipelineDepth.
+  const staged: Batch[] = []
+
+  const tryStageGroup = async (
+    groupIds: string[],
+    parent: string,
+    opts: { core?: boolean; bisectOf?: string; bisectGroupId?: string },
+  ) => {
+    const allById = new Map(queue.list().map((c) => [c.id, c]))
+    const chosen: Candidate[] = []
+    const commits: Record<string, string> = {}
+    let head = parent
+    for (const cid of groupIds) {
+      const c = allById.get(cid)
+      if (!c || c.state !== 'queued') continue
+      try {
+        await validate(c)
+      } catch (error) {
+        if (!(error instanceof CandidateInvalidError)) throw error
+        queue.blockCandidate(c.id, error.message)
+        continue
+      }
+      try {
+        head = git.stack(c, head)
+        chosen.push(c)
+        commits[c.id] = head
+      } catch (error) {
+        if (!(error instanceof MergeConflictError)) throw error
+        if (parent === tip && !chosen.length) {
+          queue.blockCandidate(c.id, error.message || 'merge_conflict')
+        }
+      }
+    }
+    if (!chosen.length) {
+      if (opts.bisectGroupId) {
+        for (const cid of groupIds) {
+          const c = allById.get(cid)
+          if (c && c.state === 'queued') queue.blockCandidate(c.id, 'merge_conflict')
+        }
+        queue.clearBisect(opts.bisectGroupId)
+      }
+      return null
+    }
+    git.stage(head)
+    const batch = queue.stageBatch({
+      candidateIds: chosen.map((c) => c.id),
+      parent,
+      head,
+      commits,
+      core: Boolean(opts.core || chosen.some((c) => c.core)),
+      bisectOf: opts.bisectOf,
+      bisectGroupId: opts.bisectGroupId,
+    })
+    staged.push(batch)
+    return batch
+  }
+
+  // 5a. Stage parallel bisect groups first (both halves directly on tip for 1-wave isolation).
+  for (const group of queue.bisects()) {
+    const activeCount = queue.batches().filter((b) => b.state === 'checking').length
+    if (activeCount >= pipelineDepth) break
+    await tryStageGroup(group.candidateIds, tip, {
+      bisectOf: group.parentBatchId,
+      bisectGroupId: group.id,
+    })
+  }
+
+  // 5b. If no parallel bisect or failed speculative tail is active, fill speculative linear chain up to pipelineDepth.
+  const hasBlockingChainState = () =>
+    queue.bisects().length > 0 ||
+    queue.batches().some((b) => b.state === 'checking' && (b.bisectOf || b.blockReason))
+
+  while (!hasBlockingChainState()) {
+    const checking = queue.batches().filter((b) => b.state === 'checking')
+    if (checking.length >= pipelineDepth) break
+    const queued = queue.list().filter((c) => c.state === 'queued')
+    if (!queued.length) break
+
+    let parent = tip
+    const byParent = new Map(checking.map((b) => [b.parent, b]))
+    while (byParent.has(parent)) parent = byParent.get(parent)!.head
+
+    let first: Candidate | null = null
+    let firstHead = parent
+    let deferredConflict = false
+    for (const candidate of queued) {
+      try {
+        await validate(candidate)
+      } catch (error) {
+        if (!(error instanceof CandidateInvalidError)) throw error
+        queue.blockCandidate(candidate.id, error.message)
+        continue
+      }
+      try {
+        firstHead = git.stack(candidate, parent)
+        first = candidate
+        break
+      } catch (error) {
+        if (!(error instanceof MergeConflictError)) throw error
+        if (parent === tip) {
+          queue.blockCandidate(candidate.id, error.message || 'merge_conflict')
+          continue
+        }
+        deferredConflict = true
+        break
+      }
+    }
+    if (!first) {
+      if (deferredConflict) break
+      continue
+    }
+
+    const chosen: Candidate[] = [first]
+    const authors = new Set<string>([first.claim.owner])
+    const commits: Record<string, string> = { [first.id]: firstHead }
+    const usedPaths = [...first.claim.scope.paths]
+    let batchHead = firstHead
+
+    // Pack up to maxBatchSize normal candidates with disjoint paths while preserving >=1 independent verifier per gate.
+    if (!first.core && maxBatchSize > 1) {
+      for (const candidate of queued) {
+        if (chosen.length >= maxBatchSize) break
+        if (candidate.id === first.id || candidate.core) continue
+        if (pathsOverlap(usedPaths, candidate.claim.scope.paths)) continue
+        if (!preservesVerifiers(authors, candidate.claim.owner, activeSlots)) continue
+        try {
+          await validate(candidate)
+        } catch (error) {
+          if (!(error instanceof CandidateInvalidError)) throw error
+          queue.blockCandidate(candidate.id, error.message)
+          continue
+        }
+        try {
+          batchHead = git.stack(candidate, batchHead)
+          chosen.push(candidate)
+          authors.add(candidate.claim.owner)
+          commits[candidate.id] = batchHead
+          usedPaths.push(...candidate.claim.scope.paths)
+        } catch (error) {
+          if (!(error instanceof MergeConflictError)) throw error
+          // Leave queued to try in a later batch if it conflicts with a sibling in this batch.
+        }
+      }
+    }
+
+    git.stage(batchHead)
+    const batch = queue.stageBatch({
+      candidateIds: chosen.map((c) => c.id),
+      parent,
+      head: batchHead,
+      commits,
+      core: first.core,
+    })
+    staged.push(batch)
+  }
+
+  if (staged.length) {
+    return {
+      next: 'verify' as const,
+      head: staged[0].head,
+      batches: staged.map((b) => ({
+        id: b.id,
+        head: b.head,
+        parent: b.parent,
+        issues: b.issues,
+        core: b.core,
+      })),
+      ...(bisected ? { bisected } : {}),
+    }
+  }
+  const active = queue.batches().filter((b) => b.state === 'checking')
+  if (active.length) return { next: 'wait' as const, head: active[0].head, batches: active.length }
+  return { next: 'idle' as const, ...(bisected ? { bisected } : {}) }
+}
