@@ -26,6 +26,7 @@ const config = z.object({
   maxBatchSize: z.number().int().min(1).max(8).optional(),
   pipelineDepth: z.number().int().min(1).max(12).optional(),
   maxPendingCandidates: z.number().int().min(1).max(64).optional(),
+  maxConcurrentMainRuns: z.number().int().min(1).max(20).optional(),
   continuousLanding: z.boolean().optional(),
   corePaths: z.array(z.string().min(1)).optional(),
   devices: z.record(z.string(), z.string().min(1)).optional(),
@@ -275,6 +276,7 @@ async function cycle(
             tip,
             reason: (guard.reason ?? 'target_ci_concurrency_queue') as
               | 'target_ci_concurrency_queue'
+              | 'target_ci_inflight_cap'
               | 'workflow_run_not_spawned'
               | 'target_ci_concurrency_unknown'
               | 'target_ci',
@@ -408,6 +410,7 @@ async function cycle(
           !retry &&
           !ready.repair &&
           (hold.reason === 'target_ci_concurrency_queue' ||
+            hold.reason === 'target_ci_inflight_cap' ||
             hold.reason === 'workflow_run_not_spawned' ||
             hold.reason === 'target_ci_concurrency_unknown' ||
             (hold.reason === 'target_ci' && hold.state === 'pending'))

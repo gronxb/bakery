@@ -1127,4 +1127,24 @@ test('continuousLanding holds landing when concurrency group already has a queue
   assert.equal('reason' in retryHold ? retryHold.reason : undefined, 'target_ci_concurrency_queue')
   assert.equal(queue.batches().filter((b) => b.state === 'checking').length, 0)
   assert.equal(writer.tip(), tip2)
+
+  // Recover retry into checking and verify target_ci_inflight_cap also keeps behind staging flowing.
+  queue.abortPublishing(b3.id)
+  await integrate(queue, writer, validate, { maxBatchSize: 1, pipelineDepth: 4, continuousLanding: true })
+  const b3Re = queue.batches().find((b) => b.state === 'checking' && b.parent === tip2)!
+  passBatch(b3Re.head)
+  const capHold = await integrate(queue, writer, validate, {
+    maxBatchSize: 1,
+    pipelineDepth: 4,
+    continuousLanding: true,
+    targetChecks: async (tip) => ({ sha: tip, state: 'pending' }),
+    pendingAdvanceCheck: async () => ({
+      safeToAdvance: false,
+      reason: 'target_ci_inflight_cap',
+      workflow: '.github/workflows/macos.yml',
+    }),
+  })
+  assert.equal(writer.tip(), tip2)
+  assert.equal(capHold.next, 'wait')
+  assert.equal('reason' in capHold ? capHold.reason : undefined, 'target_ci_inflight_cap')
 })

@@ -298,7 +298,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         .slice(0, 10)
         .map((b) => ({ head: b.head, issues: b.issues }))
       try {
-        pushQueue = await mainPushQueue(get, root, liveMain.sha, repo, liveMain.branch, recentLanded)
+        pushQueue = await mainPushQueue(get, root, liveMain.sha, repo, liveMain.branch, recentLanded, {
+          maxConcurrentMainRuns: config?.maxConcurrentMainRuns,
+        })
       } catch {
         pushQueue = {
           safeToAdvance: false,
@@ -499,7 +501,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             repo === bakeNative && config.target === 'main'
               ? async (tip) => {
                   try {
-                    return await mainPushQueue(get, root, tip, repo, config.target)
+                    return await mainPushQueue(get, root, tip, repo, config.target, [], {
+                      maxConcurrentMainRuns: config.maxConcurrentMainRuns,
+                    })
                   } catch {
                     return { safeToAdvance: false, reason: 'target_ci_concurrency_unknown' }
                   }
@@ -1679,7 +1683,9 @@ export function dashboard(
       action: 'wait_main_ci',
       reason:
         direct?.pushQueue && !direct.pushQueue.safeToAdvance
-          ? 'Main CI concurrency slot busy on ' +
+          ? (direct.pushQueue.reason === 'target_ci_inflight_cap'
+              ? 'Main CI in-flight cap reached on '
+              : 'Main CI concurrency slot busy on ') +
             delivery.main.sha.slice(0, 7) +
             '; only final main push waits while builders, staging, and 4-gate verification continue.'
           : 'Main CI is running on ' +

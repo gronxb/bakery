@@ -1315,4 +1315,137 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   )
   assert.equal(prModeEmptyDirect.next, 'inspect_main_ci')
   assert.ok(frame(prModeEmptyDirect, 4).briefs.some((b) => b.kind === 'inspect_main'))
+
+  // Per-SHA workflow concurrency detection: verified against exact tipSha YAML (fail-closed to serial otherwise).
+  const { classifyWorkflowMainConcurrency } = await import('../delivery.ts')
+  assert.equal(
+    classifyWorkflowMainConcurrency(`concurrency:\n  group: macos-\${{ github.event_name }}-\${{ github.ref }}\n  cancel-in-progress: false\n`),
+    'serial',
+  )
+  assert.equal(
+    classifyWorkflowMainConcurrency(`concurrency:\n  group: macos-\${{ github.event_name }}-\${{ github.ref }}-\${{ github.sha }}\n  cancel-in-progress: false\n`),
+    'per-sha',
+  )
+  assert.equal(
+    classifyWorkflowMainConcurrency(
+      `concurrency:\n  group: >-\n    ci-\${{\n      github.event_name == 'schedule' && 'daily' ||\n      github.ref != 'refs/heads/main' && github.ref_name ||\n      format('main-{0}', github.sha)\n    }}\n  cancel-in-progress: \${{ github.event_name != 'schedule' && github.ref != 'refs/heads/main' }}\n`,
+    ),
+    'per-sha',
+  )
+  assert.equal(
+    classifyWorkflowMainConcurrency(
+      `concurrency:\n  group: >-\n    ci-\${{\n      github.ref != 'refs/heads/main' && github.sha ||\n      'main'\n    }}\n  cancel-in-progress: false\n`,
+    ),
+    'serial',
+  )
+  assert.equal(
+    classifyWorkflowMainConcurrency(`concurrency:\n  group: macos-\${{ github.sha }}\n  cancel-in-progress: true\n`),
+    'serial',
+  )
+  // False-positive defenses: non-main github.sha branches, inline comments, uninterpolated literals,
+  // expression/quoted cancel-in-progress, and job-level concurrency blocks must ALL fail closed to 'serial'.
+  assert.equal(
+    classifyWorkflowMainConcurrency(
+      `concurrency:\n  group: \${{ github.ref != 'refs/heads/main' && github.sha || github.ref }}\n  cancel-in-progress: false\n`,
+    ),
+    'serial',
+  )
+  assert.equal(
+    classifyWorkflowMainConcurrency(
+      `concurrency:\n  group: \${{ github.ref == 'refs/heads/main' && 'main' || github.sha }}\n  cancel-in-progress: false\n`,
+    ),
+    'serial',
+  )
+  assert.equal(
+    classifyWorkflowMainConcurrency(
+      `concurrency:\n  group: macos-\${{ github.ref }} # TODO: add github.sha\n  cancel-in-progress: false\n`,
+    ),
+    'serial',
+  )
+  assert.equal(
+    classifyWorkflowMainConcurrency(
+      `concurrency:\n  group: macos-\${{ github.sha }}\n  cancel-in-progress: true # cancel old runs\n`,
+    ),
+    'serial',
+  )
+  assert.equal(
+    classifyWorkflowMainConcurrency(
+      `concurrency:\n  group: macos-github.sha\n  cancel-in-progress: false\n`,
+    ),
+    'serial',
+  )
+  assert.equal(
+    classifyWorkflowMainConcurrency(
+      `concurrency:\n  group: macos-\${{ github.sha }}\n  cancel-in-progress: \${{ github.ref == 'refs/heads/main' }}\n`,
+    ),
+    'serial',
+  )
+  assert.equal(
+    classifyWorkflowMainConcurrency(
+      `concurrency:\n  group: macos-\${{ github.sha }}\n  cancel-in-progress: false\njobs:\n  build:\n    concurrency:\n      group: serial-job\n`,
+    ),
+    'serial',
+  )
+
+  // Transient /contents error fails closed to 'serial' on attempt 1 WITHOUT poisoning cache,
+  // and reconciles to 'per-sha' on retry once /contents succeeds.
+  const transientTip = '1'.repeat(40)
+  const perShaYaml = Buffer.from(
+    `concurrency:\n  group: wf-\${{ github.event_name }}-\${{ github.ref }}-\${{ github.sha }}\n  cancel-in-progress: false\n`,
+    'utf8',
+  ).toString('base64')
+  let failContents = true
+  const transientGet = async (path: string) => {
+    if (path.includes('/contents/.github/workflows/')) {
+      if (failContents) throw Error('503 transient')
+      return { content: perShaYaml, encoding: 'base64' }
+    }
+    if (path.includes('/actions/runs?')) {
+      return {
+        total_count: 3,
+        workflow_runs: [
+          { id: 701, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: transientTip, status: 'in_progress', conclusion: null },
+          { id: 702, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: transientTip, status: 'queued', conclusion: null },
+          { id: 700, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaRun, status: 'in_progress', conclusion: null },
+        ],
+      }
+    }
+    throw Error('unexpected ' + path)
+  }
+  const firstTry = await mainPushQueue(transientGet, 'repos/gronxb/bake-native', transientTip, 'gronxb/bake-native', 'main')
+  assert.equal(firstTry.safeToAdvance, false)
+  assert.equal(firstTry.reason, 'target_ci_concurrency_queue')
+  assert.equal(firstTry.workflows.every((w) => w.concurrencyMode === 'serial'), true)
+  failContents = false
+  const retryTry = await mainPushQueue(transientGet, 'repos/gronxb/bake-native', transientTip, 'gronxb/bake-native', 'main')
+  assert.equal(retryTry.safeToAdvance, true)
+  assert.equal(retryTry.workflows.every((w) => w.concurrencyMode === 'per-sha'), true)
+
+  // With verified per-SHA YAML on tipSha, 1 running + 1 queued across distinct SHAs is safeToAdvance (no eviction),
+  // while hitting maxConcurrentMainRuns fails closed with target_ci_inflight_cap (and NaN cap falls back safely to 8).
+  const perShaTip = 'f'.repeat(40)
+  const perShaGet = async (path: string) => {
+    if (path.includes('/contents/.github/workflows/')) return { content: perShaYaml, encoding: 'base64' }
+    if (path.includes('/actions/runs?')) {
+      return {
+        total_count: 3,
+        workflow_runs: [
+          { id: 701, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: perShaTip, status: 'in_progress', conclusion: null },
+          { id: 702, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: perShaTip, status: 'queued', conclusion: null },
+          { id: 700, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaRun, status: 'in_progress', conclusion: null },
+        ],
+      }
+    }
+    throw Error('unexpected ' + path)
+  }
+  const perShaAllowed = await mainPushQueue(perShaGet, 'repos/gronxb/bake-native', perShaTip, 'gronxb/bake-native', 'main', [], { maxConcurrentMainRuns: 4 })
+  assert.equal(perShaAllowed.safeToAdvance, true)
+  assert.equal(perShaAllowed.workflows.every((w) => w.concurrencyMode === 'per-sha'), true)
+
+  const perShaCapped = await mainPushQueue(perShaGet, 'repos/gronxb/bake-native', perShaTip, 'gronxb/bake-native', 'main', [], { maxConcurrentMainRuns: 2 })
+  assert.equal(perShaCapped.safeToAdvance, false)
+  assert.equal(perShaCapped.reason, 'target_ci_inflight_cap')
+
+  const perShaNanFallback = await mainPushQueue(perShaGet, 'repos/gronxb/bake-native', perShaTip, 'gronxb/bake-native', 'main', [], { maxConcurrentMainRuns: Number.NaN })
+  assert.equal(perShaNanFallback.safeToAdvance, true)
 })

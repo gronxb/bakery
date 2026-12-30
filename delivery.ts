@@ -157,8 +157,10 @@ export type CancelledMainRun = {
 
 export type MainWorkflowQueueState = {
   workflow: string
+  concurrencyMode: 'per-sha' | 'serial'
+  activeCount: number
   safeToAdvance: boolean
-  reason?: 'target_ci_concurrency_queue' | 'workflow_run_not_spawned' | 'target_ci'
+  reason?: 'target_ci_concurrency_queue' | 'target_ci_inflight_cap' | 'workflow_run_not_spawned' | 'target_ci'
   tipRunId: number | null
   tipStatus: string | null
   tipConclusion: string | null
@@ -170,7 +172,12 @@ export type MainWorkflowQueueState = {
 
 export type MainPushQueueStatus = {
   safeToAdvance: boolean
-  reason?: 'target_ci_concurrency_queue' | 'workflow_run_not_spawned' | 'target_ci_concurrency_unknown' | 'target_ci'
+  reason?:
+    | 'target_ci_concurrency_queue'
+    | 'target_ci_inflight_cap'
+    | 'workflow_run_not_spawned'
+    | 'target_ci_concurrency_unknown'
+    | 'target_ci'
   workflow?: string
   queuedRunId?: number | null
   queuedHead?: string | null
@@ -180,9 +187,335 @@ export type MainPushQueueStatus = {
   cancelledMainRuns: CancelledMainRun[]
 }
 
+const workflowConcurrencyCache = new Map<string, 'per-sha' | 'serial'>()
+
+function stripYamlComment(line: string): string {
+  let quote: "'" | '"' | null = null
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (quote) {
+      if (ch === quote) {
+        if (quote === "'" && line[i + 1] === "'") i++
+        else if (quote === '"' && line[i - 1] === '\\') continue
+        else quote = null
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') quote = ch
+    else if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i)
+  }
+  return line
+}
+
+type GhaVal = string | boolean
+type GhaToken =
+  | { kind: 'str'; value: string }
+  | { kind: 'bool'; value: boolean }
+  | { kind: 'id'; value: string }
+  | { kind: 'op'; value: '==' | '!=' | '&&' | '||' | '(' | ')' | ',' | '!' }
+
+function tokenizeGha(expr: string): GhaToken[] | null {
+  const out: GhaToken[] = []
+  let i = 0
+  while (i < expr.length) {
+    const ch = expr[i]
+    if (/\s/.test(ch)) {
+      i++
+      continue
+    }
+    if (ch === "'") {
+      let s = ''
+      i++
+      let closed = false
+      while (i < expr.length) {
+        if (expr[i] === "'") {
+          if (expr[i + 1] === "'") {
+            s += "'"
+            i += 2
+            continue
+          }
+          i++
+          closed = true
+          break
+        }
+        s += expr[i++]
+      }
+      if (!closed) return null
+      out.push({ kind: 'str', value: s })
+      continue
+    }
+    const two = expr.slice(i, i + 2)
+    if (two === '==' || two === '!=' || two === '&&' || two === '||') {
+      out.push({ kind: 'op', value: two })
+      i += 2
+      continue
+    }
+    if (ch === '(' || ch === ')' || ch === ',' || ch === '!') {
+      out.push({ kind: 'op', value: ch })
+      i++
+      continue
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let id = ''
+      while (i < expr.length && /[A-Za-z0-9_.-]/.test(expr[i])) id += expr[i++]
+      if (id === 'true') out.push({ kind: 'bool', value: true })
+      else if (id === 'false') out.push({ kind: 'bool', value: false })
+      else out.push({ kind: 'id', value: id })
+      continue
+    }
+    return null
+  }
+  return out
+}
+
+function evalGhaExpr(expr: string, ctx: Record<string, string>): GhaVal | undefined {
+  const tokens = tokenizeGha(expr)
+  if (!tokens || !tokens.length) return undefined
+  let pos = 0
+  const peek = () => tokens[pos]
+  const next = () => tokens[pos++]
+  const truthy = (v: GhaVal) => (typeof v === 'boolean' ? v : v.length > 0)
+
+  function parseOr(): GhaVal | undefined {
+    let left = parseAnd()
+    if (left === undefined) return undefined
+    while (peek()?.kind === 'op' && peek()?.value === '||') {
+      next()
+      const right = parseAnd()
+      if (right === undefined) return undefined
+      left = truthy(left) ? left : right
+    }
+    return left
+  }
+
+  function parseAnd(): GhaVal | undefined {
+    let left = parseEq()
+    if (left === undefined) return undefined
+    while (peek()?.kind === 'op' && peek()?.value === '&&') {
+      next()
+      const right = parseEq()
+      if (right === undefined) return undefined
+      left = truthy(left) ? right : left
+    }
+    return left
+  }
+
+  function parseEq(): GhaVal | undefined {
+    let left = parseUnary()
+    if (left === undefined) return undefined
+    while (peek()?.kind === 'op' && (peek()?.value === '==' || peek()?.value === '!=')) {
+      const op = next().value
+      const right = parseUnary()
+      if (right === undefined) return undefined
+      left = op === '==' ? left === right : left !== right
+    }
+    return left
+  }
+
+  function parseUnary(): GhaVal | undefined {
+    if (peek()?.kind === 'op' && peek()?.value === '!') {
+      next()
+      const v = parseUnary()
+      if (v === undefined) return undefined
+      return !truthy(v)
+    }
+    return parsePrimary()
+  }
+
+  function parsePrimary(): GhaVal | undefined {
+    const tok = next()
+    if (!tok) return undefined
+    if (tok.kind === 'str' || tok.kind === 'bool') return tok.value
+    if (tok.kind === 'op' && tok.value === '(') {
+      const inner = parseOr()
+      const close = next()
+      if (inner === undefined || close?.kind !== 'op' || close.value !== ')') return undefined
+      return inner
+    }
+    if (tok.kind === 'id') {
+      if (tok.value === 'format' && peek()?.kind === 'op' && peek()?.value === '(') {
+        next()
+        const args: GhaVal[] = []
+        if (!(peek()?.kind === 'op' && peek()?.value === ')')) {
+          while (true) {
+            const arg = parseOr()
+            if (arg === undefined) return undefined
+            args.push(arg)
+            if (peek()?.kind === 'op' && peek()?.value === ',') {
+              next()
+              continue
+            }
+            break
+          }
+        }
+        const close = next()
+        if (close?.kind !== 'op' || close.value !== ')' || !args.length || typeof args[0] !== 'string')
+          return undefined
+        return args[0].replace(/\{(\d+)\}/g, (_m, idxStr) => {
+          const idx = Number(idxStr) + 1
+          return idx < args.length ? String(args[idx]) : ''
+        })
+      }
+      if (Object.hasOwn(ctx, tok.value)) return ctx[tok.value]
+      return undefined
+    }
+    return undefined
+  }
+
+  const val = parseOr()
+  if (val === undefined || pos !== tokens.length) return undefined
+  return val
+}
+
+function evalGhaTemplate(raw: string, ctx: Record<string, string>): string | undefined {
+  let out = ''
+  let i = 0
+  while (i < raw.length) {
+    const open = raw.indexOf('${{', i)
+    if (open < 0) {
+      out += raw.slice(i)
+      break
+    }
+    out += raw.slice(i, open)
+    const close = raw.indexOf('}}', open + 3)
+    if (close < 0) return undefined
+    const val = evalGhaExpr(raw.slice(open + 3, close), ctx)
+    if (val === undefined) return undefined
+    out += String(val)
+    i = close + 2
+  }
+  return out
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const s = raw.trim()
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1).replaceAll("''", "'")
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) return s.slice(1, -1)
+  return s
+}
+
+// Fail-closed inspection of a workflow YAML at an exact commit SHA:
+// Returns 'per-sha' ONLY when:
+//  1. No indented job-level `concurrency:` block exists anywhere in the file,
+//  2. Top-level `concurrency.group` evaluates strictly differently for two distinct `github.sha` values
+//     under `push` to `refs/heads/main`, AND
+//  3. `cancel-in-progress` is absent, literal `false`, or evaluates strictly to `false` under `push` to `refs/heads/main`.
+export function classifyWorkflowMainConcurrency(yaml: string): 'per-sha' | 'serial' {
+  const lines = yaml.replaceAll('\r\n', '\n').split('\n')
+  // Fail closed if any job-level indented concurrency block exists (outside comments).
+  for (const line of lines) {
+    const stripped = stripYamlComment(line)
+    if (/^\s+concurrency\s*:/.test(stripped)) return 'serial'
+  }
+  const start = lines.findIndex((line) => /^concurrency\s*:/.test(stripYamlComment(line)))
+  if (start < 0) return 'serial'
+  const block: string[] = []
+  for (let i = start + 1; i < lines.length; i++) {
+    const stripped = stripYamlComment(lines[i])
+    if (stripped.trim() === '') continue
+    if (!/^\s+/.test(stripped)) break
+    block.push(stripped)
+  }
+  if (!block.length) return 'serial'
+  let groupRaw = ''
+  let cancelRaw: string | null = null
+  for (let i = 0; i < block.length; i++) {
+    const line = block[i]
+    const indent = (line.match(/^\s*/) ?? [''])[0].length
+    const groupMatch = /^\s*group\s*:\s*(.*)$/.exec(line)
+    if (groupMatch) {
+      let rest = groupMatch[1].trim()
+      if (/^[>|][+-]?$/.test(rest)) {
+        const parts: string[] = []
+        for (let j = i + 1; j < block.length; j++) {
+          const nextIndent = (block[j].match(/^\s*/) ?? [''])[0].length
+          if (nextIndent <= indent) break
+          parts.push(block[j].trim())
+          i = j
+        }
+        rest = parts.join(' ')
+      } else {
+        rest = unquoteYamlScalar(rest)
+      }
+      groupRaw = rest
+      continue
+    }
+    const cancelMatch = /^\s*cancel-in-progress\s*:\s*(.*)$/.exec(line)
+    if (cancelMatch) {
+      cancelRaw = unquoteYamlScalar(cancelMatch[1].trim())
+    }
+  }
+  if (!groupRaw) return 'serial'
+  const makeCtx = (sha: string) => ({
+    'github.event_name': 'push',
+    'github.ref': 'refs/heads/main',
+    'github.ref_name': 'main',
+    'github.repository': bakeNative,
+    'github.head_ref': '',
+    'github.event.pull_request.head.repo.full_name': '',
+    'github.sha': sha,
+  })
+  const ctxA = makeCtx('a'.repeat(40))
+  const ctxB = makeCtx('b'.repeat(40))
+  const groupA = evalGhaTemplate(groupRaw, ctxA)
+  const groupB = evalGhaTemplate(groupRaw, ctxB)
+  if (!groupA || !groupB || groupA === groupB) return 'serial'
+
+  if (cancelRaw !== null) {
+    const trimmed = cancelRaw.trim()
+    if (trimmed === 'false') {
+      // safe
+    } else if (trimmed.startsWith('${{') && trimmed.endsWith('}}')) {
+      const inner = trimmed.slice(3, -2)
+      const cA = evalGhaExpr(inner, ctxA)
+      const cB = evalGhaExpr(inner, ctxB)
+      if (cA !== false || cB !== false) return 'serial'
+    } else {
+      return 'serial'
+    }
+  }
+  return 'per-sha'
+}
+
+async function resolveWorkflowConcurrency(
+  get: Get,
+  root: string,
+  tipSha: string,
+  wf: string,
+): Promise<'per-sha' | 'serial'> {
+  const key = `${root}@${tipSha}:${wf}`
+  const cached = workflowConcurrencyCache.get(key)
+  if (cached) return cached
+  try {
+    const file = await get(root + '/contents/' + wf + '?ref=' + encodeURIComponent(tipSha))
+    if (
+      !file ||
+      typeof file.content !== 'string' ||
+      (file.encoding && file.encoding !== 'base64') ||
+      !file.content.trim().length
+    ) {
+      // Never poison the cache on unreadable/malformed payloads; fail closed to serial.
+      return 'serial'
+    }
+    const yaml = Buffer.from(file.content.replaceAll('\n', ''), 'base64').toString('utf8')
+    const mode = classifyWorkflowMainConcurrency(yaml)
+    if (workflowConcurrencyCache.size >= 64) {
+      const oldest = workflowConcurrencyCache.keys().next().value
+      if (oldest) workflowConcurrencyCache.delete(oldest)
+    }
+    workflowConcurrencyCache.set(key, mode)
+    return mode
+  } catch {
+    // Never poison the cache on transient network/API failures; fail closed to serial and retry next tick.
+    return 'serial'
+  }
+}
+
 // Inspect active GitHub Actions push runs on main across all SHAs so continuousLanding never pushes
-// while a mandatory workflow's concurrency group already has a queued/pending run (which causes
+// while a serial mandatory workflow's concurrency group already has a queued/pending run (which causes
 // GitHub Actions to cancel the queued run with jobs=0 and destroy exact-SHA main CI evidence).
+// When tipSha's exact workflow YAML verifies per-SHA concurrency (`github.sha` in concurrency.group),
+// allows bounded parallel main runs (default cap 8) with zero cross-SHA eviction.
 // Also surfaces cancelled/evicted exact-SHA runs on recently landed batches for read-only recovery.
 export async function mainPushQueue(
   get: Get,
@@ -191,11 +524,17 @@ export async function mainPushQueue(
   repo: string,
   branch: string,
   landedBatches: readonly { head: string; issues: readonly number[] }[] = [],
+  options?: { maxConcurrentMainRuns?: number },
 ): Promise<MainPushQueueStatus> {
   if (repo.toLowerCase() !== bakeNative || branch !== 'main') {
     return { safeToAdvance: true, workflows: [], cancelledMainRuns: [] }
   }
-  const runs = await get(root + '/actions/runs?event=push&branch=main&per_page=100')
+  const rawCap = options?.maxConcurrentMainRuns
+  const maxInFlight = Number.isFinite(rawCap) ? Math.max(1, Math.min(20, Math.floor(rawCap!))) : 8
+  const [runs, modes] = await Promise.all([
+    get(root + '/actions/runs?event=push&branch=main&per_page=100'),
+    Promise.all(REQUIRED_MAIN_WORKFLOWS.map((wf) => resolveWorkflowConcurrency(get, root, tipSha, wf))),
+  ])
   const workflowRuns: {
     id?: number
     path?: string
@@ -234,7 +573,7 @@ export async function mainPushQueue(
   const workflows: MainWorkflowQueueState[] = []
   let blocker:
     | {
-        reason: 'target_ci_concurrency_queue' | 'workflow_run_not_spawned' | 'target_ci'
+        reason: 'target_ci_concurrency_queue' | 'target_ci_inflight_cap' | 'workflow_run_not_spawned' | 'target_ci'
         workflow: string
         queuedRunId: number | null
         queuedHead: string | null
@@ -243,7 +582,9 @@ export async function mainPushQueue(
       }
     | undefined
 
-  for (const wf of REQUIRED_MAIN_WORKFLOWS) {
+  for (let idx = 0; idx < REQUIRED_MAIN_WORKFLOWS.length; idx++) {
+    const wf = REQUIRED_MAIN_WORKFLOWS[idx]
+    const concurrencyMode = modes[idx]
     const wfRuns = workflowRuns
       .filter((r) => r.path === wf && r.event === 'push' && r.head_branch === 'main')
       .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
@@ -251,21 +592,32 @@ export async function mainPushQueue(
     const active = wfRuns.filter((r) => r.status !== 'completed')
     const running = active.filter((r) => r.status === 'in_progress')
     const queued = active.filter((r) => r.status !== 'in_progress')
+    const tipActiveCount = active.filter((r) => r.head_sha === tipSha).length
 
     let safe = true
     let reason: MainWorkflowQueueState['reason']
     if (!tipRun) {
       safe = false
       reason = 'workflow_run_not_spawned'
-    } else if (queued.length > 0 || running.length > 1) {
-      safe = false
-      reason = 'target_ci_concurrency_queue'
     } else if (tipRun.status === 'completed' && tipRun.conclusion !== 'success') {
       safe = false
       reason = 'target_ci'
+    } else if (concurrencyMode === 'per-sha') {
+      if (tipActiveCount > 1) {
+        safe = false
+        reason = 'target_ci_concurrency_queue'
+      } else if (active.length >= maxInFlight) {
+        safe = false
+        reason = 'target_ci_inflight_cap'
+      }
+    } else if (queued.length > 0 || running.length > 1) {
+      safe = false
+      reason = 'target_ci_concurrency_queue'
     }
     const wfState: MainWorkflowQueueState = {
       workflow: wf,
+      concurrencyMode,
+      activeCount: active.length,
       safeToAdvance: safe,
       ...(reason ? { reason } : {}),
       tipRunId: tipRun?.id ? Number(tipRun.id) : null,
