@@ -215,10 +215,12 @@ export function localGhTrainWriter(
       if (!Number.isSafeInteger(number) || number <= 0) throw Error('Invalid pull request number.')
       await mutate('PATCH', '/pulls/' + number, { state: 'closed' })
     },
-    async mergePull(number, sha, mergeMethod) {
+    async mergePull(number, sha, mergeMethod, commitTitle) {
       if (!Number.isSafeInteger(number) || number <= 0) throw Error('Invalid pull request number.')
       if (!/^[0-9a-f]{40}$/i.test(sha)) throw Error('Invalid train head SHA.')
-      const data = await mutate('PUT', '/pulls/' + number + '/merge', { sha, merge_method: mergeMethod })
+      const payload: Record<string, unknown> = { sha, merge_method: mergeMethod }
+      if (mergeMethod === 'squash' && commitTitle?.trim()) payload.commit_title = commitTitle.trim()
+      const data = await mutate('PUT', '/pulls/' + number + '/merge', payload)
       return { merged: Boolean(data.merged), sha: String(data.sha ?? '') }
     },
   }
@@ -253,6 +255,40 @@ export type LandedTrainRider = {
   landedAt: number
 }
 
+export const TRAIN_TITLE_FORMAT_VERSION = 2
+
+// Matches legacy pre-v2 Bakery train PR titles (`train(<N>): ...`) that failed Conventional Commits checks.
+export const LEGACY_NON_CONVENTIONAL_TRAIN_TITLE_RE = /^train\(\d+\):/
+
+// Repo-agnostic matcher for PR title / commit-metadata formatting checks only (never code/test/product CI checks).
+const WRITER_METADATA_CHECK_RE =
+  /^(?:conventional(?:\s+commits?)?|pr[-_\s]?title|pull[-_\s]?request[-_\s]?title|semantic[-_\s]?pull[-_\s]?request|semantic[-_\s]?pr|commitlint|title[-_\s]?check)$/i
+
+export function isWriterMetadataCheckName(name: string): boolean {
+  return WRITER_METADATA_CHECK_RE.test(name.trim())
+}
+
+// Generate a Conventional Commits compliant PR title for official train PRs.
+// Normal trains use `chore(train): ...`; failing-main repairs use `fix(train): ...`.
+export function formatOfficialTrainTitle(
+  trainNumber: number,
+  targetBranch: string,
+  riders: readonly { number: number }[],
+  isRepair: boolean,
+): string {
+  const riderList = riders.map((r) => `#${r.number}`).join(', ')
+  return isRepair
+    ? `fix(train): repair ${targetBranch} via ${riderList} [train ${trainNumber}]`
+    : `chore(train): land ${riderList} [train ${trainNumber}]`
+}
+
+// Generate the squash commit subject ending with `(#<trainPullNumber>)` so downstream squash-PR ancestry
+// checks resolve the exact train PR number while preserving Conventional Commits formatting.
+export function formatOfficialTrainSquashTitle(trainTitle: string, trainPullNumber: number): string {
+  const clean = trainTitle.trim().replace(/\s*\(#\d+\)\s*$/, '')
+  return `${clean} (#${trainPullNumber})`
+}
+
 export type TrainRun = {
   id: number
   trainNumber?: number
@@ -263,6 +299,10 @@ export type TrainRun = {
   trainHead: string
   trainPullNumber: number | null
   trainPullUrl: string
+  trainTitle?: string
+  titleFormatVersion?: number
+  recoveredFromWriterMetadataFailureOf?: number
+  failingChecks?: string[]
   pushedByUs?: boolean
   repair: boolean
   riders: TrainRiderRecord[]
@@ -410,28 +450,96 @@ function riderSignature(riders: readonly { number: number; head: string }[]): st
     .join(',')
 }
 
-function findPriorFailedTrain(
+function extractFailedCheckNames(run: TrainRun): string[] {
+  if (Array.isArray(run.failingChecks) && run.failingChecks.length) {
+    return run.failingChecks.map((s) => String(s).trim()).filter(Boolean)
+  }
+  const reason = typeof run.reason === 'string' ? run.reason.trim() : ''
+  if (!reason.startsWith('train_checks_failed:')) return []
+  return reason
+    .slice('train_checks_failed:'.length)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function findPriorFailedTrains(
   db: DatabaseSync,
   repo: string,
   baseSha: string,
   riders: readonly { number: number; head: string }[],
-): TrainRun | null {
+): { exact: TrainRun[]; subset: TrainRun[] } {
   const sig = riderSignature(riders)
   const riderKeys = new Set(riders.map((r) => `${r.number}:${r.head.toLowerCase()}`))
   const rows = db
     .prepare("SELECT id, payload FROM train_runs WHERE repo=? AND state='failed' ORDER BY id DESC LIMIT 100")
     .all(repo) as { id: number; payload: string }[]
+  const exact: TrainRun[] = []
+  const subset: TrainRun[] = []
   for (const row of rows) {
     const run = { ...(JSON.parse(row.payload) as TrainRun), id: Number(row.id) }
     if (run.baseSha.toLowerCase() !== baseSha.toLowerCase()) continue
-    if (riderSignature(run.riders) === sig) return run
-    if (
+    if (riderSignature(run.riders) === sig) exact.push(run)
+    else if (
       run.riders.length === 1 &&
       riderKeys.has(`${run.riders[0].number}:${run.riders[0].head.toLowerCase()}`)
-    )
-      return run
+    ) {
+      subset.push(run)
+    }
   }
-  return null
+  return { exact, subset }
+}
+
+function hasAnyRecoveryAttemptFor(db: DatabaseSync, repo: string, priorFailedId: number): boolean {
+  const rows = db
+    .prepare('SELECT id, payload FROM train_runs WHERE repo=? AND id > ? ORDER BY id DESC')
+    .all(repo, priorFailedId) as { id: number; payload: string }[]
+  for (const row of rows) {
+    try {
+      const run = JSON.parse(row.payload) as Partial<TrainRun>
+      if (run.recoveredFromWriterMetadataFailureOf === priorFailedId) return true
+    } catch {
+      // Ignore malformed legacy row.
+    }
+  }
+  return false
+}
+
+// Re-verify live on GitHub that a prior failed train failed SOLELY due to Bakery's legacy non-conventional
+// PR title metadata (`train(<N>): ...`) with ZERO non-metadata check failures on that head.
+// Strictly fail-closed: any product/code failure, open/mismatched PR, incomplete snapshot, or second retry blocks.
+async function verifyLegacyWriterMetadataRecovery(
+  db: DatabaseSync,
+  repo: string,
+  prior: TrainRun,
+  deps: Pick<StepTrainDeps, 'get' | 'root' | 'readHeadChecks'>,
+): Promise<boolean> {
+  if ((prior.titleFormatVersion ?? 1) >= TRAIN_TITLE_FORMAT_VERSION) return false
+  if (prior.recoveredFromWriterMetadataFailureOf != null) return false
+  if (!prior.trainPullNumber || !prior.trainHead) return false
+  const recordedFailed = extractFailedCheckNames(prior)
+  if (!recordedFailed.length || !recordedFailed.every(isWriterMetadataCheckName)) return false
+  if (hasAnyRecoveryAttemptFor(db, repo, prior.id)) return false
+
+  try {
+    const [liveFailedPr, liveFailedChecks] = await Promise.all([
+      deps.get(deps.root + '/pulls/' + prior.trainPullNumber),
+      deps.readHeadChecks(prior.trainHead),
+    ])
+    if (!liveFailedPr || liveFailedPr.state !== 'closed' || liveFailedPr.merged) return false
+    if (String(liveFailedPr.head?.sha ?? '').toLowerCase() !== prior.trainHead.toLowerCase()) return false
+    const liveTitle = typeof liveFailedPr.title === 'string' ? liveFailedPr.title.trim() : ''
+    if (!LEGACY_NON_CONVENTIONAL_TRAIN_TITLE_RE.test(liveTitle)) return false
+    if (liveFailedChecks.incomplete) return false
+    const liveFailures = liveFailedChecks.problems.filter(
+      (p) => !['pending', 'success', 'neutral', 'skipped', 'cancelled'].includes(p.result.toLowerCase()),
+    )
+    if (!liveFailures.length) return false
+    if (!liveFailures.every((p) => isWriterMetadataCheckName(p.name))) return false
+    return true
+  } catch {
+    return false
+  }
 }
 
 function isOfficialTrainPull(
@@ -636,6 +744,7 @@ export async function stepTrain(
         }
         if (active.pushedByUs && active.trainHead) git.deleteRemoteBranch(active.trainBranch, active.trainHead)
         active.state = 'failed'
+        active.failingChecks = failingChecks
         active.reason = 'train_checks_failed:' + failingChecks.join(',')
         updateTrainRun(db, active)
         return { action: 'failed_train', run: active, failingChecks }
@@ -680,7 +789,24 @@ export async function stepTrain(
       const mergeMethod = policy.trainMergeMethod ?? 'merge'
       active.mergeMethod = mergeMethod
       updateTrainRun(db, active)
-      const merged = await writer.mergePull(active.trainPullNumber, active.trainHead, mergeMethod)
+      const rawTitle =
+        active.trainTitle?.trim() ||
+        (typeof liveTrainPr.title === 'string' && liveTrainPr.title.trim()) ||
+        ''
+      const effectiveTitle =
+        rawTitle && !LEGACY_NON_CONVENTIONAL_TRAIN_TITLE_RE.test(rawTitle)
+          ? rawTitle
+          : formatOfficialTrainTitle(active.trainNumber ?? active.id, active.targetBranch, active.riders, active.repair)
+      const squashCommitTitle =
+        mergeMethod === 'squash'
+          ? formatOfficialTrainSquashTitle(effectiveTitle, active.trainPullNumber)
+          : undefined
+      const merged = await writer.mergePull(
+        active.trainPullNumber,
+        active.trainHead,
+        mergeMethod,
+        squashCommitTitle,
+      )
       if (!merged.merged) {
         return abortAndCleanup(active, 'github_merge_refused')
       }
@@ -790,13 +916,48 @@ export async function stepTrain(
     }
 
     // Prevent infinite CI-burn / PR-spam retry loops: refuse to re-stage an identical failed (baseSha, riders)
-    // combination until either a rider pushes a new head or baseSha advances.
-    const priorFailed = findPriorFailedTrain(db, repo, liveTip, riders)
-    if (priorFailed) {
+    // combination until either a rider pushes a new head or baseSha advances — EXCEPT a strictly bounded
+    // 1-time recovery when live GitHub evidence proves the sole prior failure was Bakery's own legacy
+    // non-conventional PR title (`train(<N>): ...`) with zero product/test check failures.
+    const priorFailedMatches = findPriorFailedTrains(db, repo, liveTip, riders)
+    let recoveredFromWriterMetadataFailureOf: number | undefined
+    if (priorFailedMatches.subset.length > 0) {
+      const blocking = priorFailedMatches.subset[0]
       return {
         action: 'idle',
-        reason: `train_combination_already_failed:train#${priorFailed.trainNumber ?? priorFailed.id}:${riderSignature(riders)}`,
+        reason: `train_combination_already_failed:train#${blocking.trainNumber ?? blocking.id}:${riderSignature(riders)}`,
       }
+    }
+    if (priorFailedMatches.exact.length > 0) {
+      const blockingRun =
+        priorFailedMatches.exact.length > 1
+          ? priorFailedMatches.exact[0]
+          : priorFailedMatches.exact.find(
+              (run) =>
+                (run.titleFormatVersion ?? 1) >= TRAIN_TITLE_FORMAT_VERSION ||
+                run.recoveredFromWriterMetadataFailureOf != null ||
+                !extractFailedCheckNames(run).length ||
+                !extractFailedCheckNames(run).every(isWriterMetadataCheckName),
+            )
+      if (blockingRun) {
+        return {
+          action: 'idle',
+          reason: `train_combination_already_failed:train#${blockingRun.trainNumber ?? blockingRun.id}:${riderSignature(riders)}`,
+        }
+      }
+      const candidatePrior = priorFailedMatches.exact[0]
+      const eligible = await verifyLegacyWriterMetadataRecovery(db, repo, candidatePrior, {
+        get,
+        root,
+        readHeadChecks,
+      })
+      if (!eligible) {
+        return {
+          action: 'idle',
+          reason: `train_combination_already_failed:train#${candidatePrior.trainNumber ?? candidatePrior.id}:${riderSignature(riders)}`,
+        }
+      }
+      recoveredFromWriterMetadataFailureOf = candidatePrior.id
     }
 
     // Skip all remotely occupied official train numbers (e.g. historical train branches on a fresh local DB).
@@ -809,6 +970,7 @@ export async function stepTrain(
     const localMax = maxLocalTrainNumber(db, repo)
     const nextTrainNumber = Math.max(localMax, remoteMax, openPrMax) + 1
     const trainBranch = branchPrefix + nextTrainNumber
+    const title = formatOfficialTrainTitle(nextTrainNumber, overview.branch, riders, isRepair)
 
     const now = Date.now()
     const placeholder: TrainRun = {
@@ -821,6 +983,9 @@ export async function stepTrain(
       trainHead: '',
       trainPullNumber: null,
       trainPullUrl: '',
+      trainTitle: title,
+      titleFormatVersion: TRAIN_TITLE_FORMAT_VERSION,
+      ...(recoveredFromWriterMetadataFailureOf != null ? { recoveredFromWriterMetadataFailureOf } : {}),
       pushedByUs: false,
       repair: isRepair,
       riders,
@@ -844,10 +1009,6 @@ export async function stepTrain(
       placeholder.pushedByUs = true
       updateTrainRun(db, placeholder)
 
-      const riderList = riders.map((r) => `#${r.number}`).join(', ')
-      const title = isRepair
-        ? `train(${nextTrainNumber}): repair ${overview.branch} via ${riderList}`
-        : `train(${nextTrainNumber}): ${riderList}`
       const bodyLines = [
         `Automated official Bakery single-writer train #${nextTrainNumber} targeting \`${overview.branch}\` (\`${liveTip.slice(0, 7)}\`).`,
         '',

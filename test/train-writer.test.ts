@@ -3474,3 +3474,576 @@ test('opt-in independent_subagent approval & designated repair audit: traces rel
   const authorOnlyProv = collectPullImplementerProvenance(db, repo, authorMatchesStemPr, slotsStore.list())
   assert.equal(authorOnlyProv.provenanceVerified, false, 'pr.author matching a slot stem must NOT fake worker provenance')
 })
+
+test('official train PR/squash titles follow Conventional Commits and legacy writer-metadata failure recovers at most once after live GitHub verification', async () => {
+  const {
+    formatOfficialTrainTitle,
+    formatOfficialTrainSquashTitle,
+    isWriterMetadataCheckName,
+    TRAIN_TITLE_FORMAT_VERSION,
+  } = await import('../trainWriter.ts')
+
+  const conventionalRe =
+    /^(feat|fix|perf|refactor|test|docs|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: [^ ].*/
+
+  const repairTitle = formatOfficialTrainTitle(260, 'main', [{ number: 1673 }], true)
+  const normalTitle = formatOfficialTrainTitle(261, 'main', [{ number: 1640 }, { number: 1641 }], false)
+  assert.match(repairTitle, conventionalRe)
+  assert.match(normalTitle, conventionalRe)
+  assert.equal(repairTitle, 'fix(train): repair main via #1673 [train 260]')
+  assert.equal(normalTitle, 'chore(train): land #1640, #1641 [train 261]')
+
+  const squashSubject = formatOfficialTrainSquashTitle(repairTitle, 1675)
+  assert.match(squashSubject, conventionalRe)
+  assert.match(squashSubject, /\(#1675\)$/)
+  assert.equal(isWriterMetadataCheckName('conventional'), true)
+  assert.equal(isWriterMetadataCheckName('PR title'), true)
+  assert.equal(isWriterMetadataCheckName('CI gate'), false)
+  assert.equal(isWriterMetadataCheckName('Unit Tests (Linux) 4/8'), false)
+
+  const repo = 'acme/widget'
+  const baseSha = 'b35829b62991a9ea5b0d9acda9e69b65f6616369'
+  const riderHead = 'f2cc82cd898a7817454a4437d89eaa7bc7cbddee'
+  const legacyTrainHead = '7d636fa8677b7658bb67fbe4fda248cfadf86280'
+  const recoveryTrainHead = '9999999999999999999999999999999999999999'
+
+  const basePolicy: RepoPolicy = {
+    branch: 'main',
+    trainPolicy: true,
+    trainExecution: true,
+    trainMergeMethod: 'squash',
+    trainApprovalMode: 'independent_subagent',
+    repairAuditorSlots: ['air-macbook-1'],
+    requiredPrChecks: ['CI gate', 'Scaffold smoke'],
+    deferredCheckPolicy: {
+      checkName: 'CI gate',
+      trainBranchPrefix: 'train/',
+      fastPattern: 'fast checks only',
+    },
+  }
+
+  const riderPr = {
+    number: 1673,
+    title: 'fix(starters): repair starter logo motion',
+    url: 'https://github.com/acme/widget/pull/1673',
+    draft: false,
+    author: 'dev-a',
+    source: 'repair/1668',
+    target: 'main',
+    head: riderHead,
+    headAt: new Date(Date.now() - 60_000).toISOString(),
+    headPushedAt: new Date(Date.now() - 55_000).toISOString(),
+    base: baseSha,
+    mergeable: 'MERGEABLE' as const,
+    review: 'REVIEW_REQUIRED' as const,
+    labels: ['bakery:repair'],
+    issues: [1668],
+    files: ['packages/starters/templates/react-blank/src/App.tsx'],
+    ci: 'FAILURE',
+    failedChecks: ['CI gate'],
+    overlaps: [],
+    waitingHours: 1,
+    dependsOn: [],
+    nextAction: 'Request independent queue approval',
+    train: { fast: 'passed' as const, scope: 'full' as const, previousFailure: null },
+  } as unknown as PullSummary
+
+  const verifiedAuthority = {
+    approvals: [
+      {
+        number: 1673,
+        head: riderHead,
+        base: baseSha,
+        target: 'main',
+        actor: 'win-sgkang-1@uuid-win',
+        at: Date.now() - 10_000,
+        action: 'approve' as const,
+        authorized: true,
+        source: 'bakery_independent_review' as const,
+        actorHost: 'win-sgkang',
+        actorDevice: 'dev-win',
+      },
+    ],
+    repairAudits: [
+      {
+        number: 1673,
+        head: riderHead,
+        base: baseSha,
+        target: 'main',
+        actor: 'air-macbook-1@uuid-air',
+        at: Date.now() - 9_000,
+        action: 'designate' as const,
+        authorized: true,
+        source: 'bakery_independent_review' as const,
+        actorHost: 'air-macbook',
+        actorDevice: 'dev-air',
+      },
+    ],
+    truncatedPulls: [] as number[],
+    unverifiableActors: [] as string[],
+  }
+
+  const seedLegacyFailedRun = (db: DatabaseSync, overrides: Record<string, unknown> = {}) => {
+    db.exec(`CREATE TABLE IF NOT EXISTS train_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      repo TEXT NOT NULL,
+      state TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`)
+    const payload = {
+      id: 1,
+      trainNumber: 259,
+      repo,
+      baseSha,
+      targetBranch: 'main',
+      trainBranch: 'train/259',
+      trainHead: legacyTrainHead,
+      trainPullNumber: 1674,
+      trainPullUrl: 'https://github.com/acme/widget/pull/1674',
+      pushedByUs: true,
+      repair: true,
+      riders: [
+        {
+          number: 1673,
+          head: riderHead,
+          base: baseSha,
+          target: 'main',
+          author: 'dev-a',
+          approvalActor: 'win-sgkang-1@uuid-win',
+          approvalAt: Date.now() - 20_000,
+          approvalSource: 'bakery_independent_review',
+          repairAuditor: 'air-macbook-1@uuid-air',
+          repairAuditSource: 'bakery_independent_review',
+        },
+      ],
+      mergeMethod: 'squash',
+      state: 'failed',
+      reason: 'train_checks_failed:conventional',
+      createdAt: Date.now() - 30_000,
+      updatedAt: Date.now() - 10_000,
+      ...overrides,
+    }
+    db.prepare('INSERT INTO train_runs (repo, state, payload, updated_at) VALUES (?, ?, ?, ?)').run(
+      repo,
+      'failed',
+      JSON.stringify(payload),
+      Date.now() - 10_000,
+    )
+  }
+
+  // Case 1: Legacy train(259) failed solely on `conventional` (verified live on GitHub) -> recovers ONCE,
+  // opens Conventional Commits PR title, and squash-merges with Conventional Commits commit_title ending in (#1675).
+  {
+    const db = new DatabaseSync(':memory:')
+    seedLegacyFailedRun(db)
+    const openedPulls: { title: string; body: string; head: string; base: string }[] = []
+    const mergedCalls: { number: number; sha: string; mergeMethod: string; commitTitle?: string }[] = []
+    let newPrOpen = false
+
+    const deps = {
+      root: `/repos/${repo}`,
+      policy: basePolicy,
+      get: async (path: string) => {
+        if (path === `/repos/${repo}/pulls/1674`) {
+          return {
+            number: 1674,
+            state: 'closed',
+            merged: false,
+            title: 'train(259): repair main via #1673',
+            head: { sha: legacyTrainHead, ref: 'train/259' },
+            base: { ref: 'main' },
+          }
+        }
+        if (path === `/repos/${repo}/pulls/1675`) {
+          return {
+            number: 1675,
+            state: newPrOpen ? 'open' : 'closed',
+            merged: false,
+            mergeable: true,
+            title: openedPulls[0]?.title,
+            head: { sha: recoveryTrainHead, ref: 'train/260' },
+            base: { ref: 'main' },
+          }
+        }
+        throw Error('unexpected get ' + path)
+      },
+      git: {
+        exclusive: async <T>(fn: () => Promise<T>) => fn(),
+        tip: () => baseSha,
+        listBranchNumbers: () => [258],
+        assembleTrain: () => recoveryTrainHead,
+        pushNewBranch: () => {},
+        deleteRemoteBranch: () => true,
+      },
+      writer: {
+        gitEnv: async () => ({}),
+        createPull: async (input: { title: string; body: string; head: string; base: string }) => {
+          openedPulls.push(input)
+          newPrOpen = true
+          return { number: 1675, html_url: 'https://github.com/acme/widget/pull/1675' }
+        },
+        closePull: async () => {
+          newPrOpen = false
+        },
+        mergePull: async (number: number, sha: string, mergeMethod: 'merge' | 'squash' | 'rebase', commitTitle?: string) => {
+          mergedCalls.push({ number, sha, mergeMethod, commitTitle })
+          newPrOpen = false
+          return { merged: true, sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }
+        },
+      },
+      readOverview: async () => ({
+        branch: 'main',
+        main: { sha: baseSha, state: 'failed', problems: [{ name: 'Scaffold smoke', result: 'failure' }] },
+        truncated: false,
+        pulls: [riderPr],
+      }),
+      readAuthority: async () => verifiedAuthority,
+      readHeadChecks: async (headSha: string) => {
+        if (headSha === legacyTrainHead) {
+          return {
+            sha: legacyTrainHead,
+            state: 'failed',
+            count: 6,
+            incomplete: false,
+            passed: ['Support list is up to date', 'Fail-closed, Conformance Manifest & Oracles'],
+            problems: [
+              { kind: 'check_run', name: 'conventional', result: 'failure', url: '', id: 1 },
+              { kind: 'check_run', name: 'Unit Tests (Linux) 1/8', result: 'pending', url: '', id: 2 },
+            ],
+          }
+        }
+        return {
+          sha: recoveryTrainHead,
+          state: 'passed',
+          count: 18,
+          incomplete: false,
+          passed: ['conventional', 'CI gate', 'Scaffold smoke', 'Support list is up to date'],
+          problems: [],
+        }
+      },
+    }
+
+    const staged = await stepTrain(db, repo, deps)
+    assert.equal(staged.action, 'staged_train', JSON.stringify(staged))
+    if (staged.action !== 'staged_train') throw Error('expected staged_train')
+    assert.equal(staged.run.trainNumber, 260)
+    assert.equal(staged.run.titleFormatVersion, TRAIN_TITLE_FORMAT_VERSION)
+    assert.equal(staged.run.recoveredFromWriterMetadataFailureOf, 1)
+    assert.equal(openedPulls[0]?.title, 'fix(train): repair main via #1673 [train 260]')
+    assert.match(openedPulls[0]!.title, conventionalRe)
+
+    const landed = await stepTrain(db, repo, deps)
+    assert.equal(landed.action, 'landed_train')
+    assert.equal(mergedCalls.length, 1)
+    assert.equal(mergedCalls[0]?.mergeMethod, 'squash')
+    assert.equal(mergedCalls[0]?.commitTitle, 'fix(train): repair main via #1673 [train 260] (#1675)')
+    assert.match(mergedCalls[0]!.commitTitle!, conventionalRe)
+    assert.match(mergedCalls[0]!.commitTitle!, /\(#1675\)$/)
+  }
+
+  // Case 2: If the 1-time recovery train ALSO fails (even on a metadata check), NEVER retry a second time!
+  {
+    const db = new DatabaseSync(':memory:')
+    seedLegacyFailedRun(db)
+    let openCount = 0
+    const deps = {
+      root: `/repos/${repo}`,
+      policy: basePolicy,
+      get: async (path: string) => {
+        if (path === `/repos/${repo}/pulls/1674`) {
+          return {
+            number: 1674,
+            state: 'closed',
+            merged: false,
+            title: 'train(259): repair main via #1673',
+            head: { sha: legacyTrainHead, ref: 'train/259' },
+            base: { ref: 'main' },
+          }
+        }
+        return {
+          number: 1675,
+          state: 'open',
+          merged: false,
+          mergeable: true,
+          title: 'fix(train): repair main via #1673 [train 260]',
+          head: { sha: recoveryTrainHead, ref: 'train/260' },
+          base: { ref: 'main' },
+        }
+      },
+      git: {
+        exclusive: async <T>(fn: () => Promise<T>) => fn(),
+        tip: () => baseSha,
+        assembleTrain: () => recoveryTrainHead,
+        pushNewBranch: () => {},
+        deleteRemoteBranch: () => true,
+      },
+      writer: {
+        gitEnv: async () => ({}),
+        createPull: async () => {
+          openCount++
+          return { number: 1675, html_url: 'https://github.com/acme/widget/pull/1675' }
+        },
+        closePull: async () => {},
+        mergePull: async () => ({ merged: false, sha: '' }),
+      },
+      readOverview: async () => ({
+        branch: 'main',
+        main: { sha: baseSha, state: 'failed', problems: [{ name: 'Scaffold smoke', result: 'failure' }] },
+        truncated: false,
+        pulls: [riderPr],
+      }),
+      readAuthority: async () => verifiedAuthority,
+      readHeadChecks: async (headSha: string) => ({
+        sha: headSha,
+        state: 'failed',
+        count: 1,
+        incomplete: false,
+        passed: [],
+        problems: [{ kind: 'check_run', name: 'conventional', result: 'failure', url: '', id: 9 }],
+      }),
+    }
+
+    const r1 = await stepTrain(db, repo, deps)
+    assert.equal(r1.action, 'staged_train')
+    const r2 = await stepTrain(db, repo, deps)
+    assert.equal(r2.action, 'failed_train')
+    // Third tick MUST refuse a second recovery (strict 1-time cap).
+    const r3 = await stepTrain(db, repo, deps)
+    assert.equal(r3.action, 'idle')
+    if (r3.action === 'idle') assert.match(r3.reason, /^train_combination_already_failed:/)
+    assert.equal(openCount, 1)
+  }
+
+  // Case 3: Real product failure (recorded OR newly observed live on #1674 head) MUST block recovery fail-closed.
+  for (const variant of ['recorded_product_failure', 'live_mixed_product_failure', 'live_non_legacy_title', 'live_incomplete_checks'] as const) {
+    const db = new DatabaseSync(':memory:')
+    seedLegacyFailedRun(
+      db,
+      variant === 'recorded_product_failure' ? { reason: 'train_checks_failed:Scaffold smoke' } : {},
+    )
+    let opened = false
+    const res = await stepTrain(db, repo, {
+      root: `/repos/${repo}`,
+      policy: basePolicy,
+      get: async () => ({
+        number: 1674,
+        state: 'closed',
+        merged: false,
+        title:
+          variant === 'live_non_legacy_title'
+            ? 'fix(train): repair main via #1673 [train 259]'
+            : 'train(259): repair main via #1673',
+        head: { sha: legacyTrainHead, ref: 'train/259' },
+        base: { ref: 'main' },
+      }),
+      git: {
+        exclusive: async <T>(fn: () => Promise<T>) => fn(),
+        tip: () => baseSha,
+        assembleTrain: () => recoveryTrainHead,
+        pushNewBranch: () => {},
+        deleteRemoteBranch: () => true,
+      },
+      writer: {
+        gitEnv: async () => ({}),
+        createPull: async () => {
+          opened = true
+          return { number: 1675, html_url: 'https://github.com/acme/widget/pull/1675' }
+        },
+        closePull: async () => {},
+        mergePull: async () => ({ merged: false, sha: '' }),
+      },
+      readOverview: async () => ({
+        branch: 'main',
+        main: { sha: baseSha, state: 'failed', problems: [{ name: 'Scaffold smoke', result: 'failure' }] },
+        truncated: false,
+        pulls: [riderPr],
+      }),
+      readAuthority: async () => verifiedAuthority,
+      readHeadChecks: async () => ({
+        sha: legacyTrainHead,
+        state: 'failed',
+        count: 2,
+        incomplete: variant === 'live_incomplete_checks',
+        passed: [],
+        problems:
+          variant === 'live_mixed_product_failure'
+            ? [
+                { kind: 'check_run', name: 'conventional', result: 'failure', url: '', id: 1 },
+                { kind: 'check_run', name: 'Unit Tests (Linux) 4/8', result: 'failure', url: '', id: 2 },
+              ]
+            : [{ kind: 'check_run', name: 'conventional', result: 'failure', url: '', id: 1 }],
+      }),
+    })
+    assert.equal(res.action, 'idle', `variant=${variant} must stay blocked`)
+    if (res.action === 'idle') assert.match(res.reason, /^train_combination_already_failed:/)
+    assert.equal(opened, false, `variant=${variant} must never open a recovery PR`)
+  }
+
+  // Case 4: Aborted recovery + >200 subsequent train_runs MUST NOT evict the 1-time recovery guard.
+  {
+    const db = new DatabaseSync(':memory:')
+    seedLegacyFailedRun(db)
+    let openAttempts = 0
+    const deps = {
+      root: `/repos/${repo}`,
+      policy: basePolicy,
+      get: async () => ({
+        number: 1674,
+        state: 'closed',
+        merged: false,
+        title: 'train(259): repair main via #1673',
+        head: { sha: legacyTrainHead, ref: 'train/259' },
+        base: { ref: 'main' },
+      }),
+      git: {
+        exclusive: async <T>(fn: () => Promise<T>) => fn(),
+        tip: () => baseSha,
+        assembleTrain: () => recoveryTrainHead,
+        pushNewBranch: () => {},
+        deleteRemoteBranch: () => true,
+      },
+      writer: {
+        gitEnv: async () => ({}),
+        createPull: async () => {
+          openAttempts++
+          throw Error('simulated transient createPull abort')
+        },
+        closePull: async () => {},
+        mergePull: async () => ({ merged: false, sha: '' }),
+      },
+      readOverview: async () => ({
+        branch: 'main',
+        main: { sha: baseSha, state: 'failed', problems: [{ name: 'Scaffold smoke', result: 'failure' }] },
+        truncated: false,
+        pulls: [riderPr],
+      }),
+      readAuthority: async () => verifiedAuthority,
+      readHeadChecks: async () => ({
+        sha: legacyTrainHead,
+        state: 'failed',
+        count: 1,
+        incomplete: false,
+        passed: [],
+        problems: [{ kind: 'check_run', name: 'conventional', result: 'failure', url: '', id: 1 }],
+      }),
+    }
+    const aborted = await stepTrain(db, repo, deps)
+    assert.equal(aborted.action, 'aborted_train')
+    assert.equal(openAttempts, 1)
+    // Insert 205 unrelated aborted rows so a LIMIT 200 window would have evicted row id=2.
+    const ins = db.prepare('INSERT INTO train_runs (repo, state, payload, updated_at) VALUES (?, ?, ?, ?)')
+    for (let i = 0; i < 205; i++) {
+      ins.run(repo, 'aborted', JSON.stringify({ id: 10 + i, repo, baseSha: '0'.repeat(40), riders: [], state: 'aborted' }), Date.now())
+    }
+    const secondTry = await stepTrain(db, repo, deps)
+    assert.equal(secondTry.action, 'idle')
+    if (secondTry.action === 'idle') assert.match(secondTry.reason, /^train_combination_already_failed:/)
+    assert.equal(openAttempts, 1)
+  }
+
+  // Case 5: Offline/API error during verifyLegacyWriterMetadataRecovery fails closed without burning 1-time budget,
+  // then recovers cleanly once online; cancelled sibling checks allow recovery while timed_out blocks fail-closed.
+  {
+    const db = new DatabaseSync(':memory:')
+    seedLegacyFailedRun(db)
+    let online = false
+    let siblingResult: 'cancelled' | 'timed_out' = 'timed_out'
+    let opened = 0
+    const deps = {
+      root: `/repos/${repo}`,
+      policy: basePolicy,
+      get: async () => {
+        if (!online) throw Error('network offline')
+        return {
+          number: 1674,
+          state: 'closed',
+          merged: false,
+          title: 'train(259): repair main via #1673',
+          head: { sha: legacyTrainHead, ref: 'train/259' },
+          base: { ref: 'main' },
+        }
+      },
+      git: {
+        exclusive: async <T>(fn: () => Promise<T>) => fn(),
+        tip: () => baseSha,
+        assembleTrain: () => recoveryTrainHead,
+        pushNewBranch: () => {},
+        deleteRemoteBranch: () => true,
+      },
+      writer: {
+        gitEnv: async () => ({}),
+        createPull: async () => {
+          opened++
+          return { number: 1675, html_url: 'https://github.com/acme/widget/pull/1675' }
+        },
+        closePull: async () => {},
+        mergePull: async () => ({ merged: false, sha: '' }),
+      },
+      readOverview: async () => ({
+        branch: 'main',
+        main: { sha: baseSha, state: 'failed', problems: [{ name: 'Scaffold smoke', result: 'failure' }] },
+        truncated: false,
+        pulls: [riderPr],
+      }),
+      readAuthority: async () => verifiedAuthority,
+      readHeadChecks: async () => ({
+        sha: legacyTrainHead,
+        state: 'failed',
+        count: 2,
+        incomplete: false,
+        passed: [],
+        problems: [
+          { kind: 'check_run', name: 'conventional', result: 'failure', url: '', id: 1 },
+          { kind: 'check_run', name: 'Unit Tests (Linux) 4/8', result: siblingResult, url: '', id: 2 },
+        ],
+      }),
+    }
+    // Offline -> idle, zero recovery row written
+    const offRes = await stepTrain(db, repo, deps)
+    assert.equal(offRes.action, 'idle')
+    assert.equal(opened, 0)
+    // Online but timed_out sibling -> blocked fail-closed
+    online = true
+    const timedOutRes = await stepTrain(db, repo, deps)
+    assert.equal(timedOutRes.action, 'idle')
+    assert.equal(opened, 0)
+    // Online with cancelled sibling (closed PR) -> recovers cleanly ONCE
+    siblingResult = 'cancelled'
+    const okRes = await stepTrain(db, repo, deps)
+    assert.equal(okRes.action, 'staged_train')
+    assert.equal(opened, 1)
+  }
+
+  // Case 6: localGhTrainWriter wire payload sends commit_title ONLY on squash merges, never on merge/rebase.
+  {
+    const { localGhTrainWriter } = await import('../trainWriter.ts')
+    const sentPayloads: Record<string, unknown>[] = []
+    const ghWriter = localGhTrainWriter(repo, {
+      expectedAccount: 'writer-bot',
+      runGh: async (args, input) => {
+        if (args[1] === 'user') return { stdout: JSON.stringify({ login: 'writer-bot' }), stderr: '' }
+        if (args[1] === `repos/${repo}`) {
+          return {
+            stdout: JSON.stringify({
+              full_name: repo,
+              permissions: { push: true },
+              allow_squash_merge: true,
+              allow_merge_commit: true,
+              allow_rebase_merge: true,
+            }),
+            stderr: '',
+          }
+        }
+        sentPayloads.push(JSON.parse(input ?? '{}'))
+        return { stdout: JSON.stringify({ merged: true, sha: 'b'.repeat(40) }), stderr: '' }
+      },
+    })
+    await ghWriter.mergePull(1675, recoveryTrainHead, 'squash', 'fix(train): repair main via #1673 [train 260] (#1675)')
+    await ghWriter.mergePull(1675, recoveryTrainHead, 'merge', 'fix(train): repair main via #1673 [train 260] (#1675)')
+    await ghWriter.mergePull(1675, recoveryTrainHead, 'rebase', 'fix(train): repair main via #1673 [train 260] (#1675)')
+    assert.equal(sentPayloads[0]?.commit_title, 'fix(train): repair main via #1673 [train 260] (#1675)')
+    assert.equal('commit_title' in (sentPayloads[1] ?? {}), false)
+    assert.equal('commit_title' in (sentPayloads[2] ?? {}), false)
+  }
+})

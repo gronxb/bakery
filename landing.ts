@@ -462,7 +462,7 @@ export function landingGit(
           '-p',
           rider.head,
           '-m',
-          `Train #${trainId}: merge PR #${rider.number} (${rider.head.slice(0, 7)})`,
+          `chore(train): merge #${rider.number} into train ${trainId} (${rider.head.slice(0, 7)})`,
         ),
       )
     }

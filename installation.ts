@@ -220,6 +220,7 @@ export type TrainPullWriter = {
     number: number,
     sha: string,
     mergeMethod: 'merge' | 'squash' | 'rebase',
+    commitTitle?: string,
   ) => Promise<{ merged: boolean; sha: string }>
 }
 
@@ -613,10 +614,12 @@ export function installationTrainWriter(file: string, repo: string, send = fetch
       if (!Number.isSafeInteger(number) || number <= 0) throw Error('Invalid pull request number.')
       await mutate('PATCH', '/pulls/' + number, { state: 'closed' })
     },
-    async mergePull(number, sha, mergeMethod) {
+    async mergePull(number, sha, mergeMethod, commitTitle) {
       if (!Number.isSafeInteger(number) || number <= 0) throw Error('Invalid pull request number.')
       if (!/^[0-9a-f]{40}$/i.test(sha)) throw Error('Invalid train head SHA.')
-      const data = await mutate('PUT', '/pulls/' + number + '/merge', { sha, merge_method: mergeMethod })
+      const payload: Record<string, unknown> = { sha, merge_method: mergeMethod }
+      if (mergeMethod === 'squash' && commitTitle?.trim()) payload.commit_title = commitTitle.trim()
+      const data = await mutate('PUT', '/pulls/' + number + '/merge', payload)
       return { merged: Boolean(data.merged), sha: String(data.sha ?? '') }
     },
   }
