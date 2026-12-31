@@ -5503,10 +5503,49 @@ export function dashboard(
   })
   const postMergeByNumber = new Map(postMergeReverification.map((item) => [item.number, item]))
 
+  const occupiedScopeEntries: { number: number | null; paths: readonly string[] }[] = companionRules.length
+    ? [
+        ...claims
+          .filter((c) => !c.writeLockReleased && c.scope?.paths?.length)
+          .map((c) => ({ number: c.number, paths: c.scope.paths })),
+        ...activePullEditLocks.map((e) => ({ number: null, paths: e.paths })),
+        ...rows
+          .filter((r) => r.group !== 'Closed' && r.scope?.paths?.length)
+          .map((r) => ({ number: r.number, paths: r.scope!.paths })),
+      ]
+    : []
+  const occupiedPathsExcluding = (issueNumber: number): string[] =>
+    occupiedScopeEntries.flatMap((entry) => (entry.number === issueNumber ? [] : entry.paths))
+
+  // Compute companion warnings in deterministic ascending issue-number order across all ready + held
+  // issues so sibling issues on the same board never collide on identical `suggestedPath` values
+  // (even when `suggestedPathTemplate` omits `{number}` or across different `limit` splits).
+  const scopeWarningsByNumber = new Map<number, ReturnType<typeof checkScopeCompanions>>()
+  if (companionRules.length) {
+    const orderedIssues = [
+      ...new Map(
+        [
+          ...candidates.map((i) => [i.number, i.scope?.paths] as const),
+          ...waiting.map((w) => [w.number, byNumber.get(w.number)?.scope?.paths] as const),
+        ],
+      ).entries(),
+    ].sort((a, b) => a[0] - b[0])
+    const reservedSuggestedPaths: string[] = []
+    for (const [issueNumber, issuePaths] of orderedIssues) {
+      const warnings = checkScopeCompanions(issuePaths, companionRules, pullsWithFiles, {
+        issueNumber,
+        occupiedPaths: [...occupiedPathsExcluding(issueNumber), ...reservedSuggestedPaths],
+        truncated: delivery.truncated,
+      })
+      scopeWarningsByNumber.set(issueNumber, warnings)
+      for (const w of warnings) {
+        if (w.suggestedPath) reservedSuggestedPaths.push(w.suggestedPath)
+      }
+    }
+  }
+
   const ready = candidates.map((i) => {
-    const scopeWarnings = companionRules.length
-      ? checkScopeCompanions(i.scope?.paths, companionRules, pullsWithFiles)
-      : []
+    const scopeWarnings = scopeWarningsByNumber.get(i.number) ?? []
     const consumerReq = consumerRules.length
       ? requiredConsumersFor(i.scope?.paths, consumerRules)
       : { consumers: [], requiredTests: [] }
@@ -5523,9 +5562,7 @@ export function dashboard(
     const overlaps: PullOverlapDetail[] = linked.has(wait.number)
       ? describePullOverlaps(issue, linked.get(wait.number), pullsWithFiles, serialRegistryPaths)
       : []
-    const scopeWarnings = companionRules.length
-      ? checkScopeCompanions(issue?.scope?.paths, companionRules, pullsWithFiles)
-      : []
+    const scopeWarnings = scopeWarningsByNumber.get(wait.number) ?? []
     const requiredConsumers = consumerRules.length
       ? requiredConsumersFor(issue?.scope?.paths, consumerRules).consumers
       : []

@@ -885,3 +885,194 @@ test('inheritedFailureWaitlist groups verified inherited main failures without r
   assert.equal(movedStillFailingBoard.pulls[0].inheritedFailure, undefined)
   assert.equal(movedStillFailingBoard.inheritedFailureWaitlist, undefined)
 })
+
+test('scopeCompanionRules suggestedPathTemplate proposes 1 non-overlapping companion path in triage/dispatch without auto-expanding scope or blocking dispatch', async (t) => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { clearRepoPolicyCache, repoPolicySchema } = await import('../repoPolicy.ts')
+  const { checkScopeCompanions } = await import('../triage.ts')
+
+  const rule = {
+    name: 'shipped-package-changeset',
+    whenPathMatches: '^packages/(?!testing/)([a-z0-9-]+)/(?:package\\.json|src/|bin/|dist/|index\\.[cm]?[jt]s)',
+    excludePathMatches: '(?:^|/)(?:CHANGELOG\\.md|[^/]*\\.test\\.[cm]?[jt]sx?|tests?/.*|__tests__/.*)$',
+    requirePathMatches: '^\\.changeset/(?!README\\.md$)[^/]+\\.md$',
+    suggestedPathTemplate: '.changeset/$1-change-{number}.md',
+    hint: 'Add a non-overlapping changeset path to scope.paths before claiming (never auto-expanded).',
+  }
+  const parsed = repoPolicySchema.parse({ scopeCompanionRules: [rule] })
+  assert.equal(parsed.scopeCompanionRules?.[0].suggestedPathTemplate, '.changeset/$1-change-{number}.md')
+
+  // Reject unsafe path traversal or invalid placeholder in suggestedPathTemplate.
+  assert.throws(() =>
+    repoPolicySchema.parse({
+      scopeCompanionRules: [{ ...rule, suggestedPathTemplate: '../escape-{number}.md' }],
+    }),
+  )
+  assert.throws(() =>
+    repoPolicySchema.parse({
+      scopeCompanionRules: [{ ...rule, suggestedPathTemplate: '.changeset/$2-{number}.md' }],
+    }),
+  )
+  assert.throws(() =>
+    repoPolicySchema.parse({
+      scopeCompanionRules: [{ ...rule, suggestedPathTemplate: '.changeset/${number}1.md' }],
+    }),
+  )
+
+  // 1. Shipping file without changeset proposes 1 conflict-free path alongside matchedPaths; test-only file does not trigger.
+  const warningsClean = checkScopeCompanions(
+    ['packages/cli/src/package.ts', 'packages/cli/src/package.test.ts'],
+    parsed.scopeCompanionRules,
+    [],
+    { issueNumber: 1679, occupiedPaths: [] },
+  )
+  assert.equal(warningsClean.length, 1)
+  assert.deepEqual(warningsClean[0].matchedPaths, ['packages/cli/src/package.ts'])
+  assert.equal(warningsClean[0].suggestedPath, '.changeset/cli-change-1679.md')
+  assert.equal(warningsClean[0].suggestedPathConflictFree, true)
+  assert.equal(warningsClean[0].autoExpanded, false)
+
+  // 2. When the default suggestedPath collides with an open PR or occupied sibling scope, pick next non-overlapping suffix (-2).
+  const warningsCollision = checkScopeCompanions(
+    ['packages/cli/src/package.ts'],
+    parsed.scopeCompanionRules,
+    [{ number: 500, files: ['.changeset/cli-change-1679.md'] }],
+    { issueNumber: 1679, occupiedPaths: ['.changeset/cli-change-1679-2.md'] },
+  )
+  assert.equal(warningsCollision.length, 1)
+  assert.equal(warningsCollision[0].suggestedPath, '.changeset/cli-change-1679-3.md')
+  assert.equal(warningsCollision[0].suggestedPathConflictFree, true)
+
+  // 3. When an entire directory lock (`.changeset`) blocks every candidate, never emit a colliding suggestedPath!
+  const warningsBlockedDir = checkScopeCompanions(
+    ['packages/cli/src/package.ts'],
+    parsed.scopeCompanionRules,
+    [],
+    { issueNumber: 1679, occupiedPaths: ['.changeset'] },
+  )
+  assert.equal(warningsBlockedDir.length, 1)
+  assert.equal(warningsBlockedDir[0].suggestedPath, undefined)
+  assert.equal(warningsBlockedDir[0].suggestedPathConflictFree, false)
+
+  // 4. End-to-end through dashboard() + frame(): issue remains runnable (no global block, no auto-expansion)
+  //    while both ready[] and swarm brief[] surface matchedPaths + non-overlapping suggestedPath!
+  const tmp = mkdtempSync(join(tmpdir(), 'bakery-companion-suggest-'))
+  t.after(() => rmSync(tmp, { recursive: true, force: true }))
+  const policyFile = join(tmp, 'policy.json')
+  writeFileSync(policyFile, JSON.stringify({ repo: 'acme/widget', scopeCompanionRules: [rule] }))
+  const prevEnv = process.env.BAKERY_REPO_POLICY_FILE
+  process.env.BAKERY_REPO_POLICY_FILE = policyFile
+  clearRepoPolicyCache()
+  t.after(() => {
+    if (prevEnv === undefined) delete process.env.BAKERY_REPO_POLICY_FILE
+    else process.env.BAKERY_REPO_POLICY_FILE = prevEnv
+    clearRepoPolicyCache()
+  })
+
+  const issue1679 = {
+    repo: 'acme/widget',
+    number: 1679,
+    url: 'https://github.com/acme/widget/issues/1679',
+    title: 'fix(cli): packaging check',
+    revision: 'rev-1679',
+    stage: 'Todo',
+    githubStatus: 'Todo',
+    stateReason: null,
+    workflow: 'ready' as const,
+    assign: null,
+    scope: { paths: ['packages/cli/src/package.ts'], devices: [], dependsOn: [] },
+    group: 'Open' as const,
+    labels: ['bakery:ready'],
+    priority: 'P1',
+    owners: [],
+    parent: null,
+    children: 0,
+  }
+  const siblingOccupying = {
+    ...issue1679,
+    number: 1680,
+    url: 'https://github.com/acme/widget/issues/1680',
+    revision: 'rev-1680',
+    scope: { paths: ['packages/core/src/other.ts', '.changeset/cli-change-1679.md'], devices: [], dependsOn: [] },
+  }
+  const board = dashboard(
+    'acme/widget',
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: 'a'.repeat(40), state: 'passed', count: 1, problems: [] },
+      truncated: false,
+      pulls: [],
+    } as never,
+    [issue1679, siblingOccupying] as never,
+    [],
+    4,
+  )
+  const ready1679 = board.ready.find((r) => r.number === 1679)
+  assert.ok(ready1679, 'advisory companion warning must NEVER globally block normal dispatch')
+  assert.deepEqual(ready1679.scope?.paths, ['packages/cli/src/package.ts'], 'scope.paths must NEVER be auto-expanded')
+  assert.equal(ready1679.scopeWarnings?.[0]?.suggestedPath, '.changeset/cli-change-1679-2.md')
+  assert.equal(ready1679.scopeWarnings?.[0]?.suggestedPathConflictFree, true)
+  const wave = frame(board, 4)
+  const brief1679 = wave.briefs.find((b) => b.kind === 'candidate' && b.number === 1679)
+  assert.ok(brief1679 && brief1679.kind === 'candidate')
+  assert.deepEqual(brief1679.scopeWarnings?.[0]?.matchedPaths, ['packages/cli/src/package.ts'])
+  assert.equal(brief1679.scopeWarnings?.[0]?.suggestedPath, '.changeset/cli-change-1679-2.md')
+
+  // 5. Blocker 1 regression: two sibling open issues on the same board with a template omitting {number}
+  //    must receive distinct non-overlapping suggestedPath values (invariant across ready/held splits)!
+  const noNumRule = { ...rule, suggestedPathTemplate: '.changeset/$1-change.md' }
+  writeFileSync(policyFile, JSON.stringify({ repo: 'acme/widget', scopeCompanionRules: [noNumRule] }))
+  clearRepoPolicyCache()
+  const sibA = {
+    ...issue1679,
+    number: 1681,
+    url: 'https://github.com/acme/widget/issues/1681',
+    revision: 'rev-1681',
+    scope: { paths: ['packages/cli/src/a.ts'], devices: [], dependsOn: [] },
+  }
+  const sibB = {
+    ...issue1679,
+    number: 1682,
+    url: 'https://github.com/acme/widget/issues/1682',
+    revision: 'rev-1682',
+    scope: { paths: ['packages/cli/src/b.ts'], devices: [], dependsOn: [] },
+  }
+  const sibBoard = dashboard(
+    'acme/widget',
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: 'a'.repeat(40), state: 'passed', count: 1, problems: [] },
+      truncated: false,
+      pulls: [],
+    } as never,
+    [sibA, sibB] as never,
+    [],
+    1,
+  )
+  assert.equal(sibBoard.ready[0]?.number, 1681)
+  assert.equal(sibBoard.held[0]?.number, 1682)
+  assert.equal(sibBoard.ready[0]?.scopeWarnings?.[0]?.suggestedPath, '.changeset/cli-change.md')
+  assert.equal(sibBoard.held[0]?.scopeWarnings?.[0]?.suggestedPath, '.changeset/cli-change-2.md')
+  assert.equal(sibBoard.held[0]?.scopeWarnings?.[0]?.suggestedPathConflictFree, true)
+
+  // 6. Blocker 2 regression: truncated delivery snapshot must NEVER claim suggestedPathConflictFree: true!
+  const truncBoard = dashboard(
+    'acme/widget',
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: 'a'.repeat(40), state: 'passed', count: 1, problems: [] },
+      truncated: true,
+      pulls: [],
+    } as never,
+    [sibA] as never,
+    [],
+    4,
+  )
+  assert.equal(truncBoard.held[0]?.scopeWarnings?.[0]?.suggestedPath, '.changeset/cli-change.md')
+  assert.equal(truncBoard.held[0]?.scopeWarnings?.[0]?.suggestedPathConflictFree, false)
+})

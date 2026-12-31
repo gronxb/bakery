@@ -62,6 +62,8 @@ export type ScopeCompanionWarning = {
   matchedPaths: string[]
   requiredPattern: string
   requiredGlob?: string
+  suggestedPath?: string
+  suggestedPathConflictFree?: boolean
   hint: string
   autoExpanded: false
   potentialPullOverlaps: ScopeCompanionOverlap[]
@@ -163,9 +165,74 @@ function scopeEntrySatisfiesGlob(normScopePath: string, expandedGlob: string): b
   return matchCompanionGlob(entry, probe1) && matchCompanionGlob(entry, probe2)
 }
 
+function pathsOverlapRelative(aRaw: string, bRaw: string): boolean {
+  const a = normalizeRelativePath(aRaw).toLowerCase()
+  const b = normalizeRelativePath(bRaw).toLowerCase()
+  if (!a || !b) return false
+  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/')
+}
+
+function appendVariantSuffix(pathStr: string, suffix: string): string {
+  const slash = pathStr.lastIndexOf('/')
+  const dir = slash >= 0 ? pathStr.slice(0, slash + 1) : ''
+  const base = slash >= 0 ? pathStr.slice(slash + 1) : pathStr
+  const dot = base.lastIndexOf('.')
+  if (dot > 0) return `${dir}${base.slice(0, dot)}${suffix}${base.slice(dot)}`
+  return `${dir}${base}${suffix}`
+}
+
+const safeSuggestedExpandedRe = /^[a-z0-9._/-]+$/i
+
+function suggestCompanionPath(
+  template: string | undefined,
+  match: RegExpExecArray | undefined,
+  input: {
+    issueNumber?: number
+    ownNormPaths: readonly string[]
+    occupiedPaths: readonly string[]
+    reqRe: RegExp | null
+    targetGlob?: string
+    truncated?: boolean
+  },
+): { suggestedPath?: string; suggestedPathConflictFree?: boolean } {
+  if (!template) return {}
+  let work = template.trim()
+  if (!work || work.includes('*') || work.includes('?')) return {}
+  if (work.includes('{number}')) {
+    if (!Number.isSafeInteger(input.issueNumber) || (input.issueNumber ?? 0) <= 0) return {}
+    work = work.replace(/\{number\}/g, String(input.issueNumber))
+  }
+  if (work.includes('{') || work.includes('}')) return {}
+  const expanded = match ? expandCompanionGlob(work, match) : work.includes('$') ? null : normalizeRelativePath(work)
+  if (!expanded || !safeSuggestedExpandedRe.test(expanded)) return {}
+  const segs = expanded.split('/')
+  if (segs.some((s) => !s || s === '.' || s === '..')) return {}
+
+  const satisfies = (cand: string) => {
+    if (input.targetGlob && !scopeEntrySatisfiesGlob(cand, input.targetGlob)) return false
+    if (input.reqRe && !input.reqRe.test(cand)) return false
+    return true
+  }
+  const conflicts = (cand: string) =>
+    input.ownNormPaths.some((p) => pathsOverlapRelative(p, cand)) ||
+    input.occupiedPaths.some((p) => pathsOverlapRelative(p, cand))
+
+  let anySatisfied = false
+  for (let attempt = 1; attempt <= 16; attempt++) {
+    const candidate = attempt === 1 ? expanded : appendVariantSuffix(expanded, `-${attempt}`)
+    if (!satisfies(candidate)) continue
+    anySatisfied = true
+    if (!conflicts(candidate)) {
+      return { suggestedPath: candidate, suggestedPathConflictFree: !input.truncated }
+    }
+  }
+  return anySatisfied ? { suggestedPathConflictFree: false } : {}
+}
+
 // Read-only pre-publication companion path check driven strictly by per-repository policy rules.
-// Surfaces missing companion paths (e.g. changelogs, API inventories, central test registries) and
-// previews open PR overlaps on those companion paths without ever auto-expanding scope.paths.
+// Surfaces missing companion paths (e.g. changelogs, API inventories, central test registries),
+// optionally proposes 1 non-overlapping companion path for human/triage review, and previews open PR
+// overlaps on those companion paths without ever auto-expanding scope.paths.
 export function checkScopeCompanions(
   paths: readonly string[] | undefined,
   rules: readonly ScopeCompanionRule[] | undefined,
@@ -177,9 +244,19 @@ export function checkScopeCompanions(
     author?: string
     inspection?: { outcome?: string; owner?: string } | null
   }[] = [],
+  options?: {
+    issueNumber?: number
+    occupiedPaths?: readonly string[]
+    truncated?: boolean
+  },
 ): ScopeCompanionWarning[] {
   if (!paths?.length || !rules?.length) return []
   const normalized = paths.map((p) => ({ raw: p, norm: normalizeRelativePath(p) }))
+  const ownNormPaths = normalized.map((p) => p.norm)
+  const occupiedPaths: string[] = [
+    ...(options?.occupiedPaths ?? []),
+    ...openPulls.flatMap((pr) => pr.files ?? []),
+  ]
   const warnings: ScopeCompanionWarning[] = []
   const collectOverlaps = (matchFile: (normFile: string) => boolean): ScopeCompanionOverlap[] => {
     const potentialPullOverlaps: ScopeCompanionOverlap[] = []
@@ -225,7 +302,7 @@ export function checkScopeCompanions(
     if (!matchedEntries.length) continue
 
     if (rule.requirePathGlob) {
-      const byTarget = new Map<string, string[]>()
+      const byTarget = new Map<string, { paths: string[]; firstMatch: RegExpExecArray }>()
       const unexpandablePaths: string[] = []
       for (const entry of matchedEntries) {
         const target = expandCompanionGlob(rule.requirePathGlob, entry.match)
@@ -233,17 +310,26 @@ export function checkScopeCompanions(
           unexpandablePaths.push(entry.raw)
           continue
         }
-        const list = byTarget.get(target) ?? []
-        list.push(entry.raw)
-        byTarget.set(target, list)
+        const bucket = byTarget.get(target)
+        if (bucket) bucket.paths.push(entry.raw)
+        else byTarget.set(target, { paths: [entry.raw], firstMatch: entry.match })
       }
-      for (const [targetGlob, matchedPaths] of byTarget.entries()) {
+      for (const [targetGlob, bucket] of byTarget.entries()) {
         if (normalized.some((p) => scopeEntrySatisfiesGlob(p.norm, targetGlob))) continue
+        const suggestion = suggestCompanionPath(rule.suggestedPathTemplate, bucket.firstMatch, {
+          issueNumber: options?.issueNumber,
+          ownNormPaths,
+          occupiedPaths,
+          reqRe,
+          targetGlob,
+          truncated: options?.truncated,
+        })
         warnings.push({
           rule: rule.name,
-          matchedPaths,
+          matchedPaths: bucket.paths,
           requiredPattern: rule.requirePathMatches ?? targetGlob,
           requiredGlob: targetGlob,
+          ...suggestion,
           hint: rule.hint,
           autoExpanded: false,
           potentialPullOverlaps: collectOverlaps((normFile) => matchCompanionGlob(targetGlob, normFile)),
@@ -269,10 +355,18 @@ export function checkScopeCompanions(
 
     if (!reqRe) continue
     if (normalized.some((p) => reqRe.test(p.norm))) continue
+    const suggestion = suggestCompanionPath(rule.suggestedPathTemplate, matchedEntries[0]?.match, {
+      issueNumber: options?.issueNumber,
+      ownNormPaths,
+      occupiedPaths,
+      reqRe,
+      truncated: options?.truncated,
+    })
     warnings.push({
       rule: rule.name,
       matchedPaths: matchedEntries.map((p) => p.raw),
       requiredPattern: rule.requirePathMatches!,
+      ...suggestion,
       hint: rule.hint,
       autoExpanded: false,
       potentialPullOverlaps: collectOverlaps((normFile) => reqRe.test(normFile)),

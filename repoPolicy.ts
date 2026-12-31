@@ -57,6 +57,7 @@ export const deferredCheckPolicySchema = z.object({
 export type DeferredCheckPolicy = z.infer<typeof deferredCheckPolicySchema>
 
 const safeCompanionGlobRe = /^[a-z0-9._/*?$+-]+$/i
+const safeSuggestedPathTemplateRe = /^[a-z0-9._/{}$-]+$/i
 const companionGlobLiteralRe = /[a-z0-9._-]/i
 
 function countRegexCapturingGroups(pattern: string): number {
@@ -103,6 +104,20 @@ export const scopeCompanionRuleSchema = z
         'Invalid companion glob in repository policy',
       )
       .optional(),
+    suggestedPathTemplate: z
+      .string()
+      .trim()
+      .min(1)
+      .max(256)
+      .refine((t) => {
+        if (!safeSuggestedPathTemplateRe.test(t) || t.includes('..') || t.startsWith('/') || t.endsWith('/') || t.includes('//'))
+          return false
+        const withoutNum = t.replace(/\{number\}/g, '1')
+        if (withoutNum.includes('{') || withoutNum.includes('}')) return false
+        const literal = withoutNum.replace(/\$\d+/g, 'x')
+        return literal.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..') && companionGlobLiteralRe.test(literal)
+      }, 'Invalid suggestedPathTemplate in repository policy')
+      .optional(),
     hint: z.string().trim().min(1).max(240),
   })
   .refine(
@@ -114,6 +129,15 @@ export const scopeCompanionRuleSchema = z
       !r.requirePathGlob ||
       validateCompanionGlobPlaceholders(r.requirePathGlob, countRegexCapturingGroups(r.whenPathMatches)),
     'Companion glob $N placeholder must reference a valid capturing group in whenPathMatches.',
+  )
+  .refine(
+    (r) =>
+      !r.suggestedPathTemplate ||
+      validateCompanionGlobPlaceholders(
+        r.suggestedPathTemplate.replace(/\{number\}/g, 'x'),
+        countRegexCapturingGroups(r.whenPathMatches),
+      ),
+    'suggestedPathTemplate $N placeholder must reference a valid capturing group in whenPathMatches.',
   )
 export type ScopeCompanionRule = z.infer<typeof scopeCompanionRuleSchema>
 
