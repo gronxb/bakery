@@ -1523,6 +1523,13 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         }
       }
     }
+    const { listHostPermits } = await import('./hostSemaphore.ts')
+    let liveHostPermits: ReturnType<typeof listHostPermits> = []
+    try {
+      liveHostPermits = listHostPermits()
+    } catch {
+      // Best-effort read-only local permit inspection.
+    }
     const { summarizeHostContention } = await import('./telemetry.ts')
     const hostContention = summarizeHostContention(
       slots,
@@ -1531,6 +1538,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       queue.batches(),
       queue.list(),
       effectivePolicy.deviceRules,
+      liveHostPermits,
     )
     const status = queue.status()
     const obsForDirect = readObservedBoardContext(db, repo)

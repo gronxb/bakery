@@ -4662,3 +4662,423 @@ test('reservation conflicted stays fail-closed while distinguishing actual_confl
   assert.equal(expiredSlot.needsStop, true)
   assert.equal(expiredSlot.activity, 'Confirm stop · Building #1668')
 })
+
+test('FIFO host permit queue prevents latecomer overtaking across bounded retries, recovers on crash/abort/expiry/cancel, and surfaces shared physical-host contention across distinct logical host names', async (t) => {
+  const { existsSync, mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const {
+    acquirePermit,
+    cancelPermitWait,
+    listHostPermits,
+    permitStatus,
+    releasePermit,
+    releaseWaitersForPid,
+    tryAcquirePermit,
+  } = await import('../hostSemaphore.ts')
+  const { summarizeHostContention } = await import('../telemetry.ts')
+
+  const baseDir = mkdtempSync(join(tmpdir(), 'bakery-fifo-permit-'))
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }))
+  const permitDir = join(baseDir, 'permits')
+
+  // 0. Read-only listHostPermits on a non-existent directory returns [] without creating it.
+  assert.deepEqual(listHostPermits({ dir: permitDir }), [])
+  assert.equal(existsSync(permitDir), false, 'listHostPermits must stay strictly read-only')
+
+  let clock = 1_700_000_000_000
+  const now = () => clock
+  const alive = new Set<number>([1001, 1002, 1003, 1004])
+  const isAlive = (pid: number) => alive.has(pid)
+
+  // 1. Reproduce production starvation: macmini-1 (pid 1001) holds heavy (max=1),
+  //    boat-linux-1 (pid 1002) starts waiting first and loops across bounded waitSeconds timeouts.
+  const h1 = tryAcquirePermit({ resource: 'heavy', owner: 'macmini-1', max: 1, dir: permitDir, pid: 1001, isAlive, now })
+  assert.equal(h1.acquired, true)
+
+  // Non-blocking waitSeconds=0 probe NEVER leaves a stale waiter file behind.
+  const probe0 = await acquirePermit({
+    resource: 'heavy',
+    owner: 'probe-1',
+    max: 1,
+    waitSeconds: 0,
+    dir: permitDir,
+    pid: 1004,
+    isAlive,
+    now,
+  })
+  assert.equal(probe0.acquired, false)
+  assert.equal(permitStatus({ resource: 'heavy', max: 1, dir: permitDir, isAlive, now }).queuedWaiters, 0)
+
+  // boat-linux-1 waits via bounded waitSeconds=1 -> times out keeping its FIFO ticket & original enqueuedAt.
+  const boatEnqueuedAt = clock
+  const boatLoop1 = await acquirePermit({
+    resource: 'heavy',
+    owner: 'boat-linux-1',
+    max: 1,
+    waitSeconds: 1,
+    pollMs: 25,
+    waiterTtlMs: 15_000,
+    dir: permitDir,
+    pid: 1002,
+    isAlive,
+    now,
+  })
+  assert.equal(boatLoop1.acquired, false)
+  assert.equal('timedOut' in boatLoop1 && boatLoop1.timedOut, true)
+  const originalWaiterId = 'waiterId' in boatLoop1 ? boatLoop1.waiterId : undefined
+  assert.ok(originalWaiterId, 'timed-out bounded wait returns stable waiterId')
+  assert.equal('queuePosition' in boatLoop1 ? boatLoop1.queuePosition : undefined, 1)
+
+  // Advance logical clock by 10s (within 15s waiterTtlMs) -> boat-linux-1 re-enters bounded wait and keeps exact enqueuedAt!
+  clock += 10_000
+  const boatLoop2 = await acquirePermit({
+    resource: 'heavy',
+    owner: 'boat-linux-1',
+    max: 1,
+    waitSeconds: 1,
+    pollMs: 25,
+    waiterTtlMs: 15_000,
+    dir: permitDir,
+    pid: 1002,
+    isAlive,
+    now,
+  })
+  assert.equal(boatLoop2.acquired, false)
+  assert.equal('waiterId' in boatLoop2 ? boatLoop2.waiterId : undefined, originalWaiterId, 'FIFO waiterId preserved across bounded retries')
+  assert.equal('enqueuedAt' in boatLoop2 ? boatLoop2.enqueuedAt : undefined, boatEnqueuedAt, 'original enqueuedAt preserved across bounded retries')
+  assert.equal('waitMs' in boatLoop2 ? boatLoop2.waitMs : undefined, 10_000)
+
+  // 2. Real physical-host contention visibility across macmini-1 (holder) and boat-linux-1 (waiter)!
+  const livePermits = listHostPermits({ dir: permitDir, isAlive, now })
+  assert.equal(livePermits.length, 1)
+  assert.equal(livePermits[0].resource, 'heavy')
+  assert.equal(livePermits[0].queuedWaiters, 1)
+  assert.equal(livePermits[0].oldestWaitMs, 10_000)
+  assert.equal(livePermits[0].waiters[0].owner, 'boat-linux-1')
+  assert.equal(livePermits[0].waiters[0].position, 1)
+
+  const contention = summarizeHostContention(
+    [
+      { slot: 'macmini-1@u1', active: { reservations: 1, candidateChecks: 0, slices: 0, inspections: 0 } },
+      { slot: 'boat-linux-1@u2', active: { reservations: 0, candidateChecks: 1, slices: 0, inspections: 0 } },
+      { slot: 'win-sgkang-1@u3', active: { reservations: 0, candidateChecks: 1, slices: 0, inspections: 0 } },
+    ],
+    [{ owner: 'macmini-1@u1', scope: { paths: ['src/app.ts'] } }],
+    [{ id: 'b1', head: 'a'.repeat(40), agent: 'boat-linux-1@u2', gate: 'linux', outcome: 'active' }],
+    [{ id: 'b1', head: 'a'.repeat(40), candidateIds: ['c1'] }],
+    [{ id: 'c1', claim: { scope: { paths: ['src/app.ts'] } } }],
+    undefined,
+    livePermits,
+  )
+  const macRow = contention.find((c) => c.host === 'macmini')!
+  const boatRow = contention.find((c) => c.host === 'boat-linux')!
+  const winRow = contention.find((c) => c.host === 'win-sgkang')!
+  assert.equal(macRow.contended, true, 'holder logical host macmini MUST show contended=true when physical permit has FIFO waiter')
+  assert.equal(boatRow.contended, true, 'waiter logical host boat-linux MUST show contended=true when waiting on physical permit')
+  assert.equal(winRow.contended, false, 'unrelated remote host win-sgkang stays contended=false')
+  assert.deepEqual(macRow.permitContention?.[0].sharedWithHosts, ['boat-linux'])
+  assert.deepEqual(boatRow.permitContention?.[0].sharedWithHosts, ['macmini'])
+  assert.equal(boatRow.permitContention?.[0].oldestWaitMs, 10_000)
+  assert.ok(macRow.warning?.includes('permit "heavy"') && macRow.warning?.includes('boat-linux'))
+  assert.ok(boatRow.warning?.includes('permit "heavy"') && boatRow.warning?.includes('macmini'))
+
+  // 3. Anti-line-jumping: macmini-1 releases heavy -> latecomer macmini-2 tries BEFORE boat-linux-1 polls -> REJECTED!
+  //    Then boat-linux-1 acquires FIRST; only after boat-linux-1 releases can macmini-2 acquire!
+  clock += 5_000
+  releasePermit({ resource: 'heavy', permitId: h1.permitId, dir: permitDir, pid: 1001, isAlive, now })
+
+  const lateJump = tryAcquirePermit({ resource: 'heavy', owner: 'macmini-2', max: 1, dir: permitDir, pid: 1003, isAlive, now })
+  assert.equal(lateJump.acquired, false, 'latecomer macmini-2 MUST NOT overtake earlier live waiter boat-linux-1')
+  assert.equal('queuedAhead' in lateJump ? lateJump.queuedAhead : undefined, 1)
+
+  const boatAcquired = tryAcquirePermit({
+    resource: 'heavy',
+    owner: 'boat-linux-1',
+    max: 1,
+    dir: permitDir,
+    pid: 1002,
+    waiterId: originalWaiterId,
+    isAlive,
+    now,
+  })
+  assert.equal(boatAcquired.acquired, true, 'earlier FIFO waiter boat-linux-1 acquires first')
+  assert.equal('totalWaitMs' in boatAcquired ? boatAcquired.totalWaitMs : undefined, 15_000)
+  assert.equal(permitStatus({ resource: 'heavy', max: 1, dir: permitDir, isAlive, now }).queuedWaiters, 0, 'waiter file removed upon acquire')
+
+  // After boat-linux-1 releases, macmini-2 now acquires cleanly.
+  releasePermit({ resource: 'heavy', permitId: boatAcquired.permitId, dir: permitDir, pid: 1002, isAlive, now })
+  const mac2Acquired = tryAcquirePermit({ resource: 'heavy', owner: 'macmini-2', max: 1, dir: permitDir, pid: 1003, isAlive, now })
+  assert.equal(mac2Acquired.acquired, true, 'macmini-2 acquires once FIFO predecessor completes')
+
+  // 4. Crash / Abort / Expiry / Cancel safety (ZERO deadlock):
+  // 4a. Dead waiter PID is reclaimed immediately so next waiter acquires without stalling.
+  const deadWait = await acquirePermit({
+    resource: 'heavy',
+    owner: 'crashed-worker',
+    max: 1,
+    waitSeconds: 1,
+    pollMs: 25,
+    waiterTtlMs: 15_000,
+    dir: permitDir,
+    pid: 1004,
+    isAlive,
+    now,
+  })
+  assert.equal(deadWait.acquired, false)
+  assert.equal(permitStatus({ resource: 'heavy', max: 1, dir: permitDir, isAlive, now }).queuedWaiters, 1)
+  alive.delete(1004)
+  releasePermit({ resource: 'heavy', permitId: mac2Acquired.permitId, dir: permitDir, pid: 1003, isAlive, now })
+  const afterDeadWaiter = tryAcquirePermit({ resource: 'heavy', owner: 'boat-linux-1', max: 1, dir: permitDir, pid: 1002, isAlive, now })
+  assert.equal(afterDeadWaiter.acquired, true, 'dead waiter PID reclaimed immediately without deadlocking queue')
+
+  // 4b. AbortSignal removes waiter file immediately on cancellation.
+  alive.add(1004)
+  const ac = new AbortController()
+  const abortingWait = acquirePermit({
+    resource: 'heavy',
+    owner: 'abort-worker',
+    max: 1,
+    waitSeconds: 5,
+    pollMs: 25,
+    waiterTtlMs: 15_000,
+    dir: permitDir,
+    pid: 1004,
+    isAlive,
+    now,
+    signal: ac.signal,
+  })
+  setTimeout(() => ac.abort(), 50)
+  const abortedRes = await abortingWait
+  assert.equal(abortedRes.acquired, false)
+  assert.equal('aborted' in abortedRes && abortedRes.aborted, true)
+  assert.equal(permitStatus({ resource: 'heavy', max: 1, dir: permitDir, isAlive, now }).queuedWaiters, 0, 'aborted waiter cleaned up immediately')
+
+  // 4c. Abandoned timed-out waiter expires after waiterTtlMs and is automatically reclaimed by next waiter.
+  const abandoned = await acquirePermit({
+    resource: 'heavy',
+    owner: 'abandoned-worker',
+    max: 1,
+    waitSeconds: 1,
+    pollMs: 25,
+    waiterTtlMs: 500,
+    dir: permitDir,
+    pid: 1004,
+    isAlive,
+    now,
+  })
+  assert.equal(abandoned.acquired, false)
+  releasePermit({ resource: 'heavy', permitId: afterDeadWaiter.permitId, dir: permitDir, pid: 1002, isAlive, now })
+  // Before expiry: macmini-2 cannot jump ahead.
+  assert.equal(
+    tryAcquirePermit({ resource: 'heavy', owner: 'macmini-2', max: 1, dir: permitDir, pid: 1003, isAlive, now }).acquired,
+    false,
+  )
+  // After waiterTtlMs elapses without renewal: expired waiter reclaimed cleanly!
+  clock += 501
+  const afterExpiredWaiter = tryAcquirePermit({ resource: 'heavy', owner: 'macmini-2', max: 1, dir: permitDir, pid: 1003, isAlive, now })
+  assert.equal(afterExpiredWaiter.acquired, true, 'expired abandoned waiter reclaimed automatically')
+
+  // 4d. Explicit cancelPermitWait and releaseWaitersForPid clean up waiters without touching other PIDs.
+  const wA = await acquirePermit({
+    resource: 'heavy',
+    owner: 'boat-linux-1',
+    max: 1,
+    waitSeconds: 1,
+    pollMs: 25,
+    waiterTtlMs: 15_000,
+    dir: permitDir,
+    pid: 1002,
+    isAlive,
+    now,
+  })
+  const wB = await acquirePermit({
+    resource: 'heavy',
+    owner: 'macmini-1',
+    max: 1,
+    waitSeconds: 1,
+    pollMs: 25,
+    waiterTtlMs: 15_000,
+    dir: permitDir,
+    pid: 1001,
+    isAlive,
+    now,
+  })
+  assert.equal(wA.acquired, false)
+  assert.equal(wB.acquired, false)
+  assert.equal(permitStatus({ resource: 'heavy', max: 1, dir: permitDir, isAlive, now }).queuedWaiters, 2)
+  assert.equal(cancelPermitWait({ resource: 'heavy', owner: 'boat-linux-1', pid: 1002, dir: permitDir, isAlive, now }).cancelled, true)
+  assert.equal(permitStatus({ resource: 'heavy', max: 1, dir: permitDir, isAlive, now }).queuedWaiters, 1)
+  assert.equal(releaseWaitersForPid(1001, { dir: permitDir }), 1)
+  assert.equal(permitStatus({ resource: 'heavy', max: 1, dir: permitDir, isAlive, now }).queuedWaiters, 0)
+  releasePermit({ resource: 'heavy', permitId: afterExpiredWaiter.permitId, dir: permitDir, pid: 1003, isAlive, now })
+
+  // 5. Multi-slot max=2 fairness: 1 free slot reserved for head waiter W1; 2 free slots allow W2 without starving W1.
+  const m1 = tryAcquirePermit({ resource: 'heavy2', owner: 'macmini-1', max: 2, dir: permitDir, pid: 1001, isAlive, now })
+  const m2 = tryAcquirePermit({ resource: 'heavy2', owner: 'macmini-2', max: 2, dir: permitDir, pid: 1003, isAlive, now })
+  assert.equal(m1.acquired, true)
+  assert.equal(m2.acquired, true)
+  const w1Multi = await acquirePermit({
+    resource: 'heavy2',
+    owner: 'boat-linux-1',
+    max: 2,
+    waitSeconds: 1,
+    pollMs: 25,
+    waiterTtlMs: 15_000,
+    dir: permitDir,
+    pid: 1002,
+    isAlive,
+    now,
+  })
+  assert.equal(w1Multi.acquired, false)
+  // Only 1 slot freed (1/2 active, 1 free) -> newcomer pid 1004 MUST NOT steal W1's reserved slot!
+  releasePermit({ resource: 'heavy2', permitId: m1.permitId, dir: permitDir, pid: 1001, isAlive, now })
+  assert.equal(
+    tryAcquirePermit({ resource: 'heavy2', owner: 'newcomer-1', max: 2, dir: permitDir, pid: 1004, isAlive, now }).acquired,
+    false,
+    'max=2 with 1 free slot reserves it for head waiter W1',
+  )
+  // 2nd slot also freed (0/2 active, 2 free, 1 waiter ahead) -> newcomer can take the spare 2nd slot while 1 stays free for W1!
+  releasePermit({ resource: 'heavy2', permitId: m2.permitId, dir: permitDir, pid: 1003, isAlive, now })
+  const spare = tryAcquirePermit({ resource: 'heavy2', owner: 'newcomer-1', max: 2, dir: permitDir, pid: 1004, isAlive, now })
+  assert.equal(spare.acquired, true, 'max=2 with 2 free slots and 1 waiter lets newcomer use the spare slot')
+  const w1Take = tryAcquirePermit({ resource: 'heavy2', owner: 'boat-linux-1', max: 2, dir: permitDir, pid: 1002, isAlive, now })
+  assert.equal(w1Take.acquired, true, 'head waiter W1 still gets its reserved slot')
+  releasePermit({ resource: 'heavy2', permitId: spare.permitId, dir: permitDir, pid: 1004, isAlive, now })
+  releasePermit({ resource: 'heavy2', permitId: w1Take.permitId, dir: permitDir, pid: 1002, isAlive, now })
+
+  // 6. Blocker regression checks:
+  // 6a. Default waiterTtlMs (60s) survives a 30s LLM renewal gap between bounded retries without losing FIFO position.
+  const h6 = tryAcquirePermit({ resource: 'heavy6', owner: 'macmini-1', max: 1, dir: permitDir, pid: 1001, isAlive, now })
+  assert.equal(h6.acquired, true)
+  const start6 = clock
+  const loop6a = await acquirePermit({
+    resource: 'heavy6',
+    owner: 'boat-linux-1',
+    max: 1,
+    waitSeconds: 1,
+    pollMs: 25,
+    dir: permitDir,
+    pid: 1002,
+    isAlive,
+    now,
+  })
+  assert.equal(loop6a.acquired, false)
+  const w6Id = 'waiterId' in loop6a ? loop6a.waiterId : undefined
+  assert.ok(w6Id)
+  clock += 30_000
+  const loop6b = await acquirePermit({
+    resource: 'heavy6',
+    owner: 'boat-linux-1',
+    max: 1,
+    waitSeconds: 1,
+    pollMs: 25,
+    dir: permitDir,
+    pid: 1002,
+    isAlive,
+    now,
+  })
+  assert.equal(loop6b.acquired, false)
+  assert.equal('waiterId' in loop6b ? loop6b.waiterId : undefined, w6Id, 'default 60s waiter TTL survives 30s LLM renewal gap')
+  assert.equal('enqueuedAt' in loop6b ? loop6b.enqueuedAt : undefined, start6)
+  cancelPermitWait({ resource: 'heavy6', waiterId: w6Id, pid: 1002, dir: permitDir, isAlive, now })
+  releasePermit({ resource: 'heavy6', permitId: h6.permitId, dir: permitDir, pid: 1001, isAlive, now })
+
+  // 6b. In-flight unreadable .waiter file blocks latecomers until CORRUPT_GRACE_MS elapses, then reclaims cleanly.
+  const { createHash } = await import('node:crypto')
+  const { writeFileSync } = await import('node:fs')
+  const hashInflight = createHash('sha256').update('inflight-res', 'utf8').digest('hex').slice(0, 24)
+  const corruptWaiterPath = join(permitDir, `${hashInflight}-partial.waiter`)
+  writeFileSync(corruptWaiterPath, '{')
+  const blockedByInflight = tryAcquirePermit({
+    resource: 'inflight-res',
+    owner: 'late-1',
+    max: 1,
+    dir: permitDir,
+    pid: 1003,
+    isAlive,
+    now: () => Date.now(),
+  })
+  assert.equal(blockedByInflight.acquired, false, 'unreadable in-flight waiter file conservatively blocks latecomer')
+  const afterCorruptGrace = tryAcquirePermit({
+    resource: 'inflight-res',
+    owner: 'late-1',
+    max: 1,
+    dir: permitDir,
+    pid: 1003,
+    isAlive,
+    now: () => Date.now() + 10_000,
+  })
+  assert.equal(afterCorruptGrace.acquired, true, 'corrupt waiter file reclaimed after CORRUPT_GRACE_MS')
+  releasePermit({ resource: 'inflight-res', permitId: afterCorruptGrace.permitId, dir: permitDir, pid: 1003, isAlive, now: () => Date.now() + 10_000 })
+
+  // 6c. Malformed .permit file does not crash listHostPermits() or hide other live resources.
+  const validLive = tryAcquirePermit({ resource: 'healthy-res', owner: 'macmini-1', max: 1, dir: permitDir, pid: 1001, isAlive, now })
+  assert.equal(validLive.acquired, true)
+  writeFileSync(
+    join(permitDir, 'deadbeef-0.permit'),
+    JSON.stringify({
+      resource: '../escape',
+      slotIndex: 0,
+      max: 999,
+      permitId: 'bad-id',
+      owner: 'bad',
+      pid: 1001,
+      acquiredAt: clock,
+      heartbeatAt: clock,
+      expiresAt: clock + 60_000,
+    }),
+  )
+  const listedPermits = listHostPermits({ dir: permitDir, isAlive, now })
+  assert.ok(listedPermits.some((p) => p.resource === 'healthy-res'), 'malformed permit file never drops valid resources')
+  releasePermit({ resource: 'healthy-res', permitId: validLive.permitId, dir: permitDir, pid: 1001, isAlive, now })
+
+  // 6d. Real CLI `bakery permit acquire` with omitted --owner preserves stable `cli-<pid>` across retries (no self-deadlock)
+  //     and supports `--waiter-id` + `bakery permit cancel` parity.
+  const { execFileSync } = await import('node:child_process')
+  const { fileURLToPath } = await import('node:url')
+  const cliPath = fileURLToPath(new URL('../cli/main.ts', import.meta.url))
+  const cliPermitDir = join(baseDir, 'cli-permits')
+  const cliHolder = tryAcquirePermit({
+    resource: 'cli-heavy',
+    owner: 'holder-1',
+    max: 1,
+    dir: cliPermitDir,
+    pid: process.pid,
+  })
+  assert.equal(cliHolder.acquired, true)
+  const runCliPermit = (cliArgs: string[]) => {
+    try {
+      const out = execFileSync(process.execPath, [cliPath, 'permit', ...cliArgs, '--dir', cliPermitDir], {
+        encoding: 'utf8',
+      })
+      return { status: 0, json: JSON.parse(out) }
+    } catch (err) {
+      const e = err as { status?: number; stdout?: string }
+      return { status: e.status ?? 1, json: JSON.parse(String(e.stdout ?? '{}')) }
+    }
+  }
+  const rCli1 = runCliPermit(['acquire', 'cli-heavy', '--wait-seconds', '1', '--pid', String(process.pid)])
+  assert.equal(rCli1.status, 2)
+  assert.ok(rCli1.json.waiterId)
+  assert.equal(rCli1.json.queuedWaiters, 1)
+  const rCli2 = runCliPermit([
+    'acquire',
+    'cli-heavy',
+    '--wait-seconds',
+    '1',
+    '--pid',
+    String(process.pid),
+    '--waiter-id',
+    String(rCli1.json.waiterId),
+  ])
+  assert.equal(rCli2.status, 2)
+  assert.equal(rCli2.json.waiterId, rCli1.json.waiterId, 'omitted --owner defaults to cli-<ownerPid> and reuses exact FIFO waiter')
+  assert.equal(rCli2.json.queuedWaiters, 1, 'no duplicate ghost waiter on retry')
+
+  const rCancel = runCliPermit(['cancel', 'cli-heavy', '--pid', String(process.pid)])
+  assert.equal(rCancel.status, 0)
+  assert.equal(rCancel.json.cancelled, true)
+  assert.equal(permitStatus({ resource: 'cli-heavy', dir: cliPermitDir }).queuedWaiters, 0)
+  releasePermit({ resource: 'cli-heavy', permitId: cliHolder.permitId, dir: cliPermitDir, pid: process.pid })
+})

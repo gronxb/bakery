@@ -33,7 +33,7 @@ import { gateNameSchema } from './repoPolicy.ts'
 import { consumerVerificationIdRe } from './repoPolicy.ts'
 import { pullVerdictInputSchema } from './pullAuthority.ts'
 import { progressReportSchema } from './queue.ts'
-import { acquirePermit, permitStatus, releasePermit, renewPermit } from './hostSemaphore.ts'
+import { acquirePermit, cancelPermitWait, permitStatus, releasePermit, releaseWaitersForPid, renewPermit } from './hostSemaphore.ts'
 
 const gateChoice = gateNameSchema
 const workMode = z.enum(['auto', 'build_only']).optional()
@@ -1255,6 +1255,11 @@ export async function worker(options: {
       }
     }
     heldPermits.clear()
+    try {
+      releaseWaitersForPid(process.pid)
+    } catch {
+      // Best-effort local FIFO waiter cleanup on exit.
+    }
     releaseLease?.()
   }
   try {
@@ -1325,17 +1330,18 @@ export async function worker(options: {
       'bakery_host_permit',
       {
         description:
-          'Local per-host heavy-step semaphore (zero daemon, repo-agnostic). Use action="acquire" with waitSeconds=0 first so lightweight steps keep running immediately if the heavy resource is busy; loop bounded waits (waitSeconds<=60) while calling bakery_renew or bakery_candidate_renew to keep active claims alive, then release after the heavy step finishes. Never raises test timeouts or auto-retries failing tests.',
+          'Local per-host FIFO heavy-step semaphore (zero daemon, repo-agnostic). Use action="acquire" with waitSeconds=0 first so lightweight steps keep running immediately if the heavy resource is busy; loop bounded waits (waitSeconds<=60, preserving FIFO queue position across renewals) while calling bakery_renew or bakery_candidate_renew to keep active claims alive, cancel if abandoning wait early, then release after the heavy step finishes. Never raises test timeouts or auto-retries failing tests.',
         inputSchema: {
-          action: z.enum(['status', 'acquire', 'renew', 'release']),
+          action: z.enum(['status', 'acquire', 'renew', 'release', 'cancel']),
           resource: z.string().regex(/^[a-z0-9][a-z0-9_.:-]{0,47}$/i),
           max: z.number().int().min(1).max(16).optional(),
           waitSeconds: z.number().int().min(0).max(60).optional(),
           permitId: z.string().uuid().optional(),
+          waiterId: z.string().uuid().optional(),
         },
         annotations: { readOnlyHint: false },
       },
-      async (args) => {
+      async (args, extra) => {
         try {
           if (args.action === 'status') {
             return {
@@ -1348,9 +1354,20 @@ export async function worker(options: {
               owner: slot.split('@', 1)[0],
               max: args.max,
               waitSeconds: args.waitSeconds ?? 0,
+              waiterId: args.waiterId,
               pid: process.pid,
+              signal: extra?.signal,
             })
             if (res.acquired) heldPermits.set(res.permitId, { resource: res.resource, permitId: res.permitId })
+            return { content: [{ type: 'text' as const, text: JSON.stringify(res) }] }
+          }
+          if (args.action === 'cancel') {
+            const res = cancelPermitWait({
+              resource: args.resource,
+              waiterId: args.waiterId,
+              owner: slot.split('@', 1)[0],
+              pid: process.pid,
+            })
             return { content: [{ type: 'text' as const, text: JSON.stringify(res) }] }
           }
           if (args.action === 'renew') {

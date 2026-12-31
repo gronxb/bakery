@@ -116,6 +116,17 @@ export type CacheReport = {
   isolatedOutput?: boolean
 }
 
+export type HostPermitContentionItem = {
+  resource: string
+  max: number
+  active: number
+  queuedWaiters: number
+  oldestWaitMs: number
+  holders: string[]
+  waiters: { owner: string; waitMs: number; position: number }[]
+  sharedWithHosts: string[]
+}
+
 export type HostContentionSnapshot = {
   host: string
   enrolledSlots: number
@@ -125,6 +136,7 @@ export type HostContentionSnapshot = {
   concurrentHeavyJobs: number
   heavyByResource: Record<string, number>
   contended: boolean
+  permitContention?: HostPermitContentionItem[]
   warning?: string
 }
 
@@ -149,6 +161,15 @@ export function summarizeHostContention(
   batches: readonly { id: string; head: string; candidateIds: string[] }[],
   candidates: readonly { id: string; claim: { scope?: { paths?: string[] } } }[],
   deviceRules?: readonly DeviceRule[],
+  livePermits?: readonly {
+    resource: string
+    max: number
+    active: number
+    queuedWaiters: number
+    oldestWaitMs: number
+    holders: readonly { owner: string }[]
+    waiters: readonly { owner: string; waitMs: number; position: number }[]
+  }[],
 ): HostContentionSnapshot[] {
   const byHost = new Map<
     string,
@@ -160,6 +181,7 @@ export function summarizeHostContention(
       activeNonReviewChecks: number
       concurrentHeavyJobs: number
       heavyByResource: Map<string, number>
+      permitContention: HostPermitContentionItem[]
     }
   >()
   const ensure = (host: string) => {
@@ -173,6 +195,7 @@ export function summarizeHostContention(
         activeNonReviewChecks: 0,
         concurrentHeavyJobs: 0,
         heavyByResource: new Map(),
+        permitContention: [],
       }
       byHost.set(host, cur)
     }
@@ -221,18 +244,61 @@ export function summarizeHostContention(
     }
   }
 
+  // Overlay real physical-host permit contention (holders + FIFO waiters) so slots under different
+  // logical host names sharing one physical host permit never falsely show contended=false.
+  for (const p of livePermits ?? []) {
+    if (p.queuedWaiters <= 0) continue
+    const holders = p.holders.map((h) => h.owner)
+    const waiters = p.waiters.map((w) => ({
+      owner: w.owner,
+      waitMs: Math.max(0, Math.round(w.waitMs)),
+      position: w.position,
+    }))
+    const participantHosts = [
+      ...new Set([...holders.map((o) => slotHost(o)), ...waiters.map((w) => slotHost(w.owner))]),
+    ]
+      .filter((h) => h && h !== 'unknown')
+      .sort()
+    for (const host of participantHosts) {
+      const h = ensure(host)
+      h.permitContention.push({
+        resource: p.resource,
+        max: p.max,
+        active: p.active,
+        queuedWaiters: p.queuedWaiters,
+        oldestWaitMs: Math.max(0, Math.round(p.oldestWaitMs)),
+        holders,
+        waiters,
+        sharedWithHosts: participantHosts.filter((other) => other !== host),
+      })
+    }
+  }
+
   return [...byHost.entries()]
     .map(([host, h]) => {
-      const contended = h.concurrentHeavyJobs >= 2 || h.activeBuilds + h.activeNonReviewChecks >= 3
+      const hasPermitContention = h.permitContention.length > 0
+      const contended =
+        hasPermitContention ||
+        h.concurrentHeavyJobs >= 2 ||
+        h.activeBuilds + h.activeNonReviewChecks >= 3
       const resourceNote = [...h.heavyByResource.entries()]
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([k, v]) => `${k}: ${v}`)
         .join(', ')
-      const warning = contended
-        ? `${h.activeBuilds + h.activeNonReviewChecks} concurrent build/verify job(s) on ${host}` +
-          (resourceNote ? ` (${resourceNote})` : '') +
-          ' — stagger heavy native builds or mix lightweight work while keeping isolated per-slot outputs'
-        : undefined
+      const permitNotes = h.permitContention.map((pc) => {
+        const oldestSec = Math.round(pc.oldestWaitMs / 1000)
+        const sharedNote = pc.sharedWithHosts.length
+          ? `; shared physical permit with ${pc.sharedWithHosts.join(', ')}`
+          : ''
+        return `permit "${pc.resource}" (${pc.active}/${pc.max}) has ${pc.queuedWaiters} FIFO waiter(s), oldest wait ${oldestSec}s${sharedNote}`
+      })
+      const baseWarning =
+        h.concurrentHeavyJobs >= 2 || h.activeBuilds + h.activeNonReviewChecks >= 3
+          ? `${h.activeBuilds + h.activeNonReviewChecks} concurrent build/verify job(s) on ${host}` +
+            (resourceNote ? ` (${resourceNote})` : '') +
+            ' — stagger heavy native builds or mix lightweight work while keeping isolated per-slot outputs'
+          : undefined
+      const warning = [baseWarning, ...permitNotes].filter(Boolean).join('; ') || undefined
       return {
         host,
         enrolledSlots: h.enrolledSlots,
@@ -242,6 +308,7 @@ export function summarizeHostContention(
         concurrentHeavyJobs: h.concurrentHeavyJobs,
         heavyByResource: Object.fromEntries(h.heavyByResource),
         contended,
+        ...(hasPermitContention ? { permitContention: h.permitContention } : {}),
         ...(warning ? { warning } : {}),
       }
     })

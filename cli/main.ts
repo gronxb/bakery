@@ -247,11 +247,24 @@ const parser = or(
           resource: argument(string()),
           max: optional(option('--max', integer({ min: 1, max: 16 }))),
           waitSeconds: withDefault(option('--wait-seconds', integer({ min: 0, max: 60 })), 0),
-          owner: withDefault(option('--owner', string()), `cli-${process.pid}`),
+          owner: optional(option('--owner', string())),
+          waiterId: optional(option('--waiter-id', string())),
           pid: optional(option('--pid', integer({ min: 2 }))),
           dir: optional(option('--dir', string())),
         }),
-        { brief: message`Try or wait-acquire a local per-host heavy-step permit (pass --pid $$ in shell subshells/pipelines; agents should prefer bakery_host_permit MCP tool).` },
+        { brief: message`Try or wait-acquire a local per-host FIFO heavy-step permit (pass --pid $$ in shell subshells/pipelines; agents should prefer bakery_host_permit MCP tool).` },
+      ),
+      command(
+        'cancel',
+        object({
+          action: constant('permit_cancel' as const),
+          resource: argument(string()),
+          waiterId: optional(option('--waiter-id', string())),
+          owner: optional(option('--owner', string())),
+          pid: optional(option('--pid', integer({ min: 2 }))),
+          dir: optional(option('--dir', string())),
+        }),
+        { brief: message`Leave a local host permit FIFO wait queue early by waiterId or owner/pid.` },
       ),
       command(
         'renew',
@@ -486,6 +499,13 @@ if (args.action === 'worker') {
       const { observedRepairAfterShaLineage, readObservedBoardContext, readWriterHeartbeat } = await import('../fleet.ts')
       const { effectiveRepairMode, repoPolicy, resolveGates } = await import('../repoPolicy.ts')
       const { reservations } = await import('../queue.ts')
+      const { listHostPermits } = await import('../hostSemaphore.ts')
+      let liveHostPermits: ReturnType<typeof listHostPermits> = []
+      try {
+        liveHostPermits = listHostPermits()
+      } catch {
+        // Best-effort read-only local permit inspection.
+      }
       const { summarizeHostContention } = await import('../telemetry.ts')
       let config
       if (process.env.BAKERY_FLEET_FILE) {
@@ -510,6 +530,7 @@ if (args.action === 'worker') {
         queue.batches(),
         queue.list(),
         effectivePolicy.deviceRules,
+        liveHostPermits,
       )
       const writer = readWriterHeartbeat(db, repoSlug)
       const observedBoard = readObservedBoardContext(db, repoSlug)
@@ -604,10 +625,11 @@ if (args.action === 'worker') {
 } else if (
   args.action === 'permit_status' ||
   args.action === 'permit_acquire' ||
+  args.action === 'permit_cancel' ||
   args.action === 'permit_renew' ||
   args.action === 'permit_release'
 ) {
-  const { acquirePermit, permitStatus, releasePermit, renewPermit } = await import('../hostSemaphore.ts')
+  const { acquirePermit, cancelPermitWait, permitStatus, releasePermit, renewPermit } = await import('../hostSemaphore.ts')
   try {
     const resolveCliPid = (explicit?: number) => {
       const target = explicit ?? process.ppid
@@ -618,16 +640,45 @@ if (args.action === 'worker') {
     if (args.action === 'permit_status') {
       console.log(JSON.stringify(permitStatus({ resource: args.resource, max: args.max, dir: args.dir }), null, 2))
     } else if (args.action === 'permit_acquire') {
-      const res = await acquirePermit({
-        resource: args.resource,
-        owner: args.owner,
-        max: args.max,
-        waitSeconds: args.waitSeconds,
-        pid: resolveCliPid(args.pid),
-        dir: args.dir,
-      })
-      console.log(JSON.stringify(res, null, 2))
-      if (!res.acquired) process.exitCode = 2
+      const ownerPid = resolveCliPid(args.pid)
+      const owner = args.owner?.trim() || `cli-${ownerPid}`
+      const ac = new AbortController()
+      const onSig = () => ac.abort()
+      process.once('SIGINT', onSig)
+      process.once('SIGTERM', onSig)
+      try {
+        const res = await acquirePermit({
+          resource: args.resource,
+          owner,
+          max: args.max,
+          waitSeconds: args.waitSeconds,
+          waiterId: args.waiterId,
+          pid: ownerPid,
+          dir: args.dir,
+          signal: ac.signal,
+        })
+        console.log(JSON.stringify(res, null, 2))
+        if (!res.acquired) process.exitCode = 2
+      } finally {
+        process.off('SIGINT', onSig)
+        process.off('SIGTERM', onSig)
+      }
+    } else if (args.action === 'permit_cancel') {
+      const ownerPid = resolveCliPid(args.pid)
+      const owner = args.owner?.trim() || `cli-${ownerPid}`
+      console.log(
+        JSON.stringify(
+          cancelPermitWait({
+            resource: args.resource,
+            waiterId: args.waiterId,
+            owner,
+            pid: ownerPid,
+            dir: args.dir,
+          }),
+          null,
+          2,
+        ),
+      )
     } else if (args.action === 'permit_renew') {
       console.log(
         JSON.stringify(

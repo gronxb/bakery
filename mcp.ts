@@ -6,7 +6,7 @@ import { execute } from './engine.ts'
 import { coordinate } from './coordinator.ts'
 import { agentId } from './agentId.ts'
 import { changes } from './sync.ts'
-import { acquirePermit, permitStatus, releasePermit, renewPermit } from './hostSemaphore.ts'
+import { acquirePermit, cancelPermitWait, permitStatus, releasePermit, releaseWaitersForPid, renewPermit } from './hostSemaphore.ts'
 import { LOADED_BUILD_ID, LOADED_VERSION } from './runtime.ts'
 import { failureReport } from './worker.ts'
 import { consumerVerificationIdRe } from './repoPolicy.ts'
@@ -511,23 +511,29 @@ const cleanupHostPermits = () => {
     }
   }
   heldHostPermits.clear()
+  try {
+    releaseWaitersForPid(process.pid)
+  } catch {
+    // Best-effort FIFO waiter cleanup on MCP exit.
+  }
 }
 server.registerTool(
   'bakery_host_permit',
   {
     description:
-      'Local per-host heavy-step semaphore (zero daemon, repo-agnostic). Use action="acquire" with waitSeconds=0 first so other lightweight steps continue running if the heavy resource is busy; loop bounded waits (waitSeconds<=60) while calling bakery_renew or bakery_candidate_renew to keep active claims alive, then release when done. Never raises test timeouts or auto-retries failing tests.',
+      'Local per-host FIFO heavy-step semaphore (zero daemon, repo-agnostic). Use action="acquire" with waitSeconds=0 first so other lightweight steps continue running if the heavy resource is busy; loop bounded waits (waitSeconds<=60, preserving FIFO queue position across renewals) while calling bakery_renew or bakery_candidate_renew to keep active claims alive, cancel if abandoning wait early, then release when done. Never raises test timeouts or auto-retries failing tests.',
     inputSchema: {
-      action: z.enum(['status', 'acquire', 'renew', 'release']),
+      action: z.enum(['status', 'acquire', 'renew', 'release', 'cancel']),
       resource: z.string().regex(/^[a-z0-9][a-z0-9_.:-]{0,47}$/i),
       max: z.number().int().min(1).max(16).optional(),
       waitSeconds: z.number().int().min(0).max(60).optional(),
       owner: z.string().trim().min(1).max(128).optional(),
       permitId: z.string().uuid().optional(),
+      waiterId: z.string().uuid().optional(),
     },
     annotations: { readOnlyHint: false },
   },
-  async (args) => {
+  async (args, extra) => {
     try {
       if (args.action === 'status') {
         return {
@@ -541,9 +547,21 @@ server.registerTool(
           owner,
           max: args.max,
           waitSeconds: args.waitSeconds ?? 0,
+          waiterId: args.waiterId,
           pid: process.pid,
+          signal: extra?.signal,
         })
         if (res.acquired) heldHostPermits.set(res.permitId, { resource: res.resource, permitId: res.permitId })
+        return { content: [{ type: 'text' as const, text: JSON.stringify(res) }] }
+      }
+      if (args.action === 'cancel') {
+        const owner = (args.owner ?? process.env.BAKERY_AGENT?.split('@', 1)[0] ?? `mcp-${process.pid}`).trim()
+        const res = cancelPermitWait({
+          resource: args.resource,
+          waiterId: args.waiterId,
+          owner,
+          pid: process.pid,
+        })
         return { content: [{ type: 'text' as const, text: JSON.stringify(res) }] }
       }
       if (args.action === 'renew') {
