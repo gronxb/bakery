@@ -499,7 +499,7 @@ export function reservations(db: DatabaseSync, repository: string) {
       .filter(
         (item) =>
           item.outcome === 'active' &&
-          item.mode === 'edit' &&
+          (item.mode === 'edit' || item.mode === 'replace_from_main') &&
           typeof item.number === 'number' &&
           Array.isArray(item.paths) &&
           item.paths.length > 0,

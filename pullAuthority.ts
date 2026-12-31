@@ -291,6 +291,7 @@ export function collectPullImplementerProvenance(
           if (
             parsed.owner &&
             (parsed.mode === 'edit' ||
+              parsed.mode === 'replace_from_main' ||
               (parsed.outcome === 'updated' &&
                 (!parsed.newHead || parsed.newHead.toLowerCase() === pr.head.toLowerCase())))
           ) {

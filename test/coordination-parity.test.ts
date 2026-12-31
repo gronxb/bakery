@@ -3007,9 +3007,11 @@ test('dashboard and swarm prioritize scoped PR edits for blocked/conflicting dra
   )
   assert.equal(staleOnlyBoard.pulls[0].editPath, 'replacement_from_main')
   assert.equal(staleOnlyBoard.pulls[0].editEligible, false)
+  assert.equal(staleOnlyBoard.pulls[0].replaceFromMainEligible, true)
   assert.ok(staleOnlyBoard.pulls[0].editInfeasibleReason?.includes('300-file'))
   assert.equal(staleOnlyBoard.pulls[1].editPath, 'replacement_from_main')
   assert.equal(staleOnlyBoard.pulls[1].editEligible, false)
+  assert.equal(staleOnlyBoard.pulls[1].replaceFromMainEligible, false)
   assert.ok(staleOnlyBoard.pulls[1].editInfeasibleReason?.includes('794'))
   assert.equal(staleOnlyBoard.pulls[2].editPath, 'ineligible')
   assert.equal(staleOnlyBoard.pulls[2].editEligible, false)
@@ -3024,11 +3026,75 @@ test('dashboard and swarm prioritize scoped PR edits for blocked/conflicting dra
   assert.ok(replaceAction)
   assert.equal(replaceAction.readOnly, true)
   assert.equal(replaceAction.ref, 'PR #617')
-  // Swarm MUST NOT emit an unexecutable edit_pull brief for #617, #618, or #620!
+  const execReplaceAction = staleOnlyBoard.recovery.nextPermittedActions.find(
+    (a) => a.action === 'replace_pull_from_main',
+  )
+  assert.ok(execReplaceAction)
+  assert.equal(execReplaceAction.readOnly, false)
+  assert.equal(execReplaceAction.ref, 'PR #617')
+  // Swarm MUST NOT emit an unexecutable edit_pull brief for #617, #618, or #620,
+  // and emits replace_pull_from_main ONLY for <300-file blocked #617 (never for 794-file #618)!
+  const staleSwarmBriefs = frame(staleOnlyBoard, 4).briefs
   assert.equal(
-    frame(staleOnlyBoard, 4).briefs.some((b) => b.kind === 'edit_pull'),
+    staleSwarmBriefs.some((b) => b.kind === 'edit_pull'),
     false,
   )
+  const replaceBriefs = staleSwarmBriefs.filter(
+    (b): b is Extract<(typeof staleSwarmBriefs)[number], { kind: 'replace_pull_from_main' }> =>
+      b.kind === 'replace_pull_from_main',
+  )
+  assert.equal(replaceBriefs.length, 1)
+  assert.equal(replaceBriefs[0].number, 617)
+
+  // Non-default-branch stacked PR NEVER advertises replaceFromMainEligible or replace_pull_from_main!
+  const stackedConflictingPr = {
+    ...staleConflictingPr,
+    number: 621,
+    target: 'feat/parent-stack',
+    source: 'feat/child-stack',
+  }
+  const stackedBoard = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: mainSha, state: 'passed', count: 1, problems: [] },
+      truncated: false,
+      pulls: [stackedConflictingPr],
+    } as never,
+    [cleanIssue],
+    [],
+    4,
+    [{ ...blocked617, number: 621, target: 'feat/parent-stack' }],
+  )
+  assert.equal(stackedBoard.pulls[0].replaceFromMainEligible, false)
+  assert.equal(
+    stackedBoard.recovery.nextPermittedActions.some((a) => a.action === 'replace_pull_from_main'),
+    false,
+  )
+  assert.equal(
+    frame(stackedBoard, 4).briefs.some((b) => b.kind === 'replace_pull_from_main'),
+    false,
+  )
+
+  // Read-only gate() and mergeable='UNKNOWN' + >=300 divergence both keep replaceFromMainEligible=false!
+  const { assessPullEditPath } = await import('../delivery.ts')
+  const roFeas = assessPullEditPath(
+    { number: 1552, source: 'feat/pr-1552', author: 'acme', target: 'main', base: mainSha, mergeable: 'CONFLICTING', labels: [], changedFiles: 34 },
+    'main',
+    {} as never,
+    { canEditPull: false, targetDivergenceCommits: 73, targetDivergenceFiles: 300 },
+  )
+  assert.equal(roFeas.editPath, 'ineligible')
+  assert.equal(roFeas.editEligible, false)
+  assert.equal(roFeas.replaceFromMainEligible, undefined)
+  const unknownDivFeas = assessPullEditPath(
+    { number: 1552, source: 'feat/pr-1552', author: 'acme', target: 'main', base: mainSha, mergeable: 'UNKNOWN', labels: [], changedFiles: 34 },
+    'main',
+    {} as never,
+    { canEditPull: true, targetDivergenceCommits: 73, targetDivergenceFiles: 300 },
+  )
+  assert.equal(unknownDivFeas.replaceFromMainEligible, false)
 
   // Healthy green mergeable >=300-file PR does NOT emit plan_replacement_from_main!
   const greenHugeBoard = dashboard(

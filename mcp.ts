@@ -418,7 +418,7 @@ tool(
 )
 tool(
   'claim_pull',
-  'Reserve one PR inspection (default mode="inspect", read-only) or a scoped existing-PR branch edit (mode="edit" with author and allowed paths; same-repo non-default branch only, fast-forward only, cross-owner protected, serialized against overlapping issue/PR writes). Match live head and target SHAs. Retry with the same requestId.',
+  'Reserve one PR inspection (default mode="inspect", read-only), a scoped fast-forward existing-PR branch edit (mode="edit"), or a scoped rebase/replay onto current default branch preserving the existing PR (mode="replace_from_main", for diverged/conflicting <300-file PRs; requires author and paths covering all PR files, same-repo non-default branch only, CAS --force-with-lease, cross-owner protected, serialized against overlapping issue/PR writes). Match live head and target SHAs. Retry with the same requestId.',
   {
     repo,
     number,
@@ -426,7 +426,7 @@ tool(
     base: z.string().min(1),
     owner: z.string().trim().min(1).max(100),
     requestId: z.string().uuid(),
-    mode: z.enum(['inspect', 'edit']).default('inspect'),
+    mode: z.enum(['inspect', 'edit', 'replace_from_main']).default('inspect'),
     author: z.string().trim().min(1).max(100).optional(),
     paths: z.array(z.string().trim().min(1).max(256)).min(1).max(64).optional(),
   },
@@ -449,7 +449,7 @@ tool(
 )
 tool(
   'finish_pull',
-  'After stopping a PR worker, record inspection evidence (inspected/blocked), a verified fast-forward existing-branch edit (outcome="updated" with newHead, requiring fresh CI and independent review), or release without a verdict. For blocked/inspected outcomes, optional advisory-only inheritedFailure attests identical failingMainSha, checkName, location, diagnostic, blobSha, and linked repairIssue/repairPull so duplicate main-failure fixes are avoided and PRs group for re-verification after main recovery without relaxing CI, gate, or approval rules. Only for a lost claim response, release using original owner + requestId instead of fence. Never approves or merges.',
+  'After stopping a PR worker, record inspection evidence (inspected/blocked), a verified existing-branch update (outcome="updated" with newHead — strict fast-forward for mode="edit" or strict base-to-newHead <300-file scoped rebase verification for mode="replace_from_main", requiring fresh CI and independent review), or release without a verdict. For blocked/inspected outcomes, optional advisory-only inheritedFailure attests identical failingMainSha, checkName, location, diagnostic, blobSha, and linked repairIssue/repairPull so duplicate main-failure fixes are avoided and PRs group for re-verification after main recovery without relaxing CI, gate, or approval rules. Only for a lost claim response, release using original owner + requestId instead of fence. Never approves or merges.',
   {
     repo,
     number,

@@ -113,7 +113,11 @@ export function pullEvidenceMatches(
   return a.length === b.length && a.every((v, i) => v === b[i])
 }
 
-export type InspectionMode = 'inspect' | 'edit'
+export type InspectionMode = 'inspect' | 'edit' | 'replace_from_main'
+
+export function isWriteInspectionMode(mode: InspectionMode | string | undefined): boolean {
+  return mode === 'edit' || mode === 'replace_from_main'
+}
 type Revision = { number: number; head: string; base: string; target?: string; headRef?: string; author?: string }
 type Outcome = 'released' | 'blocked' | 'inspected' | 'updated'
 type Request = Revision & {
@@ -203,7 +207,13 @@ export function inspections(db: DatabaseSync, repository: string) {
   }
   function activeEdits(): { number: number; paths: string[] }[] {
     return list()
-      .filter((i) => i.outcome === 'active' && i.mode === 'edit' && Array.isArray(i.paths) && i.paths.length > 0)
+      .filter(
+        (i) =>
+          i.outcome === 'active' &&
+          isWriteInspectionMode(i.mode) &&
+          Array.isArray(i.paths) &&
+          i.paths.length > 0,
+      )
       .map((i) => ({ number: i.number, paths: i.paths! }))
   }
   function updatedEditors(): { number: number; newHead: string; owner: string }[] {
@@ -226,13 +236,14 @@ export function inspections(db: DatabaseSync, repository: string) {
     claimOptions?: { liveEvidence?: PullEvidenceSnapshot; reverifyAfterMainRecovery?: boolean },
   ) {
     const mode: InspectionMode = input.mode ?? 'inspect'
+    const writeMode = isWriteInspectionMode(mode)
     if (!matches(input, live))
-      throw Error(mode === 'edit' ? 'PR changed. Refresh before editing.' : 'PR changed. Refresh before inspection.')
+      throw Error(writeMode ? 'PR changed. Refresh before editing.' : 'PR changed. Refresh before inspection.')
     const { number, head, base, owner, requestId } = input
-    const normalizedPaths = mode === 'edit' ? normalizeEditPaths(input.paths) : undefined
-    const headRef = mode === 'edit' ? input.headRef?.trim() : undefined
-    const author = mode === 'edit' ? input.author?.trim() : undefined
-    if (mode === 'edit') {
+    const normalizedPaths = writeMode ? normalizeEditPaths(input.paths) : undefined
+    const headRef = writeMode ? input.headRef?.trim() : undefined
+    const author = writeMode ? input.author?.trim() : undefined
+    if (writeMode) {
       if (!headRef || !live.headRef || headRef !== live.headRef)
         throw Error('PR head branch changed. Refresh before editing.')
       if (!author || !live.author || author.toLowerCase() !== live.author.toLowerCase())
@@ -245,12 +256,12 @@ export function inspections(db: DatabaseSync, repository: string) {
         db.prepare("SELECT 1 FROM reports WHERE repo=? AND json_extract(payload,'$.number')=?").get(repo, number)
       )
         throw Error(
-          mode === 'edit'
+          writeMode
             ? 'Use the existing issue handoff flow for this PR.'
             : 'Use the verification slices for this handoff.',
         )
       if (
-        mode === 'edit' &&
+        writeMode &&
         db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='slices'").get() &&
         db
           .prepare(
@@ -271,14 +282,14 @@ export function inspections(db: DatabaseSync, repository: string) {
             item.owner !== owner ||
             priorMode !== mode ||
             !matches(item, live) ||
-            (mode === 'edit' &&
+            (writeMode &&
               (item.headRef !== headRef ||
                 item.author?.toLowerCase() !== author?.toLowerCase() ||
                 !isDeepStrictEqual(item.paths, normalizedPaths))) ||
             item.expires <= Date.now()
           )
             throw Error(
-              mode === 'edit'
+              writeMode
                 ? 'PR reservation active. Confirm the previous worker stopped.'
                 : 'Inspection reserved. Confirm the previous worker stopped.',
             )
@@ -306,14 +317,18 @@ export function inspections(db: DatabaseSync, repository: string) {
       }
       if (db.prepare('SELECT 1 FROM inspections WHERE repo=? AND request=?').get(repo, requestId))
         throw Error(
-          mode === 'edit'
+          writeMode
             ? 'Spent PR edit request. Reconcile before retrying.'
             : 'Spent inspection request. Reconcile before retrying.',
         )
-      if (mode === 'edit' && normalizedPaths) {
-        // Mutual exclusion across other active PR edits.
+      if (writeMode && normalizedPaths) {
+        // Mutual exclusion across other active PR edits / rebase replacements.
         const otherActiveEdits = list().filter(
-          (i) => i.number !== number && i.outcome === 'active' && i.mode === 'edit' && Array.isArray(i.paths),
+          (i) =>
+            i.number !== number &&
+            i.outcome === 'active' &&
+            isWriteInspectionMode(i.mode) &&
+            Array.isArray(i.paths),
         )
         const editConflict = otherActiveEdits.find((i) => pathsOverlap(normalizedPaths, i.paths!))
         if (editConflict)
@@ -347,7 +362,7 @@ export function inspections(db: DatabaseSync, repository: string) {
         head,
         base,
         ...(live.target ? { target: live.target } : {}),
-        ...(mode === 'edit' ? { mode, headRef, author: live.author ?? author, paths: normalizedPaths } : {}),
+        ...(writeMode ? { mode, headRef, author: live.author ?? author, paths: normalizedPaths } : {}),
         owner,
         expires: Date.now() + 900000,
         outcome: 'active',
@@ -378,7 +393,7 @@ export function inspections(db: DatabaseSync, repository: string) {
     if (row.fence !== fence && !lostResponse) throw Error('Confirm worker stop and current reservation.')
     if (mode === 'inspect' && outcome === 'updated')
       throw Error('Read-only PR inspection cannot record an update.')
-    if (mode === 'edit' && outcome === 'inspected')
+    if (isWriteInspectionMode(mode) && outcome === 'inspected')
       throw Error('PR edit reservation cannot record an inspection verdict.')
     const evidence = outcome === 'released' ? undefined : input.evidence?.trim()
     let cleanInherited: InheritedFailureAttestation | undefined
@@ -456,6 +471,7 @@ export function inspections(db: DatabaseSync, repository: string) {
       if (!prior) throw Error('Confirm current active PR reservation.')
       const item: Inspection = JSON.parse(String(prior.payload))
       const mode: InspectionMode = item.mode ?? 'inspect'
+      const writeMode = isWriteInspectionMode(mode)
       if (item.outcome !== 'active' || item.expires <= now)
         throw Error('Stale PR reservation. Reconcile before renewing.')
       if (String(prior.fence) !== input.fence)
@@ -472,13 +488,13 @@ export function inspections(db: DatabaseSync, repository: string) {
         db.prepare("SELECT 1 FROM reports WHERE repo=? AND json_extract(payload,'$.number')=?").get(repo, input.number)
       )
         throw Error(
-          mode === 'edit'
+          writeMode
             ? 'Use the existing issue handoff flow for this PR.'
             : 'Use the verification slices for this handoff.',
         )
-      if (mode !== 'edit' && input.paths?.length)
+      if (!writeMode && input.paths?.length)
         throw Error('Read-only PR inspection renewal does not accept edit paths.')
-      if (mode === 'edit') {
+      if (writeMode) {
         const normalizedPaths = normalizeEditPaths(input.paths)
         if (!isDeepStrictEqual(item.paths, normalizedPaths))
           throw Error('PR edit paths mismatch. Refresh before renewing.')

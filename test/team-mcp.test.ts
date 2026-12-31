@@ -1586,3 +1586,416 @@ test('isolated repair PR reservations work end-to-end through real MCP claim, ta
     /Report changed/i,
   )
 })
+
+test('bakery_claim_pull(mode="replace_from_main") preserves existing <300-file diverged PR, enforces 300-file/scope/base-rebase guards, and blocks self-review', async (t) => {
+  const { home, connect } = workspace(t, 'org/repo')
+  const editor = await connect('editor-1', 'implement')
+  const otherEditor = await connect('editor-2', 'implement')
+  const reviewer = await connect('reviewer-2', 'verify')
+
+  const base1 = 'a'.repeat(40)
+  const base2 = 'b'.repeat(40)
+  const head1 = '1'.repeat(40)
+  const headStale = '2'.repeat(40)
+  const headOos = '3'.repeat(40)
+  const headRebased = '4'.repeat(40)
+  const pullStatePath = join(home, 'pull-edit.json')
+  const writePullState = (state: Record<string, unknown>) =>
+    writeFileSync(pullStatePath, JSON.stringify(state))
+
+  // #1552 analog: 34 files, 73 commits & 300 files behind main, conflicting.
+  const pr1552Files = Array.from({ length: 34 }, (_, i) => ({ filename: `packages/feature/file-${i}.ts` }))
+  const manyMainFiles = Array.from({ length: 300 }, (_, i) => ({ filename: `packages/unrelated/main-${i}.ts` }))
+  const basePr = (overrides: Record<string, unknown> = {}) => ({
+    number: 1552,
+    state: 'open',
+    draft: false,
+    mergeable: false,
+    mergeable_state: 'dirty',
+    changed_files: 34,
+    user: { login: 'org' },
+    assignees: [],
+    labels: [],
+    head: { sha: head1, ref: 'feat/pr-1552', repo: { full_name: 'org/repo' } },
+    base: { ref: 'main', sha: base1 },
+    ...overrides,
+  })
+
+  writePullState({
+    mainSha: base1,
+    pulls: {
+      1552: basePr(),
+      1553: basePr({ number: 1553, head: { sha: head1, ref: 'feat/pr-1553', repo: { full_name: 'org/repo' } }, changed_files: 1, mergeable: true, mergeable_state: 'clean' }),
+      1617: basePr({ number: 1617, changed_files: 305 }),
+      1554: basePr({ number: 1554, head: { sha: head1, ref: 'feat/up-to-date', repo: { full_name: 'org/repo' } }, changed_files: 2, mergeable: true, mergeable_state: 'clean' }),
+    },
+    pullFiles: {
+      1552: pr1552Files,
+      1553: [{ filename: 'packages/feature/file-0.ts' }],
+      1554: [{ filename: 'packages/feature/file-0.ts' }, { filename: 'packages/feature/file-1.ts' }],
+    },
+    compares: {
+      [`${head1}...${base1}`]: { status: 'ahead', ahead_by: 73, files: manyMainFiles },
+    },
+  })
+
+  // 1. Fast-forward mode="edit" still refused (300-file limit preserved), directing to mode="replace_from_main".
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1552,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'edit',
+      author: 'org',
+      paths: ['packages/feature'],
+    }),
+    /73 commits behind.*replace_from_main/i,
+  )
+
+  // 2. >=300-file PR (#1617) still refused even under mode="replace_from_main" (cap never relaxed).
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1617,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'replace_from_main',
+      author: 'org',
+      paths: ['packages/feature'],
+    }),
+    /300 finish_pull compare limit/i,
+  )
+
+  // 3. Under-scoped paths missing PR #1552 files refused at claim time.
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1552,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'replace_from_main',
+      author: 'org',
+      paths: ['packages/feature/file-0.ts'],
+    }),
+    /must cover all existing PR #1552 files.*packages\/feature\/file-1\.ts/i,
+  )
+
+  // 4. Up-to-date PR (ahead_by: 0) refused under replace_from_main (must use fast-forward mode="edit").
+  writePullState({
+    mainSha: base1,
+    pulls: { 1554: basePr({ number: 1554, head: { sha: head1, ref: 'feat/up-to-date', repo: { full_name: 'org/repo' } }, changed_files: 2, mergeable: true, mergeable_state: 'clean' }) },
+    pullFiles: { 1554: [{ filename: 'packages/feature/file-0.ts' }, { filename: 'packages/feature/file-1.ts' }] },
+    compares: { [`${head1}...${base1}`]: { status: 'identical', ahead_by: 0, files: [] } },
+  })
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1554,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'replace_from_main',
+      author: 'org',
+      paths: ['packages/feature'],
+    }),
+    /already up to date.*mode="edit"/i,
+  )
+
+  // 4b. Pagination fail-closed guards: 300-entry full-3-page cap, short pagination (< changed_files),
+  //     malformed previous_filename, and mid-pagination head-push TOCTOU all fail closed!
+  writePullState({
+    mainSha: base1,
+    pulls: { 1555: basePr({ number: 1555, changed_files: 299 }) },
+    pullFiles: { 1555: Array.from({ length: 300 }, (_, i) => ({ filename: `packages/feature/f-${i}.ts` })) },
+    compares: { [`${head1}...${base1}`]: { status: 'ahead', ahead_by: 73, files: manyMainFiles } },
+  })
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1555,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'replace_from_main',
+      author: 'org',
+      paths: ['packages/feature'],
+    }),
+    /300-file limit/i,
+  )
+  writePullState({
+    mainSha: base1,
+    pulls: { 1556: basePr({ number: 1556, changed_files: 34 }) },
+    pullFiles: { 1556: pr1552Files.slice(0, 10) },
+    compares: { [`${head1}...${base1}`]: { status: 'ahead', ahead_by: 73, files: manyMainFiles } },
+  })
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1556,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'replace_from_main',
+      author: 'org',
+      paths: ['packages/feature'],
+    }),
+    /Incomplete live PR file list/i,
+  )
+  writePullState({
+    mainSha: base1,
+    pulls: { 1557: basePr({ number: 1557, changed_files: 1 }) },
+    pullFiles: { 1557: [{ filename: 'packages/feature/file-0.ts', previous_filename: '   ' }] },
+    compares: { [`${head1}...${base1}`]: { status: 'ahead', ahead_by: 73, files: manyMainFiles } },
+  })
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1557,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'replace_from_main',
+      author: 'org',
+      paths: ['packages/feature'],
+    }),
+    /Unable to verify live PR file list/i,
+  )
+  writePullState({
+    mainSha: base1,
+    pulls: { 1558: basePr({ number: 1558, changed_files: 34 }) },
+    pullFiles: { 1558: pr1552Files },
+    compares: { [`${head1}...${base1}`]: { status: 'ahead', ahead_by: 73, files: manyMainFiles } },
+    mutateHeadAfterFiles: '9'.repeat(40),
+  })
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1558,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'replace_from_main',
+      author: 'org',
+      paths: ['packages/feature'],
+    }),
+    /PR changed during replace_from_main verification/i,
+  )
+
+  // 5. Valid replace_from_main claim on #1552 succeeds (and idempotent retry returns same fence),
+  //    returns CAS force-with-lease & noNewPullRequest constraints, and locks overlapping paths against competing PR edits.
+  writePullState({
+    mainSha: base1,
+    pulls: {
+      1552: basePr(),
+      1553: basePr({ number: 1553, head: { sha: head1, ref: 'feat/pr-1553', repo: { full_name: 'org/repo' } }, changed_files: 1, mergeable: true, mergeable_state: 'clean' }),
+    },
+    pullFiles: { 1552: pr1552Files, 1553: [{ filename: 'packages/feature/file-0.ts' }] },
+    compares: { [`${head1}...${base1}`]: { status: 'ahead', ahead_by: 73, files: manyMainFiles } },
+  })
+  const reqId = randomUUID()
+  const claimed = await editor('claim_pull', {
+    number: 1552,
+    head: head1,
+    base: base1,
+    owner: 'editor-1',
+    requestId: reqId,
+    mode: 'replace_from_main',
+    author: 'org',
+    paths: ['packages/feature'],
+  })
+  assert.equal(claimed.mode, 'replace_from_main')
+  assert.equal(claimed.readOnly, false)
+  assert.equal(claimed.constraints.existingBranchOnly, 'feat/pr-1552')
+  assert.equal(claimed.constraints.rebaseOntoBase, base1)
+  assert.equal(claimed.constraints.forceWithLeaseExpectedHead, head1)
+  assert.equal(claimed.constraints.noNewPullRequest, true)
+  assert.equal(claimed.constraints.requiresReverificationOnNewHead, true)
+  // Idempotent retry with same requestId returns same fence.
+  const replayedClaim = await editor('claim_pull', {
+    number: 1552,
+    head: head1,
+    base: base1,
+    owner: 'editor-1',
+    requestId: reqId,
+    mode: 'replace_from_main',
+    author: 'org',
+    paths: ['packages/feature'],
+  })
+  assert.equal(replayedClaim.fence, claimed.fence)
+
+  // Overlapping PR edit on #1553 (touches packages/feature/file-0.ts) blocked while #1552 replace_from_main is active!
+  await assert.rejects(
+    otherEditor('claim_pull', {
+      number: 1553,
+      head: head1,
+      base: base1,
+      owner: 'editor-2',
+      requestId: randomUUID(),
+      mode: 'edit',
+      author: 'org',
+      paths: ['packages/feature/file-0.ts'],
+    }),
+    /overlaps active PR #1552/i,
+  )
+
+  // 6. Bounded renew_pull works on replace_from_main and rotates fence (old fence immediately rejected).
+  const renewed = await editor('renew_pull', {
+    number: 1552,
+    head: head1,
+    base: base1,
+    owner: 'editor-1',
+    fence: claimed.fence,
+    paths: ['packages/feature'],
+    progress: { step: 'rebase-replay', completedSteps: 1, totalSteps: 2 },
+  })
+  assert.notEqual(renewed.fence, claimed.fence)
+  assert.equal(renewed.readOnly, false)
+
+  // 7. finish_pull(outcome="updated") rejects non-rebased head (diverged from base1), out-of-scope file, and dirty mergeable.
+  writePullState({
+    mainSha: base1,
+    pulls: { 1552: basePr({ head: { sha: headStale, ref: 'feat/pr-1552', repo: { full_name: 'org/repo' } }, mergeable: true, mergeable_state: 'clean' }) },
+    compares: { [`${base1}...${headStale}`]: { status: 'diverged', files: pr1552Files } },
+  })
+  await assert.rejects(
+    editor('finish_pull', {
+      number: 1552,
+      fence: renewed.fence,
+      stopped: true,
+      outcome: 'updated',
+      newHead: headStale,
+      evidence: 'stale rebase',
+    }),
+    /strictly based on reserved target base/i,
+  )
+
+  writePullState({
+    mainSha: base1,
+    pulls: { 1552: basePr({ head: { sha: headOos, ref: 'feat/pr-1552', repo: { full_name: 'org/repo' } }, mergeable: true, mergeable_state: 'clean' }) },
+    compares: {
+      [`${base1}...${headOos}`]: {
+        status: 'ahead',
+        files: [...pr1552Files, { filename: 'packages/outside/sneaky.ts' }],
+      },
+    },
+  })
+  await assert.rejects(
+    editor('finish_pull', {
+      number: 1552,
+      fence: renewed.fence,
+      stopped: true,
+      outcome: 'updated',
+      newHead: headOos,
+      evidence: 'oos edit',
+    }),
+    /outside reserved paths.*packages\/outside\/sneaky\.ts/i,
+  )
+
+  // Dirty/conflicting rebased PR and non-ancestor target rewrite fail closed!
+  writePullState({
+    mainSha: base1,
+    pulls: { 1552: basePr({ head: { sha: headRebased, ref: 'feat/pr-1552', repo: { full_name: 'org/repo' } }, mergeable: false, mergeable_state: 'dirty', changed_files: 34 }) },
+    compares: { [`${base1}...${headRebased}`]: { status: 'ahead', files: pr1552Files } },
+  })
+  await assert.rejects(
+    editor('finish_pull', {
+      number: 1552,
+      fence: renewed.fence,
+      stopped: true,
+      outcome: 'updated',
+      newHead: headRebased,
+      evidence: 'still dirty',
+    }),
+    /still has merge conflicts/i,
+  )
+  writePullState({
+    mainSha: base2,
+    pulls: { 1552: basePr({ head: { sha: headRebased, ref: 'feat/pr-1552', repo: { full_name: 'org/repo' } }, base: { ref: 'main', sha: base2 }, mergeable: true, mergeable_state: 'clean', changed_files: 34 }) },
+    compares: {
+      [`${base1}...${headRebased}`]: { status: 'ahead', files: pr1552Files },
+      [`${base1}...${base2}`]: { status: 'diverged', files: [] },
+    },
+  })
+  await assert.rejects(
+    editor('finish_pull', {
+      number: 1552,
+      fence: renewed.fence,
+      stopped: true,
+      outcome: 'updated',
+      newHead: headRebased,
+      evidence: 'main rewritten',
+    }),
+    /no longer an ancestor/i,
+  )
+
+  // 8. Clean rebase onto base1 (even after main advances to base2) verifies base1->headRebased (<300 files, in-scope),
+  //    preserves PR #1552, is idempotent on retry, and blocks editor-1 from self-inspecting headRebased while allowing reviewer-2!
+  writePullState({
+    mainSha: base2,
+    pulls: {
+      1552: basePr({
+        head: { sha: headRebased, ref: 'feat/pr-1552', repo: { full_name: 'org/repo' } },
+        base: { ref: 'main', sha: base2 },
+        mergeable: true,
+        mergeable_state: 'clean',
+        changed_files: 34,
+      }),
+    },
+    compares: {
+      [`${base1}...${headRebased}`]: { status: 'ahead', files: pr1552Files },
+      [`${base1}...${base2}`]: { status: 'ahead', files: [{ filename: 'docs/other.md' }] },
+    },
+  })
+  const updated = await editor('finish_pull', {
+    number: 1552,
+    fence: renewed.fence,
+    stopped: true,
+    outcome: 'updated',
+    newHead: headRebased,
+    evidence: 'rebased 34 files onto base1 and verified tests',
+  })
+  assert.equal(updated.outcome, 'updated')
+  assert.equal(updated.newHead, headRebased)
+  assert.equal(updated.rebasedFromBase, base1)
+  assert.equal(updated.baseMoved, true)
+  assert.equal(updated.currentBase, base2)
+  assert.equal(updated.editedFiles.length, 34)
+  assert.equal(updated.requiresFreshCi, true)
+  assert.equal(updated.requiresIndependentReview, true)
+  assert.equal(updated.selfReviewBlockedFor, 'editor-1')
+  const replayedUpdate = await editor('finish_pull', {
+    number: 1552,
+    fence: renewed.fence,
+    stopped: true,
+    outcome: 'updated',
+    newHead: headRebased,
+    evidence: 'rebased 34 files onto base1 and verified tests',
+  })
+  assert.equal(replayedUpdate.rebasedFromBase, base1)
+  assert.equal(replayedUpdate.newHead, headRebased)
+
+  // Editor cannot self-inspect updated headRebased; independent reviewer-2 can!
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1552,
+      head: headRebased,
+      base: base2,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+    }),
+    /Editor cannot self-inspect/i,
+  )
+  const indInspect = await reviewer('claim_pull', {
+    number: 1552,
+    head: headRebased,
+    base: base2,
+    owner: 'reviewer-2',
+    requestId: randomUUID(),
+  })
+  assert.equal(indInspect.outcome, 'active')
+  assert.equal(indInspect.owner, 'reviewer-2')
+})

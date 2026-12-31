@@ -1725,6 +1725,7 @@ export type PullEditPath = 'incremental_edit' | 'replacement_from_main' | 'ineli
 export type PullEditFeasibility = {
   editPath: PullEditPath
   editEligible: boolean
+  replaceFromMainEligible?: boolean
   prChangedFiles?: number
   targetDivergenceCommits?: number
   targetDivergenceFiles?: number
@@ -1777,10 +1778,17 @@ export function assessPullEditPath(
   ) {
     return { editPath: 'ineligible', editEligible: false, ...baseInfo }
   }
+  const canReplaceOwnScope =
+    p.target === defaultBranch &&
+    p.mergeable !== 'UNKNOWN' &&
+    typeof changedCount === 'number' &&
+    changedCount > 0 &&
+    changedCount < PR_EDIT_MAX_COMPARE_FILES
   if (typeof changedCount === 'number' && changedCount >= PR_EDIT_MAX_COMPARE_FILES) {
     return {
       editPath: 'replacement_from_main',
       editEligible: false,
+      replaceFromMainEligible: false,
       ...baseInfo,
       reason:
         `PR #${p.number} touches ${changedCount} files (>= ${PR_EDIT_MAX_COMPARE_FILES} finish_pull compare limit); ` +
@@ -1791,10 +1799,12 @@ export function assessPullEditPath(
     return {
       editPath: 'replacement_from_main',
       editEligible: false,
+      replaceFromMainEligible: canReplaceOwnScope,
       ...baseInfo,
       reason:
         `Unable to verify ${p.target} divergence for PR #${p.number} via live compare; ` +
-        `fail closed against in-place edit_pull and refresh or route to a current-${p.target} replacement handoff.`,
+        `fail closed against in-place edit_pull and refresh or route to a current-${p.target} replacement handoff` +
+        (canReplaceOwnScope ? ' via claim_pull(mode="replace_from_main").' : '.'),
     }
   }
   if (
@@ -1804,32 +1814,38 @@ export function assessPullEditPath(
     return {
       editPath: 'replacement_from_main',
       editEligible: false,
+      replaceFromMainEligible: canReplaceOwnScope,
       ...baseInfo,
       reason:
         `PR #${p.number} is ${options.targetDivergenceCommits ?? 'many'} commits behind ${p.target} ` +
         `(>= ${options.targetDivergenceFiles} target-branch files changed, >= ${PR_EDIT_MAX_COMPARE_FILES} finish_pull compare limit); ` +
-        `merging ${p.target} into the existing branch cannot pass scoped verification. Use a current-${p.target} replacement handoff instead of edit_pull.`,
+        `merging ${p.target} into the existing branch cannot pass scoped verification. Use a current-${p.target} replacement handoff` +
+        (canReplaceOwnScope ? ' via claim_pull(mode="replace_from_main") instead of edit_pull.' : ' instead of edit_pull.'),
     }
   }
   if (options?.targetDivergenceOutsidePaths?.length) {
     return {
       editPath: 'replacement_from_main',
       editEligible: false,
+      replaceFromMainEligible: canReplaceOwnScope,
       ...baseInfo,
       reason:
         `Merging ${p.target} into conflicting PR #${p.number} would include ${options.targetDivergenceOutsidePaths.length} target-branch file(s) outside reserved edit paths (` +
-        `${options.targetDivergenceOutsidePaths.slice(0, 6).join(', ')}); use a current-${p.target} replacement handoff instead of edit_pull.`,
+        `${options.targetDivergenceOutsidePaths.slice(0, 6).join(', ')}); use a current-${p.target} replacement handoff` +
+        (canReplaceOwnScope ? ' via claim_pull(mode="replace_from_main") instead of edit_pull.' : ' instead of edit_pull.'),
     }
   }
   if (options?.targetDivergenceFiles === undefined && p.mergeable === 'CONFLICTING') {
     return {
       editPath: 'replacement_from_main',
       editEligible: false,
+      replaceFromMainEligible: canReplaceOwnScope,
       ...baseInfo,
       reason:
         `PR #${p.number} has merge conflicts against ${p.target} (${p.base.slice(0, 7)}); ` +
         `fast-forward conflict merge pulls diverged ${p.target} files into finish_pull's ${PR_EDIT_MAX_COMPARE_FILES}-file/scoped-paths guard. ` +
-        `Check exact divergence via bakery_gate or route to a current-${p.target} replacement handoff instead of edit_pull.`,
+        `Check exact divergence via bakery_gate or route to a current-${p.target} replacement handoff` +
+        (canReplaceOwnScope ? ' via claim_pull(mode="replace_from_main") instead of edit_pull.' : ' instead of edit_pull.'),
     }
   }
   if (p.mergeable === 'UNKNOWN') {
@@ -2640,7 +2656,7 @@ export async function gate(
   repo: string,
   number: number,
   query?: Parameters<typeof openPulls>[2],
-  options?: { policy?: RepoPolicy },
+  options?: { policy?: RepoPolicy; canEditPull?: boolean },
 ) {
   const root = 'repos/' + repo
   const path = root + '/pulls/' + number
@@ -2810,6 +2826,7 @@ export async function gate(
       meta.default_branch,
       policy,
       {
+        ...(options?.canEditPull !== undefined ? { canEditPull: options.canEditPull } : {}),
         ...(targetDivergenceCommits !== undefined ? { targetDivergenceCommits } : {}),
         ...(targetDivergenceFiles !== undefined ? { targetDivergenceFiles } : {}),
         ...(targetDivergenceUnavailable ? { targetDivergenceUnavailable: true } : {}),

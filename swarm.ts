@@ -48,6 +48,7 @@ type Brief = { base: string; done: string } & (
       author?: string
       mergeable?: string
       editEligible: boolean
+      replaceFromMainEligible?: boolean
       editPath: 'incremental_edit' | 'replacement_from_main' | 'ineligible'
       editInfeasibleReason?: string
       overlaps: number[]
@@ -65,6 +66,23 @@ type Brief = { base: string; done: string } & (
     }
   | {
       kind: 'edit_pull'
+      claimRequired: true
+      readOnly: false
+      number: number
+      url: string
+      head: string
+      target: string
+      headRef: string
+      author: string
+      draft: boolean
+      mergeable?: string
+      overlaps: number[]
+      failedChecks: string[]
+      blocker?: string
+      toolPreflight: PullToolPreflight
+    }
+  | {
+      kind: 'replace_pull_from_main'
       claimRequired: true
       readOnly: false
       number: number
@@ -239,6 +257,15 @@ export function frame(
     p.editPath !== 'replacement_from_main' &&
     p.editPath !== 'ineligible' &&
     !isProtectedPullBranch(p.source, branch, policy)
+  const isReplaceFromMainEligiblePull = (p: Live['pulls'][number]) =>
+    canEditPull &&
+    p.source !== null &&
+    Boolean(p.author) &&
+    p.target === branch &&
+    p.nextAction !== 'Parked' &&
+    p.editPath === 'replacement_from_main' &&
+    Boolean((p as { replaceFromMainEligible?: boolean }).replaceFromMainEligible) &&
+    !isProtectedPullBranch(p.source, branch, policy)
   const isRepairLabelList = (labels: readonly string[]) =>
     labels.some((l) => /^(?:bakery:repair|queue:\s*repair)$/i.test(l.trim()))
   const mainFailing = main.state === 'failed' || main.state === 'cancelled'
@@ -272,6 +299,7 @@ export function frame(
       ...(p.author ? { author: p.author } : {}),
       ...(p.mergeable ? { mergeable: p.mergeable } : {}),
       editEligible: isEditEligiblePull(p),
+      ...(isReplaceFromMainEligiblePull(p) ? { replaceFromMainEligible: true } : {}),
       editPath:
         p.editPath === 'replacement_from_main'
           ? 'replacement_from_main'
@@ -310,10 +338,11 @@ export function frame(
         !('handoff' in p && p.handoff) &&
         p.inspection?.outcome === 'blocked' &&
         !('inheritedFailure' in p && p.inheritedFailure?.doNotDuplicateFixOnPull) &&
-        isEditEligiblePull(p),
+        (isEditEligiblePull(p) || isReplaceFromMainEligiblePull(p)),
     )) {
+      const replaceMode = !isEditEligiblePull(p) && isReplaceFromMainEligiblePull(p)
       pullEdits.push({
-        kind: 'edit_pull',
+        kind: replaceMode ? 'replace_pull_from_main' : 'edit_pull',
         claimRequired: true,
         readOnly: false,
         number: p.number,
@@ -332,7 +361,9 @@ export function frame(
           prBaseSha: p.prBaseSha,
           targetSha: p.base,
         }),
-        done: 'Reserve via bakery_claim_pull(mode="edit", author, paths) on the existing PR head/base. Preflight tool/cache versions and recompute test/shard assignments against target PR head (rebuild ONLY in this isolated worktree on mismatch; no global env mutation or check weakening), use bounded bakery_renew_pull with sanitized progress before expiry if needed (immediately rotating fence), push a single fast-forward fix within paths (no new PR, no approval/train bypass), then call bakery_finish_pull(outcome="updated", newHead).',
+        done: replaceMode
+          ? 'Reserve via bakery_claim_pull(mode="replace_from_main", author, paths covering all PR files) on the existing PR head/base. Replay/rebase this PR’s scoped changes onto current target base (no new PR, no approval/train bypass), preflight tool/cache versions in this isolated worktree, use bounded bakery_renew_pull before expiry if needed, push ONLY to the existing PR branch with git push --force-with-lease=<headRef>:<reservedHead>, then call bakery_finish_pull(outcome="updated", newHead) for strict base-to-newHead verification.'
+          : 'Reserve via bakery_claim_pull(mode="edit", author, paths) on the existing PR head/base. Preflight tool/cache versions and recompute test/shard assignments against target PR head (rebuild ONLY in this isolated worktree on mismatch; no global env mutation or check weakening), use bounded bakery_renew_pull with sanitized progress before expiry if needed (immediately rotating fence), push a single fast-forward fix within paths (no new PR, no approval/train bypass), then call bakery_finish_pull(outcome="updated", newHead).',
       })
     }
   }

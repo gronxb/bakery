@@ -77,11 +77,13 @@ import { row } from './src/mobileData.ts'
 import {
   inheritedFailureSchema,
   inspections,
+  isWriteInspectionMode,
   MAX_PULL_RENEWALS,
   pullEvidenceMatches,
   pullEvidenceSnapshot,
   type InheritedFailureAttestation,
   type Inspection,
+  type InspectionMode,
   type PullEvidenceSnapshot,
 } from './inspection.ts'
 import {
@@ -494,7 +496,7 @@ type Args = {
   pull?: number
   ifApproved?: readonly number[]
   account?: string
-  mode?: 'cache' | 'live' | 'auto' | 'build_only' | 'inspect' | 'edit'
+  mode?: 'cache' | 'live' | 'auto' | 'build_only' | 'inspect' | 'edit' | 'replace_from_main'
   dispatchedAt?: number
   capability?: string
   number?: number
@@ -693,7 +695,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
   const canEditPull = !readOnly || directLanding
   const directAction =
     ['candidate_submit', 'submit'].includes(action) ||
-    (action === 'claim_pull' && args.mode === 'edit') ||
+    (action === 'claim_pull' && isWriteInspectionMode(args.mode)) ||
     (action === 'finish_pull' && args.outcome === 'updated')
   const policy = repoPolicy(repo)
   const localGhTrainAuthorized =
@@ -1330,7 +1332,10 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     }
   }
   if (action === 'gate') {
-    const result = await gate(get, repo, args.number, id ? repository(repo, id) : undefined, { policy })
+    const result = await gate(get, repo, args.number, id ? repository(repo, id) : undefined, {
+      policy,
+      canEditPull,
+    })
     const localConf = coordinator(repo, id)
     let inheritedFailure: InheritedFailureProjection | undefined
     if (localConf && result.head?.sha) {
@@ -3797,7 +3802,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
   if (action === 'claim_pull' || action === 'renew_pull' || action === 'finish_pull') {
     const ledger = inspections(db, repo)
     const { number, fence, outcome, evidence, owner, requestId, head, base, author, paths, newHead } = args
-    const pullMode = args.mode === 'edit' ? 'edit' : 'inspect'
+    const pullMode: InspectionMode =
+      args.mode === 'edit' || args.mode === 'replace_from_main' ? args.mode : 'inspect'
+    const isWritePullMode = isWriteInspectionMode(pullMode)
     if (action === 'finish_pull' && !args.stopped) throw Error('Confirm the worker has stopped.')
     if (releasingPull) {
       if (args.inheritedFailure !== undefined)
@@ -3811,7 +3818,8 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       const prior = ledger.peek(number)
       if (!prior || prior.outcome !== 'active' || prior.expires <= Date.now())
         throw Error('Stale PR reservation. Reconcile before renewing.')
-      if (prior.mode === 'edit' && readOnly && !directLanding)
+      const priorWrite = isWriteInspectionMode(prior.mode)
+      if (priorWrite && readOnly && !directLanding)
         throw Error('Read-only installation. Use reservations and planning only.')
       if (!fence || prior.fence !== fence)
         throw Error('Stale PR reservation fence. Reconcile before renewing.')
@@ -3824,11 +3832,11 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         throw Error('PR reservation renewal limit reached. Finish or release and reconcile.')
       if (prior.head !== head || prior.base !== base)
         throw Error('PR changed. Refresh before renewing.')
-      if (prior.mode !== 'edit' && paths?.length)
+      if (!priorWrite && paths?.length)
         throw Error('Read-only PR inspection renewal does not accept edit paths.')
-      const normalizedPaths = prior.mode === 'edit' ? normalizeEditPaths(paths) : undefined
+      const normalizedPaths = priorWrite ? normalizeEditPaths(paths) : undefined
       if (
-        prior.mode === 'edit' &&
+        priorWrite &&
         (!Array.isArray(prior.paths) ||
           prior.paths.length !== normalizedPaths!.length ||
           prior.paths.some((p, idx) => p !== normalizedPaths![idx]))
@@ -3839,7 +3847,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         throw Error('PR or account changed. Reconcile before continuing.')
       const [targetTip, repoInfo] = await Promise.all([
         branchTip(get, root, pr.base.ref),
-        prior.mode === 'edit' ? get(root) : Promise.resolve(null),
+        priorWrite ? get(root) : Promise.resolve(null),
       ])
       const prAfter = await get(root + '/pulls/' + number)
       if (
@@ -3854,7 +3862,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       const liveLabels = (prAfter.labels ?? pr.labels ?? []).map((l: { name?: string }) => String(l?.name ?? ''))
       if (isExcludedPull(liveLabels, policy))
         throw Error('Pull request is excluded from agent assignment by label.')
-      if (prior.mode === 'edit') {
+      if (priorWrite) {
         const headRepo = String(pr.head?.repo?.full_name ?? '').toLowerCase()
         const headRef = String(pr.head?.ref ?? '')
         const defaultBranch = String(repoInfo?.default_branch ?? policy.branch ?? 'main')
@@ -3907,7 +3915,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       )
       return {
         ...renewed,
-        readOnly: renewed.mode !== 'edit',
+        readOnly: !isWriteInspectionMode(renewed.mode),
         toolPreflight: buildPullToolPreflight(live.head, policy.toolCacheRules, {
           prBaseSha: pr.base.sha,
           targetSha: live.base,
@@ -3918,8 +3926,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       if (args.inheritedFailure !== undefined)
         throw Error('inheritedFailure attestation is only valid for blocked or inspected PR outcomes.')
       const prior = ledger.peek(number)
-      if (!prior || prior.mode !== 'edit')
+      if (!prior || !isWriteInspectionMode(prior.mode))
         throw Error('PR edit reservation required before recording an update.')
+      const isReplaceFromMain = prior.mode === 'replace_from_main'
       if (
         fence &&
         prior.fence === fence &&
@@ -3930,6 +3939,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         const { fence: _fence, request: _request, ...saved } = prior
         return {
           ...saved,
+          ...(isReplaceFromMain ? { rebasedFromBase: saved.base } : {}),
           baseMoved: Boolean(saved.updatedBase && saved.updatedBase !== saved.base),
           currentBase: saved.updatedBase ?? saved.base,
           next: 'reverify_updated_pull' as const,
@@ -3943,15 +3953,24 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         throw Error('Stale PR edit reservation. Reconcile before retrying.')
       const nextSha = newHead?.trim()
       if (!nextSha || !/^[0-9a-f]{40}$/i.test(nextSha) || nextSha === prior.head)
-        throw Error('Fresh fast-forward 40-character newHead SHA differing from reserved head is required.')
+        throw Error(
+          isReplaceFromMain
+            ? 'Fresh rebased 40-character newHead SHA differing from reserved head is required.'
+            : 'Fresh fast-forward 40-character newHead SHA differing from reserved head is required.',
+        )
       if (!evidence?.trim()) throw Error('Evidence is required when recording a PR update.')
       const pr = await get(root + '/pulls/' + number)
       if (pr.state !== 'open' || pr.number !== number || (await auth('status')).id !== id)
         throw Error('PR or account changed. Reconcile before continuing.')
+      const compareBaseSha = isReplaceFromMain ? prior.base : prior.head
       const [targetTip, cmp] = await Promise.all([
         branchTip(get, root, pr.base.ref),
-        get(root + '/compare/' + encodeURIComponent(prior.head) + '...' + encodeURIComponent(nextSha)),
+        get(root + '/compare/' + encodeURIComponent(compareBaseSha) + '...' + encodeURIComponent(nextSha)),
       ])
+      const baseOnTarget =
+        isReplaceFromMain && targetTip !== prior.base
+          ? await get(root + '/compare/' + encodeURIComponent(prior.base) + '...' + encodeURIComponent(targetTip))
+          : null
       const prAfter = await get(root + '/pulls/' + number)
       if (
         prAfter.state !== 'open' ||
@@ -3965,8 +3984,25 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         !(await designated(repo, get, coordinatorLabel()))
       )
         throw Error('PR changed externally or retargeted. Stop and release.')
-      if (cmp?.status !== 'ahead')
+      if (isReplaceFromMain) {
+        if (targetTip !== prior.base && baseOnTarget?.status !== 'ahead')
+          throw Error('Reserved target base is no longer an ancestor of ' + pr.base.ref + '. Stop and reconcile.')
+        if (cmp?.status !== 'ahead')
+          throw Error(
+            'PR replace_from_main update must be strictly based on reserved target base ' +
+              prior.base.slice(0, 7) +
+              ' (status=' +
+              String(cmp?.status ?? 'unknown') +
+              ').',
+          )
+        const prChangedFilesAfter = Number(prAfter.changed_files ?? pr.changed_files ?? 0)
+        if (!Number.isFinite(prChangedFilesAfter) || prChangedFilesAfter <= 0 || prChangedFilesAfter >= PR_EDIT_MAX_COMPARE_FILES)
+          throw Error('Rebased PR exceeds the ' + PR_EDIT_MAX_COMPARE_FILES + '-file verification limit or has no diff. Stop and reconcile.')
+        if (prAfter.mergeable === false || prAfter.mergeable_state === 'dirty')
+          throw Error('Rebased PR still has merge conflicts against ' + pr.base.ref + '. Resolve conflicts within reserved scope or release.')
+      } else if (cmp?.status !== 'ahead') {
         throw Error('PR update must be a strict fast-forward on the existing branch (status=' + String(cmp?.status ?? 'unknown') + ').')
+      }
       const cmpFiles: { filename?: unknown; previous_filename?: unknown }[] = Array.isArray(cmp?.files)
         ? cmp.files
         : []
@@ -4000,6 +4036,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       )
       return {
         ...finished,
+        ...(isReplaceFromMain ? { rebasedFromBase: prior.base } : {}),
         baseMoved: targetTip !== prior.base,
         currentBase: targetTip,
         editedFiles: [...new Set(editedFiles)],
@@ -4032,7 +4069,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       throw Error('PR or account changed. Reconcile before continuing.')
     const [targetTip, repoInfo] = await Promise.all([
       branchTip(get, root, pr.base.ref),
-      (action === 'claim_pull' && pullMode === 'edit') || cleanInherited ? get(root) : Promise.resolve(null),
+      (action === 'claim_pull' && isWritePullMode) || cleanInherited ? get(root) : Promise.resolve(null),
     ])
     const prAfter = await get(root + '/pulls/' + number)
     if (
@@ -4083,7 +4120,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       const liveLabels = (prAfter.labels ?? pr.labels ?? []).map((l: { name?: string }) => String(l?.name ?? ''))
       if (isExcludedPull(liveLabels, policy))
         throw Error('Pull request is excluded from agent assignment by label.')
-      if (pullMode === 'edit') {
+      if (isWritePullMode) {
         const normalizedPaths = normalizeEditPaths(paths)
         const headRepo = String(pr.head?.repo?.full_name ?? '').toLowerCase()
         const headRef = String(pr.head?.ref ?? '')
@@ -4116,7 +4153,16 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         if (foreignAssignee)
           throw Error('PR is assigned to another owner (' + foreignAssignee.login + '). Reconcile before editing.')
         const prChangedFiles = Number(prAfter.changed_files ?? pr.changed_files ?? 0)
-        if (Number.isFinite(prChangedFiles) && prChangedFiles >= PR_EDIT_MAX_COMPARE_FILES) {
+        if (!Number.isFinite(prChangedFiles) || (pullMode === 'replace_from_main' && prChangedFiles <= 0)) {
+          throw Error(
+            'PR #' +
+              number +
+              ' has no verifiable changed files (' +
+              prChangedFiles +
+              '). Refresh before reserving mode="replace_from_main".',
+          )
+        }
+        if (prChangedFiles >= PR_EDIT_MAX_COMPARE_FILES) {
           throw Error(
             'PR #' +
               number +
@@ -4124,11 +4170,10 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               prChangedFiles +
               ' files (>= ' +
               PR_EDIT_MAX_COMPARE_FILES +
-              ' finish_pull compare limit). Keep the limit intact and use a scoped replacement handoff based on current ' +
-              pr.base.ref +
-              ' (' +
-              targetTip.slice(0, 7) +
-              ') instead of edit_pull.',
+              ' finish_pull compare limit). Keep the limit intact and use a scoped replacement handoff (split into <' +
+              PR_EDIT_MAX_COMPARE_FILES +
+              '-file scoped PRs) instead of ' +
+              (pullMode === 'replace_from_main' ? 'replace_from_main.' : 'edit_pull.'),
           )
         }
         const prMergeableUnknown =
@@ -4140,7 +4185,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           throw Error(
             'PR #' +
               number +
-              ' mergeability is still computing on GitHub (unknown). Refresh via bakery_gate before reserving mode="edit".',
+              ' mergeability is still computing on GitHub (unknown). Refresh via bakery_gate before reserving mode="' +
+              pullMode +
+              '".',
           )
         }
         const prConflicting =
@@ -4148,6 +4195,128 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           pr.mergeable === false ||
           prAfter.mergeable_state === 'dirty' ||
           pr.mergeable_state === 'dirty'
+        if (pullMode === 'replace_from_main') {
+          if (pr.base.ref !== defaultBranch)
+            throw Error('PR replace_from_main only supports PRs targeting the default branch (' + defaultBranch + ').')
+          const behindCmp = await get(
+            root +
+              '/compare/' +
+              encodeURIComponent(pr.head.sha) +
+              '...' +
+              encodeURIComponent(targetTip) +
+              '?per_page=1',
+          )
+          const aheadBy = typeof behindCmp?.ahead_by === 'number' ? behindCmp.ahead_by : 0
+          const behindFiles: { filename?: unknown; previous_filename?: unknown }[] | null = Array.isArray(
+            behindCmp?.files,
+          )
+            ? behindCmp.files
+            : null
+          if (aheadBy <= 0) {
+            throw Error(
+              'PR #' +
+                number +
+                ' is already up to date with ' +
+                pr.base.ref +
+                '; use fast-forward mode="edit" instead of mode="replace_from_main".',
+            )
+          }
+          const hasOutsideBehindFile =
+            !behindFiles ||
+            behindFiles.length >= PR_EDIT_MAX_COMPARE_FILES ||
+            behindFiles.some((f) => {
+              if (typeof f?.filename !== 'string' || !f.filename.trim()) return true
+              if (!pathWithinScope(f.filename, normalizedPaths)) return true
+              if (f.previous_filename != null) {
+                if (typeof f.previous_filename !== 'string' || !f.previous_filename.trim()) return true
+                if (!pathWithinScope(f.previous_filename, normalizedPaths)) return true
+              }
+              return false
+            })
+          if (!prConflicting && !hasOutsideBehindFile) {
+            throw Error(
+              'PR #' +
+                number +
+                ' can be updated cleanly via fast-forward mode="edit"; reserve mode="edit" instead of mode="replace_from_main".',
+            )
+          }
+          // Verify all live PR files fit under PR_EDIT_MAX_COMPARE_FILES and are covered by reserved paths
+          // so mutual-exclusion locks cover the entire PR footprint before the worker begins rebasing.
+          const livePrFiles: string[] = []
+          let livePrFileEntries = 0
+          for (let page = 1; page <= 3; page++) {
+            const pageBatch = await get(root + '/pulls/' + number + '/files?per_page=100&page=' + page)
+            if (!Array.isArray(pageBatch))
+              throw Error('Unable to verify live PR file list for replace_from_main. Refresh and retry.')
+            livePrFileEntries += pageBatch.length
+            if (livePrFileEntries >= PR_EDIT_MAX_COMPARE_FILES)
+              throw Error('PR #' + number + ' file list reached or exceeded the ' + PR_EDIT_MAX_COMPARE_FILES + '-file limit.')
+            for (const f of pageBatch as { filename?: unknown; previous_filename?: unknown }[]) {
+              if (typeof f?.filename !== 'string' || !f.filename.trim())
+                throw Error('Unable to verify live PR file list for replace_from_main. Refresh and retry.')
+              livePrFiles.push(f.filename)
+              if (f.previous_filename != null) {
+                if (typeof f.previous_filename !== 'string' || !f.previous_filename.trim())
+                  throw Error('Unable to verify live PR file list for replace_from_main. Refresh and retry.')
+                livePrFiles.push(f.previous_filename)
+              }
+            }
+            if (pageBatch.length < 100) break
+          }
+          if (livePrFileEntries <= 0 || livePrFileEntries !== prChangedFiles)
+            throw Error('Incomplete live PR file list for replace_from_main (' + livePrFileEntries + '/' + prChangedFiles + '). Refresh and retry.')
+          const prFinal = await get(root + '/pulls/' + number)
+          if (
+            prFinal.state !== 'open' ||
+            prFinal.head.sha !== pr.head.sha ||
+            prFinal.base.ref !== pr.base.ref ||
+            prFinal.head.ref !== pr.head.ref ||
+            Number(prFinal.changed_files ?? 0) !== prChangedFiles ||
+            (await auth('status')).id !== id ||
+            !(await designated(repo, get, coordinatorLabel()))
+          )
+            throw Error('PR changed during replace_from_main verification. Refresh and retry.')
+          const uncoveredPrFiles = [...new Set(livePrFiles.filter((f) => !pathWithinScope(f, normalizedPaths)))]
+          if (uncoveredPrFiles.length) {
+            throw Error(
+              'PR replace_from_main paths must cover all existing PR #' +
+                number +
+                ' files so write locks and base-to-newHead verification remain complete. Missing: ' +
+                uncoveredPrFiles.slice(0, 8).join(', '),
+            )
+          }
+          const claimed = ledger.claim(
+            {
+              number,
+              head,
+              base,
+              owner,
+              requestId,
+              mode: 'replace_from_main',
+              headRef,
+              author: prAuthor,
+              paths: normalizedPaths,
+            },
+            live,
+          )
+          return {
+            ...claimed,
+            readOnly: false as const,
+            constraints: {
+              existingBranchOnly: headRef,
+              rebaseOntoBase: base,
+              forceWithLeaseExpectedHead: head,
+              fastForwardOnly: false as const,
+              noNewPullRequest: true as const,
+              allowedPaths: claimed.paths,
+              requiresReverificationOnNewHead: true as const,
+            },
+            toolPreflight: buildPullToolPreflight(head, policy.toolCacheRules, {
+              prBaseSha: pr.base.sha,
+              targetSha: base,
+            }),
+          }
+        }
         if (prConflicting) {
           const behindCmp = await get(
             root +
@@ -4179,7 +4348,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
                 pr.base.ref +
                 ' into this branch cannot complete scoped verification; use a current-' +
                 pr.base.ref +
-                ' replacement handoff instead of edit_pull.',
+                ' replacement handoff via mode="replace_from_main" instead of edit_pull.',
             )
           }
           const outsideTargetFiles: string[] = []
@@ -4188,9 +4357,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               throw Error(
                 'Unable to verify target-branch divergence files for conflicting PR #' +
                   number +
-                  '. Refresh or use a current-' +
-                  pr.base.ref +
-                  ' replacement handoff.',
+                  '. Refresh or reserve mode="replace_from_main".',
               )
             }
             for (const name of [f.filename, f.previous_filename]) {
@@ -4199,9 +4366,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
                 throw Error(
                   'Unable to verify target-branch divergence files for conflicting PR #' +
                     number +
-                    '. Refresh or use a current-' +
-                    pr.base.ref +
-                    ' replacement handoff.',
+                    '. Refresh or reserve mode="replace_from_main".',
                 )
               }
               if (!pathWithinScope(name, normalizedPaths)) {
@@ -4222,7 +4387,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
                 uniqueOutside.slice(0, 6).join(', ') +
                 '), which finish_pull(outcome="updated") will reject. Use a current-' +
                 pr.base.ref +
-                ' replacement handoff instead of edit_pull.',
+                ' replacement handoff via mode="replace_from_main" instead of edit_pull.',
             )
           }
         }
@@ -5310,6 +5475,9 @@ export function dashboard(
     const editMeta = {
       editPath: editAssessment.editPath as PullEditPath,
       editEligible,
+      ...(editAssessment.replaceFromMainEligible !== undefined
+        ? { replaceFromMainEligible: editAssessment.replaceFromMainEligible }
+        : {}),
       ...(editAssessment.reason ? { editInfeasibleReason: editAssessment.reason } : {}),
     }
     const handoff = roster?.work.find((w) => w.number === p.number)
@@ -5344,12 +5512,14 @@ export function dashboard(
       inspection.outcome === 'active'
         ? inspection.expires <= Date.now() ||
           p.head !== inspection.head ||
-          (inspection.mode !== 'edit' && p.base !== inspection.base) ||
+          (!isWriteInspectionMode(inspection.mode) && p.base !== inspection.base) ||
           (Boolean(inspection.target) && p.target !== inspection.target)
           ? 'Reconcile owner'
-          : inspection.mode === 'edit'
-            ? 'Editing PR'
-            : 'In review'
+          : inspection.mode === 'replace_from_main'
+            ? 'Rebasing PR'
+            : inspection.mode === 'edit'
+              ? 'Editing PR'
+              : 'In review'
         : inspection.outcome === 'blocked'
           ? 'Resolve blocker'
           : 'Check evidence'
@@ -5459,7 +5629,13 @@ export function dashboard(
   })
   const linked = pullLinks(delivery.pulls, rows)
   const activePullEditLocks = records
-    .filter((r) => r.outcome === 'active' && r.mode === 'edit' && Array.isArray(r.paths) && r.paths.length > 0)
+    .filter(
+      (r) =>
+        r.outcome === 'active' &&
+        isWriteInspectionMode(r.mode) &&
+        Array.isArray(r.paths) &&
+        r.paths.length > 0,
+    )
     .map((r) => ({ number: r.number, paths: r.paths! }))
   const blockedCandidateKeys = new Set<string>()
   const blockedCandidateRevisions = new Map<number, string>()
@@ -5900,7 +6076,7 @@ export function dashboard(
   for (const rec of records) {
     if (rec.outcome !== 'active') continue
     const livePull = pulls.find((p) => p.number === rec.number)
-    const isEdit = rec.mode === 'edit'
+    const isEdit = isWriteInspectionMode(rec.mode)
     const changed =
       !delivery.truncated &&
       (!livePull ||
@@ -7134,6 +7310,7 @@ export function dashboard(
   }
   if (!uncertain && replacementPullCandidates.length) {
     const stalePr = replacementPullCandidates[0]
+    const staleReplaceable = Boolean((stalePr as { replaceFromMainEligible?: boolean }).replaceFromMainEligible)
     nextPermittedActions.push({
       action: 'plan_replacement_from_main',
       reason:
@@ -7141,14 +7318,41 @@ export function dashboard(
           'PR #' +
             stalePr.number +
             ' cannot complete fast-forward edit_pull within the 300-file finish_pull verification cap.') +
-        ' Route valid scoped changes via a fresh current-' +
-        delivery.branch +
-        ' handoff and supersede PR #' +
-        stalePr.number +
-        ' after independent review (do not claim mode="edit").',
+        (staleReplaceable
+          ? ' Plan scoped rebase/replay onto current ' +
+            delivery.branch +
+            ' preserving PR #' +
+            stalePr.number +
+            ' via mode="replace_from_main" (do not claim mode="edit").'
+          : ' Route valid scoped changes via a fresh current-' +
+            delivery.branch +
+            ' handoff and supersede PR #' +
+            stalePr.number +
+            ' after independent review (do not claim mode="edit").'),
       readOnly: true,
       ref: 'PR #' + stalePr.number,
     })
+    const executableReplacePr =
+      !haltedByOrchestrator && canEditPull && !mainBlocksWrites && authority === 'local-coordinator-only'
+        ? replacementPullCandidates.find((p) => Boolean((p as { replaceFromMainEligible?: boolean }).replaceFromMainEligible))
+        : undefined
+    if (executableReplacePr) {
+      nextPermittedActions.push({
+        action: 'replace_pull_from_main',
+        reason:
+          'Reserve scoped rebase/replay onto current ' +
+          delivery.branch +
+          ' preserving existing PR #' +
+          executableReplacePr.number +
+          ' (' +
+          executableReplacePr.source +
+          ', author ' +
+          executableReplacePr.author +
+          ') via bakery_claim_pull(mode="replace_from_main", author, paths covering all PR files), push with --force-with-lease, then verify via bakery_finish_pull(outcome="updated", newHead).',
+        readOnly: false,
+        ref: 'PR #' + executableReplacePr.number,
+      })
+    }
   }
   if (!haltedByOrchestrator && !uncertain && (main === 'passed' || main === 'pending') && ready.length && authority === 'local-coordinator-only') {
     nextPermittedActions.push({

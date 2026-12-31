@@ -253,6 +253,24 @@ export async function api(_, path: string, query = '') {
     if (path.startsWith('repos/' + repo + '/pulls/') && path.includes('/reviews')) {
       return state.reviews ?? []
     }
+    if (path.startsWith('repos/' + repo + '/pulls/') && path.includes('/files')) {
+      const m = path.match(/\/pulls\/(\d+)\/files/)
+      const num = m ? Number(m[1]) : NaN
+      if (state.mutateHeadAfterFiles && state.pulls?.[num]) {
+        state.pulls[num] = {
+          ...state.pulls[num],
+          head: { ...state.pulls[num].head, sha: state.mutateHeadAfterFiles },
+        }
+        writeFileSync(pullEditPath, JSON.stringify(state))
+      }
+      if (state.pullFiles?.[num]) {
+        const pageM = path.match(/[?&]page=(\d+)/)
+        const page = pageM ? Number(pageM[1]) : 1
+        const all = state.pullFiles[num]
+        return all.slice((page - 1) * 100, page * 100)
+      }
+      return []
+    }
     if (path.startsWith('repos/' + repo + '/pulls/')) {
       const num = Number(path.split('/').pop())
       if (state.pulls?.[num]) return state.pulls[num]
