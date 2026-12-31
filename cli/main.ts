@@ -414,18 +414,48 @@ if (args.action === 'worker') {
       const { candidates } = await import('../candidates.ts')
       console.log(JSON.stringify(candidates(db, repoSlug).operatorWithdraw(args.candidate), null, 2))
     } else if (args.action === 'fleet_metrics') {
-      const { summarizeTelemetry } = await import('../telemetry.ts')
+      const { collectGithubPushCiTelemetry, summarizeTelemetry, unavailableGithubPushCi } = await import('../telemetry.ts')
       const { runtimeStatus } = await import('../runtime.ts')
       const { repoPolicy } = await import('../repoPolicy.ts')
       const policy = repoPolicy(repoSlug)
+      const localSummary = summarizeTelemetry(db, repoSlug, {
+        sinceHours: args.hours,
+        limit: args.limit,
+        gates: policy.gates,
+      })
+      let githubPushCi =
+        process.env.BAKERY_OFFLINE === '1'
+          ? unavailableGithubPushCi(args.hours, 'offline', policy.branch)
+          : unavailableGithubPushCi(args.hours, 'unauthenticated', policy.branch)
+      if (process.env.BAKERY_OFFLINE !== '1') {
+        let closeAuthFn: (() => void) | null = null
+        try {
+          const { api, auth, closeAuth } = await import('../auth.ts')
+          closeAuthFn = closeAuth
+          const status = await auth('status', repoSlug)
+          if (status?.id) {
+            const root = 'repos/' + repoSlug
+            githubPushCi = await collectGithubPushCiTelemetry({
+              get: (path: string) => api(status.id, path),
+              root,
+              repo: repoSlug,
+              branch: policy.branch,
+              windowHours: args.hours,
+              db,
+              requiredWorkflows: policy.requiredMainWorkflows,
+            })
+          }
+        } catch {
+          githubPushCi = unavailableGithubPushCi(args.hours, 'github_unavailable', policy.branch)
+        } finally {
+          closeAuthFn?.()
+        }
+      }
       console.log(
         JSON.stringify(
           {
-            ...summarizeTelemetry(db, repoSlug, {
-              sinceHours: args.hours,
-              limit: args.limit,
-              gates: policy.gates,
-            }),
+            ...localSummary,
+            githubPushCi,
             runtime: runtimeStatus(),
           },
           null,

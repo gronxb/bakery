@@ -142,7 +142,7 @@ const waitSeconds = z.number().int().min(0).max(25).optional()
 tool('candidate_status', 'Inspect direct batches, submissions, missing exact-commit checks and throughput metrics.', { repo }, true)
 tool(
   'metrics',
-  'Read real-world coordination telemetry (stage latencies p50/p95, gate durations, CI hold time, superseding waste by cause, top bottlenecks). Attach to retrospectives.',
+  'Read real-world coordination telemetry (stage latencies p50/p95, local gate durations, local CI hold time, superseding waste, top local bottlenecks, plus strictly separated read-only GitHub Actions push CI created->started->completed latencies and per-job/step critical path diagnostics). Attach to retrospectives.',
   {
     repo,
     hours: z.number().int().min(0).max(720).optional(),

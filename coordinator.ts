@@ -1372,13 +1372,30 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
   }
   if (action === 'metrics') {
     if (!configured) throw Error('Connect to the designated coordinator.')
-    const { summarizeTelemetry } = await import('./telemetry.ts')
+    const { collectGithubPushCiTelemetry, summarizeTelemetry, unavailableGithubPushCi } = await import('./telemetry.ts')
+    const sinceHours = args.hours ?? 24
+    const localSummary = summarizeTelemetry(db, repo, {
+      sinceHours,
+      limit: args.limit ?? 20,
+      gates: policy.gates,
+    })
+    const githubPushCi =
+      process.env.BAKERY_OFFLINE === '1'
+        ? unavailableGithubPushCi(sinceHours, 'offline', policy.branch)
+        : id
+          ? await collectGithubPushCiTelemetry({
+              get,
+              root,
+              repo,
+              branch: policy.branch,
+              windowHours: sinceHours,
+              db,
+              requiredWorkflows: policy.requiredMainWorkflows,
+            })
+          : unavailableGithubPushCi(sinceHours, 'unauthenticated', policy.branch)
     return {
-      ...summarizeTelemetry(db, repo, {
-        sinceHours: args.hours ?? 24,
-        limit: args.limit ?? 20,
-        gates: policy.gates,
-      }),
+      ...localSummary,
+      githubPushCi,
       runtime: runtimeStatus(),
     }
   }

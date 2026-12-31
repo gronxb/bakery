@@ -1294,3 +1294,936 @@ export function readLocalOrchestratorConsumerHeartbeat(
     }
   }
 }
+
+export type GithubWorkflowRunInput = {
+  id: number
+  name?: string | null
+  path?: string | null
+  head_sha?: string | null
+  status?: string | null
+  conclusion?: string | null
+  run_attempt?: number | null
+  created_at?: string | null
+  run_started_at?: string | null
+  updated_at?: string | null
+  html_url?: string | null
+}
+
+export type GithubJobStepInput = {
+  name?: string | null
+  number?: number | null
+  status?: string | null
+  conclusion?: string | null
+  started_at?: string | null
+  completed_at?: string | null
+}
+
+export type GithubWorkflowJobInput = {
+  id: number
+  name?: string | null
+  status?: string | null
+  conclusion?: string | null
+  created_at?: string | null
+  started_at?: string | null
+  completed_at?: string | null
+  steps?: readonly GithubJobStepInput[] | null
+}
+
+export type GithubPushStepTiming = {
+  name: string
+  number: number
+  status: string
+  conclusion: string | null
+  durationMs: number
+  inProgress: boolean
+}
+
+export type GithubPushCriticalJob = {
+  jobId: number
+  jobName: string
+  status: string
+  conclusion: string | null
+  inProgress: boolean
+  queueWaitMs: number
+  executionMs: number
+  totalMs: number
+  runCreatedToJobEndMs: number
+  slowestStep?: GithubPushStepTiming
+  topSteps: GithubPushStepTiming[]
+}
+
+export type GithubPushWorkflowRunSummary = {
+  runId: number
+  workflow: string
+  workflowPath: string | null
+  required: boolean
+  status: string
+  conclusion: string | null
+  inProgress: boolean
+  runAttempt: number
+  createdAt: number
+  startedAt: number | null
+  completedAt: number | null
+  queueWaitMs: number
+  executionMs: number
+  totalMs: number
+  jobsCount: number | null
+  criticalJob?: GithubPushCriticalJob
+  url?: string
+}
+
+export type GithubPushShaSummary = {
+  sha: string
+  issues: number[]
+  runCount: number
+  inProgressRuns: number
+  completedRuns: number
+  failedOrCancelledRuns: number
+  firstCreatedAt: number
+  lastEndedAt: number
+  shaWallClockMs: number
+  maxQueueWaitMs: number
+  maxExecutionMs: number
+  maxTotalMs: number
+  criticalWorkflow?: {
+    runId: number
+    workflow: string
+    workflowPath: string | null
+    status: string
+    conclusion: string | null
+    inProgress: boolean
+    queueWaitMs: number
+    executionMs: number
+    totalMs: number
+    criticalJob?: GithubPushCriticalJob
+  }
+  workflows: GithubPushWorkflowRunSummary[]
+}
+
+export type GithubPushWorkflowAggregate = {
+  workflow: string
+  workflowPath: string | null
+  required: boolean
+  count: number
+  inProgress: number
+  completed: number
+  failedOrCancelled: number
+  queueWaitMs: PercentileStats
+  executionMs: PercentileStats
+  totalMs: PercentileStats
+  criticalJobQueueWaitMs?: PercentileStats
+  criticalJobExecutionMs?: PercentileStats
+  slowestJobName?: string
+  slowestJobMaxMs?: number
+  slowestStepName?: string
+  slowestStepMaxMs?: number
+}
+
+export type GithubPushSlowJobSummary = {
+  workflow: string
+  jobName: string
+  count: number
+  inProgressCount: number
+  queueWaitMs: PercentileStats
+  executionMs: PercentileStats
+  totalMs: PercentileStats
+}
+
+export type GithubPushSlowStepSummary = {
+  workflow: string
+  jobName: string
+  stepName: string
+  count: number
+  inProgressCount: number
+  durationMs: PercentileStats
+}
+
+export type GithubPushCiTelemetry = {
+  observable: boolean
+  reason?: 'unauthenticated' | 'offline' | 'rate_limited' | 'github_unavailable' | 'no_target_branch'
+  branch?: string
+  windowHours: number
+  truncated?: boolean
+  jobsPartial?: boolean
+  separationNote: string
+  summary: {
+    shasObserved: number
+    runsObserved: number
+    inProgressRuns: number
+    completedRuns: number
+    failedOrCancelledRuns: number
+    jobsInspected: number
+    shaWallClockMs: PercentileStats
+    runQueueWaitMs: PercentileStats
+    runExecutionMs: PercentileStats
+    runTotalMs: PercentileStats
+    criticalJobQueueWaitMs: PercentileStats
+    criticalJobExecutionMs: PercentileStats
+    criticalJobTotalMs: PercentileStats
+  }
+  byWorkflow: Record<string, GithubPushWorkflowAggregate>
+  bySha: GithubPushShaSummary[]
+  topSlowJobs: GithubPushSlowJobSummary[]
+  topSlowSteps: GithubPushSlowStepSummary[]
+  bottlenecks: string[]
+}
+
+const PUSH_CI_SEPARATION_NOTE =
+  'Strictly separated from local fleet gate durations (latenciesMs.gateDurationByGate) and local single-writer holds (holds); read-only GitHub Actions push telemetry.'
+
+const EMPTY_PERCENTILES: PercentileStats = { count: 0, p50: 0, p95: 0, max: 0, total: 0 }
+
+export function unavailableGithubPushCi(
+  windowHours: number,
+  reason: NonNullable<GithubPushCiTelemetry['reason']>,
+  branch?: string,
+): GithubPushCiTelemetry {
+  return {
+    observable: false,
+    reason,
+    ...(branch ? { branch } : {}),
+    windowHours,
+    separationNote: PUSH_CI_SEPARATION_NOTE,
+    summary: {
+      shasObserved: 0,
+      runsObserved: 0,
+      inProgressRuns: 0,
+      completedRuns: 0,
+      failedOrCancelledRuns: 0,
+      jobsInspected: 0,
+      shaWallClockMs: { ...EMPTY_PERCENTILES },
+      runQueueWaitMs: { ...EMPTY_PERCENTILES },
+      runExecutionMs: { ...EMPTY_PERCENTILES },
+      runTotalMs: { ...EMPTY_PERCENTILES },
+      criticalJobQueueWaitMs: { ...EMPTY_PERCENTILES },
+      criticalJobExecutionMs: { ...EMPTY_PERCENTILES },
+      criticalJobTotalMs: { ...EMPTY_PERCENTILES },
+    },
+    byWorkflow: {},
+    bySha: [],
+    topSlowJobs: [],
+    topSlowSteps: [],
+    bottlenecks: [],
+  }
+}
+
+function parseIsoMs(raw: string | null | undefined): number | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const ms = Date.parse(raw)
+  return Number.isFinite(ms) ? ms : null
+}
+
+function sanitizeTelemetryName(raw: string | null | undefined, fallback: string, maxLen = 120): string {
+  const clean = (raw ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+  return clean || fallback
+}
+
+function normalizeWorkflowPathKey(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const clean = raw
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/|\/)+/, '')
+  return clean || null
+}
+
+function sanitizeGithubUrl(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  return /^https:\/\/github\.com\/[a-z0-9._-]+\/[a-z0-9._-]+\/actions\/runs\/\d+$/i.test(trimmed)
+    ? trimmed
+    : undefined
+}
+
+const QUEUED_RUN_STATUSES = new Set(['queued', 'waiting', 'requested', 'pending'])
+const FAILED_OR_CANCELLED_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure'])
+
+// Pure deterministic aggregator for per-SHA GitHub push workflow latency (created -> started -> completed/now)
+// and per-job / per-step critical path diagnostics. Completely repo-agnostic and strictly separated from
+// local fleet gate metrics and writer holds.
+export function summarizeGithubPushCi(input: {
+  branch: string
+  windowHours: number
+  now?: number
+  runs: readonly GithubWorkflowRunInput[]
+  jobsByRunId?: ReadonlyMap<number, readonly GithubWorkflowJobInput[]>
+  requiredWorkflows?: readonly string[]
+  issuesBySha?: ReadonlyMap<string, readonly number[]>
+  truncated?: boolean
+  jobsPartial?: boolean
+}): GithubPushCiTelemetry {
+  const now = input.now ?? Date.now()
+  const requiredSet = new Set(
+    (input.requiredWorkflows ?? [])
+      .map((w) => normalizeWorkflowPathKey(w)?.toLowerCase())
+      .filter((w): w is string => Boolean(w)),
+  )
+
+  const runQueueWaits: number[] = []
+  const runExecutions: number[] = []
+  const runTotals: number[] = []
+  const critJobQueueWaits: number[] = []
+  const critJobExecutions: number[] = []
+  const critJobTotals: number[] = []
+  let jobsInspected = 0
+
+  type JobAgg = {
+    workflow: string
+    jobName: string
+    queueWaits: number[]
+    executions: number[]
+    totals: number[]
+    inProgressCount: number
+  }
+  type StepAgg = {
+    workflow: string
+    jobName: string
+    stepName: string
+    durations: number[]
+    inProgressCount: number
+  }
+  const jobAggs = new Map<string, JobAgg>()
+  const stepAggs = new Map<string, StepAgg>()
+
+  type WorkflowBucket = {
+    workflow: string
+    workflowPath: string | null
+    required: boolean
+    count: number
+    inProgress: number
+    completed: number
+    failedOrCancelled: number
+    queueWaits: number[]
+    executions: number[]
+    totals: number[]
+    critJobQueueWaits: number[]
+    critJobExecutions: number[]
+    slowestJobName?: string
+    slowestJobMaxMs: number
+    slowestStepName?: string
+    slowestStepMaxMs: number
+  }
+  const workflowBuckets = new Map<string, WorkflowBucket>()
+  const shaGroups = new Map<string, GithubPushWorkflowRunSummary[]>()
+
+  let inProgressRuns = 0
+  let completedRuns = 0
+  let failedOrCancelledRuns = 0
+
+  for (const run of input.runs) {
+    if (!Number.isSafeInteger(run.id) || run.id <= 0) continue
+    const sha = typeof run.head_sha === 'string' ? run.head_sha.trim().toLowerCase() : ''
+    if (!/^[a-f0-9]{40}$/.test(sha)) continue
+    const createdAt = parseIsoMs(run.created_at)
+    if (createdAt === null) continue
+
+    const status = sanitizeTelemetryName(run.status, 'unknown', 32).toLowerCase()
+    const conclusion = run.conclusion ? sanitizeTelemetryName(run.conclusion, '', 32).toLowerCase() || null : null
+    const inProgress = status !== 'completed'
+    const isQueuedOnly = QUEUED_RUN_STATUSES.has(status)
+    const runAttempt =
+      typeof run.run_attempt === 'number' && Number.isInteger(run.run_attempt) && run.run_attempt > 0
+        ? run.run_attempt
+        : 1
+    const workflowPath = normalizeWorkflowPathKey(run.path)
+    const workflow = sanitizeTelemetryName(run.name, workflowPath ?? `workflow-${run.id}`)
+    const required = Boolean(
+      (workflowPath && requiredSet.has(workflowPath.toLowerCase())) ||
+        requiredSet.has(workflow.toLowerCase()),
+    )
+
+    const rawJobs = input.jobsByRunId?.get(run.id)
+    const parsedRunStart = isQueuedOnly ? null : parseIsoMs(run.run_started_at)
+    let minJobCreatedMs: number | null = null
+    if (rawJobs) {
+      for (const job of rawJobs) {
+        const jc = parseIsoMs(job.created_at)
+        if (jc !== null && (minJobCreatedMs === null || jc < minJobCreatedMs)) minJobCreatedMs = jc
+      }
+    }
+    // For re-runs (`run_attempt > 1`), GitHub keeps `run.created_at` pinned to attempt 1 while jobs
+    // reflect the latest attempt (`filter=latest`). Anchor attempt timing to the latest attempt's
+    // earliest job creation (or `run_started_at`) so inter-attempt idle delay never fabricates runner queue wait.
+    const effectiveCreatedAt =
+      runAttempt > 1 ? (minJobCreatedMs ?? parsedRunStart ?? createdAt) : createdAt
+    let criticalJob: GithubPushCriticalJob | undefined
+    let maxCompletedJobEndMs: number | null = null
+    let allJobsCompleted = false
+
+    if (rawJobs) {
+      jobsInspected += rawJobs.length
+      allJobsCompleted = rawJobs.length > 0 && rawJobs.every((j) => (j.status ?? '').toLowerCase() === 'completed')
+      const evaluatedJobs: GithubPushCriticalJob[] = []
+      for (const job of rawJobs) {
+        if (!Number.isSafeInteger(job.id) || job.id <= 0) continue
+        const jobStatus = sanitizeTelemetryName(job.status, 'unknown', 32).toLowerCase()
+        const jobConclusion = job.conclusion ? sanitizeTelemetryName(job.conclusion, '', 32).toLowerCase() || null : null
+        const jobInProgress = jobStatus !== 'completed'
+        const jobQueuedOnly = QUEUED_RUN_STATUSES.has(jobStatus)
+        const jobName = sanitizeTelemetryName(job.name, `job-${job.id}`)
+        const jobCreatedMs = parseIsoMs(job.created_at) ?? effectiveCreatedAt
+        const jobStartedMs = jobQueuedOnly ? null : parseIsoMs(job.started_at)
+        const jobCompletedMs = !jobInProgress ? parseIsoMs(job.completed_at) : null
+        if (jobCompletedMs !== null && (maxCompletedJobEndMs === null || jobCompletedMs > maxCompletedJobEndMs)) {
+          maxCompletedJobEndMs = jobCompletedMs
+        }
+        const jobEffectiveEndMs = jobCompletedMs ?? now
+        const skippedWithoutStart = jobStartedMs === null && jobConclusion === 'skipped'
+        const jobQueueWaitMs = skippedWithoutStart
+          ? 0
+          : jobStartedMs !== null
+            ? Math.max(0, jobStartedMs - jobCreatedMs)
+            : Math.max(0, jobEffectiveEndMs - jobCreatedMs)
+        const jobExecutionMs =
+          jobStartedMs !== null ? Math.max(0, jobEffectiveEndMs - jobStartedMs) : 0
+        const jobTotalMs = skippedWithoutStart ? 0 : Math.max(0, jobEffectiveEndMs - jobCreatedMs)
+        const runCreatedToJobEndMs = skippedWithoutStart ? 0 : Math.max(0, jobEffectiveEndMs - effectiveCreatedAt)
+
+        const jKey = `${workflow}::${jobName}`
+        let jAgg = jobAggs.get(jKey)
+        if (!jAgg) {
+          jAgg = { workflow, jobName, queueWaits: [], executions: [], totals: [], inProgressCount: 0 }
+          jobAggs.set(jKey, jAgg)
+        }
+        jAgg.queueWaits.push(jobQueueWaitMs)
+        jAgg.executions.push(jobExecutionMs)
+        jAgg.totals.push(jobTotalMs)
+        if (jobInProgress) jAgg.inProgressCount++
+
+        const stepTimings: GithubPushStepTiming[] = []
+        for (const step of job.steps ?? []) {
+          const stepStartMs = parseIsoMs(step.started_at)
+          if (stepStartMs === null) continue
+          const stepStatus = sanitizeTelemetryName(step.status, 'unknown', 32).toLowerCase()
+          const stepConclusion = step.conclusion
+            ? sanitizeTelemetryName(step.conclusion, '', 32).toLowerCase() || null
+            : null
+          const stepInProgress = stepStatus !== 'completed'
+          const stepEndMs = !stepInProgress
+            ? parseIsoMs(step.completed_at) ?? jobCompletedMs ?? stepStartMs
+            : stepStatus === 'in_progress'
+              ? now
+              : null
+          if (stepEndMs === null) continue
+          const durationMs = Math.max(0, stepEndMs - stepStartMs)
+          const stepName = sanitizeTelemetryName(step.name, `step-${step.number ?? 0}`)
+          const stepNum =
+            typeof step.number === 'number' && Number.isInteger(step.number) && step.number >= 0
+              ? step.number
+              : 0
+          stepTimings.push({
+            name: stepName,
+            number: stepNum,
+            status: stepStatus,
+            conclusion: stepConclusion,
+            durationMs,
+            inProgress: stepInProgress,
+          })
+          const sKey = `${workflow}::${jobName}::${stepName}`
+          let sAgg = stepAggs.get(sKey)
+          if (!sAgg) {
+            sAgg = { workflow, jobName, stepName, durations: [], inProgressCount: 0 }
+            stepAggs.set(sKey, sAgg)
+          }
+          sAgg.durations.push(durationMs)
+          if (stepInProgress) sAgg.inProgressCount++
+        }
+        stepTimings.sort((a, b) => b.durationMs - a.durationMs || a.number - b.number)
+
+        evaluatedJobs.push({
+          jobId: job.id,
+          jobName,
+          status: jobStatus,
+          conclusion: jobConclusion,
+          inProgress: jobInProgress,
+          queueWaitMs: Math.round(jobQueueWaitMs),
+          executionMs: Math.round(jobExecutionMs),
+          totalMs: Math.round(jobTotalMs),
+          runCreatedToJobEndMs: Math.round(runCreatedToJobEndMs),
+          ...(stepTimings[0] ? { slowestStep: stepTimings[0] } : {}),
+          topSteps: stepTimings.slice(0, 3),
+        })
+      }
+
+      if (evaluatedJobs.length) {
+        evaluatedJobs.sort(
+          (a, b) =>
+            b.runCreatedToJobEndMs - a.runCreatedToJobEndMs ||
+            b.totalMs - a.totalMs ||
+            b.executionMs - a.executionMs ||
+            a.jobName.localeCompare(b.jobName),
+        )
+        criticalJob = evaluatedJobs[0]
+        critJobQueueWaits.push(criticalJob.queueWaitMs)
+        critJobExecutions.push(criticalJob.executionMs)
+        critJobTotals.push(criticalJob.totalMs)
+      }
+    }
+
+    const completedAt = !inProgress
+      ? (allJobsCompleted && maxCompletedJobEndMs !== null ? maxCompletedJobEndMs : parseIsoMs(run.updated_at)) ?? now
+      : null
+    const effectiveEndMs = completedAt ?? now
+    const runSkippedWithoutStart = parsedRunStart === null && conclusion === 'skipped'
+    const queueWaitMs = runSkippedWithoutStart
+      ? 0
+      : parsedRunStart !== null
+        ? Math.max(0, parsedRunStart - effectiveCreatedAt)
+        : Math.max(0, effectiveEndMs - effectiveCreatedAt)
+    const executionMs = parsedRunStart !== null ? Math.max(0, effectiveEndMs - parsedRunStart) : 0
+    const totalMs = runSkippedWithoutStart ? 0 : Math.max(0, effectiveEndMs - effectiveCreatedAt)
+
+    runQueueWaits.push(queueWaitMs)
+    runExecutions.push(executionMs)
+    runTotals.push(totalMs)
+    if (inProgress) inProgressRuns++
+    else completedRuns++
+    const failedOrCancelled = Boolean(conclusion && FAILED_OR_CANCELLED_CONCLUSIONS.has(conclusion))
+    if (failedOrCancelled) failedOrCancelledRuns++
+
+    const url = sanitizeGithubUrl(run.html_url)
+    const summaryRow: GithubPushWorkflowRunSummary = {
+      runId: run.id,
+      workflow,
+      workflowPath,
+      required,
+      status,
+      conclusion,
+      inProgress,
+      runAttempt,
+      createdAt: effectiveCreatedAt,
+      startedAt: parsedRunStart,
+      completedAt,
+      queueWaitMs: Math.round(queueWaitMs),
+      executionMs: Math.round(executionMs),
+      totalMs: Math.round(totalMs),
+      jobsCount: rawJobs ? rawJobs.length : null,
+      ...(criticalJob ? { criticalJob } : {}),
+      ...(url ? { url } : {}),
+    }
+
+    const shaList = shaGroups.get(sha) ?? []
+    shaList.push(summaryRow)
+    shaGroups.set(sha, shaList)
+
+    const wfKey = workflowPath ?? workflow
+    let bucket = workflowBuckets.get(wfKey)
+    if (!bucket) {
+      bucket = {
+        workflow,
+        workflowPath,
+        required,
+        count: 0,
+        inProgress: 0,
+        completed: 0,
+        failedOrCancelled: 0,
+        queueWaits: [],
+        executions: [],
+        totals: [],
+        critJobQueueWaits: [],
+        critJobExecutions: [],
+        slowestJobMaxMs: -1,
+        slowestStepMaxMs: -1,
+      }
+      workflowBuckets.set(wfKey, bucket)
+    }
+    bucket.count++
+    if (inProgress) bucket.inProgress++
+    else bucket.completed++
+    if (failedOrCancelled) bucket.failedOrCancelled++
+    bucket.queueWaits.push(queueWaitMs)
+    bucket.executions.push(executionMs)
+    bucket.totals.push(totalMs)
+    if (criticalJob) {
+      bucket.critJobQueueWaits.push(criticalJob.queueWaitMs)
+      bucket.critJobExecutions.push(criticalJob.executionMs)
+      if (criticalJob.totalMs > bucket.slowestJobMaxMs) {
+        bucket.slowestJobMaxMs = criticalJob.totalMs
+        bucket.slowestJobName = criticalJob.jobName
+      }
+      if (criticalJob.slowestStep && criticalJob.slowestStep.durationMs > bucket.slowestStepMaxMs) {
+        bucket.slowestStepMaxMs = criticalJob.slowestStep.durationMs
+        bucket.slowestStepName = criticalJob.slowestStep.name
+      }
+    }
+  }
+
+  const shaWallClocks: number[] = []
+  const bySha: GithubPushShaSummary[] = []
+  for (const [sha, wfRuns] of shaGroups.entries()) {
+    wfRuns.sort((a, b) => b.totalMs - a.totalMs || a.workflow.localeCompare(b.workflow))
+    const firstCreatedAt = Math.min(...wfRuns.map((r) => r.createdAt))
+    const hasInProgress = wfRuns.some((r) => r.inProgress)
+    const lastEndedAt = hasInProgress
+      ? now
+      : Math.max(...wfRuns.map((r) => r.completedAt ?? r.createdAt))
+    const shaWallClockMs = Math.max(0, lastEndedAt - firstCreatedAt)
+    shaWallClocks.push(shaWallClockMs)
+    const critWf = wfRuns[0]
+    const linkedIssues = [...new Set(input.issuesBySha?.get(sha) ?? [])].sort((a, b) => a - b)
+    bySha.push({
+      sha,
+      issues: linkedIssues,
+      runCount: wfRuns.length,
+      inProgressRuns: wfRuns.filter((r) => r.inProgress).length,
+      completedRuns: wfRuns.filter((r) => !r.inProgress).length,
+      failedOrCancelledRuns: wfRuns.filter((r) => r.conclusion && FAILED_OR_CANCELLED_CONCLUSIONS.has(r.conclusion)).length,
+      firstCreatedAt,
+      lastEndedAt,
+      shaWallClockMs: Math.round(shaWallClockMs),
+      maxQueueWaitMs: Math.max(...wfRuns.map((r) => Math.max(r.queueWaitMs, r.criticalJob?.queueWaitMs ?? 0))),
+      maxExecutionMs: Math.max(...wfRuns.map((r) => Math.max(r.executionMs, r.criticalJob?.executionMs ?? 0))),
+      maxTotalMs: Math.max(...wfRuns.map((r) => r.totalMs)),
+      ...(critWf
+        ? {
+            criticalWorkflow: {
+              runId: critWf.runId,
+              workflow: critWf.workflow,
+              workflowPath: critWf.workflowPath,
+              status: critWf.status,
+              conclusion: critWf.conclusion,
+              inProgress: critWf.inProgress,
+              queueWaitMs: critWf.queueWaitMs,
+              executionMs: critWf.executionMs,
+              totalMs: critWf.totalMs,
+              ...(critWf.criticalJob ? { criticalJob: critWf.criticalJob } : {}),
+            },
+          }
+        : {}),
+      workflows: wfRuns,
+    })
+  }
+  bySha.sort((a, b) => b.firstCreatedAt - a.firstCreatedAt || a.sha.localeCompare(b.sha))
+
+  const byWorkflow: Record<string, GithubPushWorkflowAggregate> = {}
+  const rankedFindings: { score: number; text: string }[] = []
+  for (const [key, b] of [...workflowBuckets.entries()].sort(
+    (a, c) => percentiles(c[1].totals).p95 - percentiles(a[1].totals).p95 || a[0].localeCompare(c[0]),
+  )) {
+    const qStats = percentiles(b.queueWaits)
+    const eStats = percentiles(b.executions)
+    const tStats = percentiles(b.totals)
+    const cjQ = b.critJobQueueWaits.length ? percentiles(b.critJobQueueWaits) : undefined
+    const cjE = b.critJobExecutions.length ? percentiles(b.critJobExecutions) : undefined
+    byWorkflow[key] = {
+      workflow: b.workflow,
+      workflowPath: b.workflowPath,
+      required: b.required,
+      count: b.count,
+      inProgress: b.inProgress,
+      completed: b.completed,
+      failedOrCancelled: b.failedOrCancelled,
+      queueWaitMs: qStats,
+      executionMs: eStats,
+      totalMs: tStats,
+      ...(cjQ ? { criticalJobQueueWaitMs: cjQ } : {}),
+      ...(cjE ? { criticalJobExecutionMs: cjE } : {}),
+      ...(b.slowestJobName ? { slowestJobName: b.slowestJobName, slowestJobMaxMs: Math.round(b.slowestJobMaxMs) } : {}),
+      ...(b.slowestStepName ? { slowestStepName: b.slowestStepName, slowestStepMaxMs: Math.round(b.slowestStepMaxMs) } : {}),
+    }
+    if (tStats.count > 0 && tStats.p95 > 0) {
+      const breakdown =
+        cjQ && cjE
+          ? `job queue p95 ${formatDuration(cjQ.p95)}, job exec p95 ${formatDuration(cjE.p95)}`
+          : `queue p95 ${formatDuration(qStats.p95)}, exec p95 ${formatDuration(eStats.p95)}`
+      rankedFindings.push({
+        score: tStats.p95 + (b.inProgress > 0 ? 60_000 : 0),
+        text:
+          `GitHub push CI ${b.workflow} total p95 ${formatDuration(tStats.p95)} ` +
+          `(${breakdown}, n=${tStats.count}` +
+          `${b.inProgress ? `, ${b.inProgress} in-progress` : ''})`,
+      })
+    }
+  }
+
+  const topSlowJobs: GithubPushSlowJobSummary[] = [...jobAggs.values()]
+    .map((j) => ({
+      workflow: j.workflow,
+      jobName: j.jobName,
+      count: j.totals.length,
+      inProgressCount: j.inProgressCount,
+      queueWaitMs: percentiles(j.queueWaits),
+      executionMs: percentiles(j.executions),
+      totalMs: percentiles(j.totals),
+    }))
+    .sort((a, b) => b.totalMs.p95 - a.totalMs.p95 || b.totalMs.max - a.totalMs.max || a.jobName.localeCompare(b.jobName))
+    .slice(0, 5)
+
+  const topSlowSteps: GithubPushSlowStepSummary[] = [...stepAggs.values()]
+    .map((s) => ({
+      workflow: s.workflow,
+      jobName: s.jobName,
+      stepName: s.stepName,
+      count: s.durations.length,
+      inProgressCount: s.inProgressCount,
+      durationMs: percentiles(s.durations),
+    }))
+    .sort((a, b) => b.durationMs.p95 - a.durationMs.p95 || b.durationMs.max - a.durationMs.max || a.stepName.localeCompare(b.stepName))
+    .slice(0, 5)
+
+  if (topSlowJobs[0] && topSlowJobs[0].totalMs.max > 0) {
+    const j = topSlowJobs[0]
+    rankedFindings.push({
+      score: j.totalMs.p95,
+      text:
+        `GitHub push CI critical job "${j.jobName}" (${j.workflow}) p95 ${formatDuration(j.totalMs.p95)} ` +
+        `(queue p95 ${formatDuration(j.queueWaitMs.p95)}, exec p95 ${formatDuration(j.executionMs.p95)}, max ${formatDuration(j.totalMs.max)}` +
+        `${j.inProgressCount ? `, ${j.inProgressCount} in-progress` : ''})`,
+    })
+  }
+  if (topSlowSteps[0] && topSlowSteps[0].durationMs.max > 0) {
+    const s = topSlowSteps[0]
+    rankedFindings.push({
+      score: s.durationMs.p95,
+      text:
+        `GitHub push CI slowest step "${s.stepName}" in "${s.jobName}" p95 ${formatDuration(s.durationMs.p95)} ` +
+        `(max ${formatDuration(s.durationMs.max)}, n=${s.count}${s.inProgressCount ? `, ${s.inProgressCount} in-progress` : ''})`,
+    })
+  }
+  rankedFindings.sort((a, b) => b.score - a.score)
+
+  return {
+    observable: true,
+    branch: input.branch,
+    windowHours: input.windowHours,
+    ...(input.truncated ? { truncated: true } : {}),
+    ...(input.jobsPartial ? { jobsPartial: true } : {}),
+    separationNote: PUSH_CI_SEPARATION_NOTE,
+    summary: {
+      shasObserved: bySha.length,
+      runsObserved: runTotals.length,
+      inProgressRuns,
+      completedRuns,
+      failedOrCancelledRuns,
+      jobsInspected,
+      shaWallClockMs: percentiles(shaWallClocks),
+      runQueueWaitMs: percentiles(runQueueWaits),
+      runExecutionMs: percentiles(runExecutions),
+      runTotalMs: percentiles(runTotals),
+      criticalJobQueueWaitMs: percentiles(critJobQueueWaits),
+      criticalJobExecutionMs: percentiles(critJobExecutions),
+      criticalJobTotalMs: percentiles(critJobTotals),
+    },
+    byWorkflow,
+    bySha,
+    topSlowJobs,
+    topSlowSteps,
+    bottlenecks: rankedFindings.slice(0, 5).map((f) => f.text),
+  }
+}
+
+function readLocalIssuesBySha(db: DatabaseSync | null | undefined, repository: string): Map<string, number[]> {
+  const map = new Map<string, Set<number>>()
+  if (!db) return new Map()
+  const repo = repository.toLowerCase()
+  const add = (shaRaw: unknown, issueNum: unknown) => {
+    if (typeof shaRaw !== 'string' || typeof issueNum !== 'number' || !Number.isInteger(issueNum) || issueNum <= 0)
+      return
+    const sha = shaRaw.trim().toLowerCase()
+    if (!/^[a-f0-9]{40}$/.test(sha)) return
+    let set = map.get(sha)
+    if (!set) {
+      set = new Set()
+      map.set(sha, set)
+    }
+    set.add(issueNum)
+  }
+  try {
+    const hasCandidates = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidates'").get(),
+    )
+    if (hasCandidates) {
+      for (const r of db
+        .prepare('SELECT payload FROM candidates WHERE lower(repo)=? ORDER BY rowid DESC LIMIT 200')
+        .all(repo) as { payload: string }[]) {
+        try {
+          const c = JSON.parse(String(r.payload)) as { landedSha?: string; claim?: { number?: number } }
+          add(c.landedSha, c.claim?.number)
+        } catch {}
+      }
+    }
+    const hasBatches = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_batches'").get(),
+    )
+    if (hasBatches) {
+      for (const r of db
+        .prepare('SELECT payload FROM candidate_batches WHERE lower(repo)=? ORDER BY rowid DESC LIMIT 100')
+        .all(repo) as { payload: string }[]) {
+        try {
+          const b = JSON.parse(String(r.payload)) as { state?: string; head?: string; issues?: number[] }
+          if (b.state === 'landed' && Array.isArray(b.issues)) {
+            for (const n of b.issues) add(b.head, n)
+          }
+        } catch {}
+      }
+    }
+    const hasTrains = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='train_runs'").get(),
+    )
+    if (hasTrains) {
+      for (const r of db
+        .prepare("SELECT payload FROM train_runs WHERE lower(repo)=? AND state='landed' ORDER BY updated_at DESC LIMIT 60")
+        .all(repo) as { payload: string }[]) {
+        try {
+          const t = JSON.parse(String(r.payload)) as { mergeSha?: string; riders?: { number?: number }[] }
+          if (Array.isArray(t.riders)) {
+            for (const rider of t.riders) add(t.mergeSha, rider.number)
+          }
+        } catch {}
+      }
+    }
+  } catch {
+    // Best-effort read-only local cross-reference only.
+  }
+  return new Map([...map.entries()].map(([sha, set]) => [sha, [...set].sort((a, b) => a - b)]))
+}
+
+function isRateLimitError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  if ((err as { name?: string }).name === 'GitHubRateLimitError') return true
+  const msg = (err as { message?: string }).message ?? ''
+  return /rate limit|403.*limit|429/i.test(msg)
+}
+
+// Read-only bounded GitHub Actions push CI collector.
+// Never mutates GitHub or SQLite, never blocks local metrics on offline/rate-limit errors,
+// and bounds API calls to 1 runs list + at most `maxJobRuns` job-detail reads (concurrency 4).
+export async function collectGithubPushCiTelemetry(input: {
+  get: (path: string) => Promise<any>
+  root: string
+  repo: string
+  branch?: string
+  windowHours?: number
+  now?: number
+  db?: DatabaseSync | null
+  requiredWorkflows?: readonly string[]
+  maxShas?: number
+  maxJobRuns?: number
+  concurrency?: number
+}): Promise<GithubPushCiTelemetry> {
+  const now = input.now ?? Date.now()
+  const windowHours = input.windowHours ?? 24
+  const sinceMs = windowHours > 0 ? now - windowHours * 3_600_000 : 0
+  const maxShas = Math.max(1, Math.min(20, input.maxShas ?? 8))
+  const maxJobRuns = Math.max(0, Math.min(24, input.maxJobRuns ?? 12))
+  const concurrency = Math.max(1, Math.min(6, input.concurrency ?? 4))
+
+  let branch = input.branch?.trim() || ''
+  if (!branch) {
+    try {
+      const repoInfo = await input.get(input.root)
+      branch = typeof repoInfo?.default_branch === 'string' ? repoInfo.default_branch.trim() : ''
+    } catch (err) {
+      return unavailableGithubPushCi(windowHours, isRateLimitError(err) ? 'rate_limited' : 'github_unavailable')
+    }
+  }
+  if (!branch) return unavailableGithubPushCi(windowHours, 'no_target_branch')
+
+  let runsResp: { total_count?: number; workflow_runs?: GithubWorkflowRunInput[] }
+  try {
+    runsResp = await input.get(
+      `${input.root}/actions/runs?event=push&branch=${encodeURIComponent(branch)}&per_page=100`,
+    )
+  } catch (err) {
+    return unavailableGithubPushCi(windowHours, isRateLimitError(err) ? 'rate_limited' : 'github_unavailable', branch)
+  }
+
+  const allRuns = Array.isArray(runsResp?.workflow_runs) ? runsResp.workflow_runs : []
+  const returnedCreatedTimes = allRuns
+    .map((r) => parseIsoMs(r.created_at))
+    .filter((ms): ms is number => ms !== null)
+  const oldestReturnedCreatedMs = returnedCreatedTimes.length ? Math.min(...returnedCreatedTimes) : null
+  let truncated =
+    Number(runsResp?.total_count ?? 0) > allRuns.length &&
+    (sinceMs === 0 || oldestReturnedCreatedMs === null || oldestReturnedCreatedMs >= sinceMs)
+
+  const inWindowRuns = allRuns.filter((r) => {
+    const status = (r.status ?? '').toLowerCase()
+    if (status && status !== 'completed') return true
+    const createdMs = parseIsoMs(r.created_at)
+    const updatedMs = parseIsoMs(r.updated_at)
+    return (createdMs !== null && createdMs >= sinceMs) || (updatedMs !== null && updatedMs >= sinceMs)
+  })
+
+  // Keep the newest `maxShas` unique SHAs (ordered by latest run creation time).
+  const latestBySha = new Map<string, number>()
+  for (const r of inWindowRuns) {
+    const sha = typeof r.head_sha === 'string' ? r.head_sha.trim().toLowerCase() : ''
+    if (!/^[a-f0-9]{40}$/.test(sha)) continue
+    const createdMs = parseIsoMs(r.created_at) ?? 0
+    const prev = latestBySha.get(sha) ?? -1
+    if (createdMs > prev) latestBySha.set(sha, createdMs)
+  }
+  const orderedShas = [...latestBySha.entries()].sort((a, b) => b[1] - a[1]).map(([sha]) => sha)
+  if (orderedShas.length > maxShas) truncated = true
+  const selectedShas = new Set(orderedShas.slice(0, maxShas))
+  const selectedRuns = inWindowRuns.filter(
+    (r) => typeof r.head_sha === 'string' && selectedShas.has(r.head_sha.trim().toLowerCase()),
+  )
+
+  const requiredSet = new Set(
+    (input.requiredWorkflows ?? [])
+      .map((w) => normalizeWorkflowPathKey(w)?.toLowerCase())
+      .filter((w): w is string => Boolean(w)),
+  )
+  // Prioritize job inspection for: (1) in-progress runs, (2) required workflows, (3) longest total duration.
+  const rankedForJobs = [...selectedRuns]
+    .filter((r) => Number.isSafeInteger(r.id) && r.id > 0)
+    .sort((a, b) => {
+      const aProg = (a.status ?? '').toLowerCase() !== 'completed' ? 1 : 0
+      const bProg = (b.status ?? '').toLowerCase() !== 'completed' ? 1 : 0
+      if (aProg !== bProg) return bProg - aProg
+      const aPath = normalizeWorkflowPathKey(a.path)?.toLowerCase() ?? ''
+      const bPath = normalizeWorkflowPathKey(b.path)?.toLowerCase() ?? ''
+      const aName = sanitizeTelemetryName(a.name, '', 120).toLowerCase()
+      const bName = sanitizeTelemetryName(b.name, '', 120).toLowerCase()
+      const aReq = (aPath && requiredSet.has(aPath)) || (aName && requiredSet.has(aName)) ? 1 : 0
+      const bReq = (bPath && requiredSet.has(bPath)) || (bName && requiredSet.has(bName)) ? 1 : 0
+      if (aReq !== bReq) return bReq - aReq
+      const aCreated = parseIsoMs(a.created_at) ?? now
+      const bCreated = parseIsoMs(b.created_at) ?? now
+      const aEnd = aProg ? now : parseIsoMs(a.updated_at) ?? aCreated
+      const bEnd = bProg ? now : parseIsoMs(b.updated_at) ?? bCreated
+      return Math.max(0, bEnd - bCreated) - Math.max(0, aEnd - aCreated)
+    })
+  const runsToInspect = rankedForJobs.slice(0, maxJobRuns)
+  let jobsPartial = rankedForJobs.length > runsToInspect.length
+
+  const jobsByRunId = new Map<number, readonly GithubWorkflowJobInput[]>()
+  let rateLimitedDuringJobs = false
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(concurrency, runsToInspect.length) }, async () => {
+    while (cursor < runsToInspect.length && !rateLimitedDuringJobs) {
+      const run = runsToInspect[cursor++]
+      if (!run) break
+      try {
+        const resp = await input.get(`${input.root}/actions/runs/${run.id}/jobs?per_page=100`)
+        const jobs = Array.isArray(resp?.jobs) ? (resp.jobs as GithubWorkflowJobInput[]) : []
+        if (Number(resp?.total_count ?? 0) > jobs.length) jobsPartial = true
+        jobsByRunId.set(run.id, jobs)
+      } catch (err) {
+        jobsPartial = true
+        if (isRateLimitError(err)) rateLimitedDuringJobs = true
+      }
+    }
+  })
+  await Promise.all(workers)
+
+  const issuesBySha = readLocalIssuesBySha(input.db, input.repo)
+  return summarizeGithubPushCi({
+    branch,
+    windowHours,
+    now,
+    runs: selectedRuns,
+    jobsByRunId,
+    requiredWorkflows: input.requiredWorkflows,
+    issuesBySha,
+    truncated,
+    jobsPartial,
+  })
+}

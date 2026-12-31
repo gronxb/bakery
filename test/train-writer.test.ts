@@ -6740,3 +6740,447 @@ test('landed write-path lock separation: unblocks overlapping ready issues after
     'GitTransientError must propagate instead of becoming a misleading rebase error',
   )
 })
+
+test('GitHub push CI telemetry separates per-SHA push queue/exec latencies and job/step critical path from local gates and writer holds', async (t) => {
+  const {
+    collectGithubPushCiTelemetry,
+    recordEvent,
+    summarizeTelemetry,
+    unavailableGithubPushCi,
+  } = await import('../telemetry.ts')
+
+  const repo = 'acme/widget'
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+
+  // Local SQLite has fast local gates (~2m) and ZERO writer holds, plus landed candidates mapping SHAs -> issues.
+  const now = Date.parse('2026-12-31T05:05:00.000Z')
+  const sha1676 = 'a'.repeat(40)
+  const sha1679 = 'b'.repeat(40)
+  const shaCancelled = 'c'.repeat(40)
+  db.exec('CREATE TABLE candidates(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id))')
+  db.prepare('INSERT INTO candidates VALUES(?,?,?)').run(
+    repo,
+    'cand-1676',
+    JSON.stringify({ id: 'cand-1676', state: 'landed', landedSha: sha1676, claim: { number: 1676 } }),
+  )
+  db.prepare('INSERT INTO candidates VALUES(?,?,?)').run(
+    repo,
+    'cand-1679',
+    JSON.stringify({ id: 'cand-1679', state: 'landed', landedSha: sha1679, claim: { number: 1679 } }),
+  )
+  recordEvent(db, repo, 'gate_reported', { batchId: 'b1', head: sha1679, gate: 'macos', durationMs: 156_000, verdict: 'pass' }, now - 600_000)
+
+  const localMetrics = summarizeTelemetry(db, repo, { sinceHours: 1, now, gates: ['review', 'linux', 'macos', 'windows'] })
+  assert.equal(localMetrics.holds.totalHolds, 0)
+  assert.equal(localMetrics.latenciesMs.gateDurationByGate.macos.p95, 156_000)
+
+  const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString()
+  // #1676 push macOS workflow: created 65m ago, finished 2m17s ago -> total 62m43s (3,763,000ms) — MUST be included in 1h window!
+  const run1676Created = -65 * 60_000
+  const run1676Started = -64 * 60_000
+  const run1676End = -2 * 60_000 - 17_000
+  // #1679 push macOS workflow: created 34m ago, still in_progress; fast plan job started in 10s,
+  // critical platform job queued 18m and has an active 15m30s step!
+  const run1679Created = -34 * 60_000
+  const run1679Started = -33 * 60_000 - 50_000
+
+  const jobFetchLog: number[] = []
+  const pushCi = await collectGithubPushCiTelemetry({
+    repo,
+    root: 'repos/acme/widget',
+    branch: 'main',
+    windowHours: 1,
+    now,
+    db,
+    requiredWorkflows: ['.github/workflows/platform-a.yml'],
+    get: async (path: string) => {
+      if (path.includes('/actions/runs?')) {
+        return {
+          total_count: 3,
+          workflow_runs: [
+            {
+              id: 5002,
+              name: 'Platform A',
+              path: '.github/workflows/platform-a.yml',
+              head_sha: sha1679,
+              status: 'in_progress',
+              conclusion: null,
+              run_attempt: 1,
+              created_at: iso(run1679Created),
+              run_started_at: iso(run1679Started),
+              updated_at: iso(-60_000),
+              html_url: 'https://github.com/acme/widget/actions/runs/5002',
+            },
+            {
+              id: 5001,
+              name: 'Platform A',
+              path: '.github/workflows/platform-a.yml',
+              head_sha: sha1676,
+              status: 'completed',
+              conclusion: 'success',
+              run_attempt: 1,
+              created_at: iso(run1676Created),
+              run_started_at: iso(run1676Started),
+              updated_at: iso(run1676End),
+              html_url: 'https://github.com/acme/widget/actions/runs/5001',
+            },
+            {
+              id: 5000,
+              name: 'Lint & Smoke',
+              path: '.github/workflows/smoke.yml',
+              head_sha: shaCancelled,
+              status: 'completed',
+              conclusion: 'cancelled',
+              run_attempt: 1,
+              created_at: iso(-20 * 60_000),
+              run_started_at: iso(-20 * 60_000),
+              updated_at: iso(-19 * 60_000),
+            },
+          ],
+        }
+      }
+      if (path.includes('/actions/runs/5002/jobs')) {
+        jobFetchLog.push(5002)
+        return {
+          total_count: 2,
+          jobs: [
+            {
+              id: 9201,
+              name: 'Plan Matrix',
+              status: 'completed',
+              conclusion: 'success',
+              runner_name: 'private-secret-host-01',
+              created_at: iso(run1679Created),
+              started_at: iso(run1679Started),
+              completed_at: iso(-33 * 60_000 - 20_000),
+              steps: [
+                {
+                  name: 'Compute matrix',
+                  number: 1,
+                  status: 'completed',
+                  conclusion: 'success',
+                  started_at: iso(run1679Started),
+                  completed_at: iso(-33 * 60_000 - 20_000),
+                },
+              ],
+            },
+            {
+              id: 9202,
+              name: 'Native Engine & Workspace',
+              status: 'in_progress',
+              conclusion: null,
+              runner_name: 'private-secret-host-02',
+              created_at: iso(-33 * 60_000 - 20_000),
+              started_at: iso(-15 * 60_000 - 50_000),
+              completed_at: null,
+              steps: [
+                {
+                  name: 'Checkout',
+                  number: 1,
+                  status: 'completed',
+                  conclusion: 'success',
+                  started_at: iso(-15 * 60_000 - 50_000),
+                  completed_at: iso(-15 * 60_000 - 30_000),
+                },
+                {
+                  name: 'Build native engine',
+                  number: 2,
+                  status: 'in_progress',
+                  conclusion: null,
+                  started_at: iso(-15 * 60_000 - 30_000),
+                  completed_at: null,
+                },
+              ],
+            },
+          ],
+        }
+      }
+      if (path.includes('/actions/runs/5001/jobs')) {
+        jobFetchLog.push(5001)
+        return {
+          total_count: 1,
+          jobs: [
+            {
+              id: 9101,
+              name: 'Native Engine & Workspace',
+              status: 'completed',
+              conclusion: 'success',
+              created_at: iso(run1676Created),
+              started_at: iso(-45 * 60_000),
+              completed_at: iso(run1676End),
+              steps: [
+                {
+                  name: 'Build native engine',
+                  number: 1,
+                  status: 'completed',
+                  conclusion: 'success',
+                  started_at: iso(-45 * 60_000),
+                  completed_at: iso(-15 * 60_000),
+                },
+                {
+                  name: 'Run conformance suite',
+                  number: 2,
+                  status: 'completed',
+                  conclusion: 'success',
+                  started_at: iso(-15 * 60_000),
+                  completed_at: iso(run1676End),
+                },
+              ],
+            },
+          ],
+        }
+      }
+      if (path.includes('/actions/runs/5000/jobs')) {
+        jobFetchLog.push(5000)
+        return { total_count: 0, jobs: [] }
+      }
+      throw Error('Unexpected path: ' + path)
+    },
+  })
+
+  assert.equal(pushCi.observable, true)
+  assert.equal(pushCi.summary.shasObserved, 3)
+  assert.equal(pushCi.summary.runsObserved, 3)
+  assert.equal(pushCi.summary.inProgressRuns, 1)
+  assert.equal(pushCi.summary.completedRuns, 2)
+  assert.equal(pushCi.summary.failedOrCancelledRuns, 1)
+  assert.equal(pushCi.summary.jobsInspected, 3)
+  // #1676 62m43s (3,763,000ms) run completed inside 1h window is preserved!
+  const shaRow1676 = pushCi.bySha.find((s) => s.sha === sha1676)
+  assert.ok(shaRow1676)
+  assert.deepEqual(shaRow1676.issues, [1676])
+  assert.equal(shaRow1676.shaWallClockMs, 62 * 60_000 + 43_000)
+  assert.equal(shaRow1676.criticalWorkflow?.totalMs, 62 * 60_000 + 43_000)
+  assert.equal(shaRow1676.criticalWorkflow?.criticalJob?.queueWaitMs, 20 * 60_000)
+  assert.equal(shaRow1676.criticalWorkflow?.criticalJob?.slowestStep?.name, 'Build native engine')
+  assert.equal(shaRow1676.criticalWorkflow?.criticalJob?.slowestStep?.durationMs, 30 * 60_000)
+
+  // #1679 34m in-progress run surfaces critical job runner queue (17m30s) + active 15m30s step!
+  const shaRow1679 = pushCi.bySha.find((s) => s.sha === sha1679)
+  assert.ok(shaRow1679)
+  assert.deepEqual(shaRow1679.issues, [1679])
+  assert.equal(shaRow1679.inProgressRuns, 1)
+  assert.equal(shaRow1679.shaWallClockMs, 34 * 60_000)
+  assert.equal(shaRow1679.criticalWorkflow?.criticalJob?.jobName, 'Native Engine & Workspace')
+  assert.equal(shaRow1679.criticalWorkflow?.criticalJob?.queueWaitMs, 17 * 60_000 + 30_000)
+  assert.equal(shaRow1679.criticalWorkflow?.criticalJob?.slowestStep?.name, 'Build native engine')
+  assert.equal(shaRow1679.criticalWorkflow?.criticalJob?.slowestStep?.durationMs, 15 * 60_000 + 30_000)
+  assert.equal(shaRow1679.criticalWorkflow?.criticalJob?.slowestStep?.inProgress, true)
+
+  // Jobs=0 cancelled run has jobsCount=0 and no fake criticalJob.
+  const shaRowCancelled = pushCi.bySha.find((s) => s.sha === shaCancelled)
+  assert.equal(shaRowCancelled?.workflows[0]?.jobsCount, 0)
+  assert.equal(shaRowCancelled?.workflows[0]?.criticalJob, undefined)
+
+  // Dedicated GitHub push CI bottlenecks surface slow workflow/job/step without leaking private runner names.
+  assert.ok(pushCi.bottlenecks.some((b) => b.includes('Platform A') && b.includes('62m43s')))
+  assert.ok(pushCi.bottlenecks.some((b) => b.includes('Build native engine')))
+  assert.ok(!JSON.stringify(pushCi).includes('private-secret-host'), 'must never leak runner_name')
+  assert.equal(localMetrics.holds.totalHolds, 0, 'local writer holds stay strictly separated')
+
+  // Rate limit during job fetch stops further job calls cleanly with jobsPartial=true while keeping workflow timings.
+  let rateCalls = 0
+  const partialCi = await collectGithubPushCiTelemetry({
+    repo,
+    root: 'repos/acme/widget',
+    branch: 'main',
+    windowHours: 1,
+    now,
+    concurrency: 1,
+    get: async (path: string) => {
+      if (path.includes('/actions/runs?')) {
+        return {
+          total_count: 2,
+          workflow_runs: [
+            { id: 7001, name: 'WF', path: '.github/workflows/a.yml', head_sha: sha1679, status: 'in_progress', created_at: iso(-10 * 60_000), run_started_at: iso(-9 * 60_000) },
+            { id: 7002, name: 'WF', path: '.github/workflows/a.yml', head_sha: sha1676, status: 'completed', conclusion: 'success', created_at: iso(-20 * 60_000), run_started_at: iso(-19 * 60_000), updated_at: iso(-15 * 60_000) },
+          ],
+        }
+      }
+      rateCalls++
+      const err = Error('API rate limit exceeded (429)')
+      err.name = 'GitHubRateLimitError'
+      throw err
+    },
+  })
+  assert.equal(partialCi.observable, true)
+  assert.equal(partialCi.jobsPartial, true)
+  assert.equal(rateCalls, 1, 'rate limit must short-circuit remaining /jobs calls')
+  assert.equal(partialCi.summary.runsObserved, 2)
+
+  // Offline / unauthenticated fallback never throws and reports observable: false cleanly.
+  const unauth = unavailableGithubPushCi(1, 'unauthenticated', 'main')
+  assert.equal(unauth.observable, false)
+  assert.equal(unauth.reason, 'unauthenticated')
+  const offline = unavailableGithubPushCi(1, 'offline', 'main')
+  assert.equal(offline.observable, false)
+  assert.equal(offline.reason, 'offline')
+
+  // Edge-case regressions (Blockers 2, 3, 4 & polish):
+  // (a) Completed skipped/cancelled run & job 12h ago with started_at=null MUST NOT fabricate 12h queueWaitMs!
+  // (b) Queued-only run with non-null run_started_at has executionMs=0 and queueWaitMs=now-createdAt.
+  // (c) run_attempt=2 rerun of a 4h-old run anchors to attempt job creation, NOT 4h inter-attempt gap!
+  // (d) Mature repo (total_count=500) whose oldest returned run predates 1h window is NOT falsely truncated!
+  const { summarizeGithubPushCi } = await import('../telemetry.ts')
+  const shaEdgeSkip = 'd'.repeat(40)
+  const shaEdgeQueued = 'e'.repeat(40)
+  const shaEdgeRerun = 'f'.repeat(40)
+  const edgeJobs = new Map([
+    [
+      8001,
+      [
+        {
+          id: 9801,
+          name: 'Skipped Job',
+          status: 'completed',
+          conclusion: 'skipped',
+          created_at: iso(-12 * 3_600_000),
+          started_at: null,
+          completed_at: iso(-12 * 3_600_000 + 5_000),
+        },
+        {
+          id: 9802,
+          name: 'Cancelled Queued Job',
+          status: 'completed',
+          conclusion: 'cancelled',
+          created_at: iso(-12 * 3_600_000),
+          started_at: null,
+          completed_at: iso(-12 * 3_600_000 + 45_000),
+        },
+      ],
+    ],
+    [
+      8003,
+      [
+        {
+          id: 9803,
+          name: 'Rerun Platform Job',
+          status: 'completed',
+          conclusion: 'success',
+          created_at: iso(-10 * 60_000),
+          started_at: iso(-8 * 60_000),
+          completed_at: iso(-2 * 60_000),
+        },
+      ],
+    ],
+  ])
+  const edgeSummary = summarizeGithubPushCi({
+    branch: 'main',
+    windowHours: 0,
+    now,
+    runs: [
+      {
+        id: 8001,
+        name: 'Old Cancelled',
+        path: '.github/workflows/old.yml',
+        head_sha: shaEdgeSkip,
+        status: 'completed',
+        conclusion: 'cancelled',
+        run_attempt: 1,
+        created_at: iso(-12 * 3_600_000),
+        run_started_at: null,
+        updated_at: iso(-12 * 3_600_000 + 45_000),
+      },
+      {
+        id: 8002,
+        name: 'Queued Only',
+        path: '.github/workflows/queued.yml',
+        head_sha: shaEdgeQueued,
+        status: 'queued',
+        conclusion: null,
+        run_attempt: 1,
+        created_at: iso(-7 * 60_000),
+        run_started_at: iso(-7 * 60_000),
+        updated_at: iso(-7 * 60_000),
+      },
+      {
+        id: 8003,
+        name: 'Rerun Workflow',
+        path: '.github/workflows/rerun.yml',
+        head_sha: shaEdgeRerun,
+        status: 'completed',
+        conclusion: 'success',
+        run_attempt: 2,
+        created_at: iso(-4 * 3_600_000),
+        run_started_at: iso(-8 * 60_000),
+        updated_at: iso(-2 * 60_000),
+      },
+    ],
+    jobsByRunId: edgeJobs,
+  })
+  const skipShaRow = edgeSummary.bySha.find((s) => s.sha === shaEdgeSkip)
+  assert.equal(skipShaRow?.workflows[0]?.queueWaitMs, 45_000, 'completed run without start must use completedAt, not now')
+  assert.equal(skipShaRow?.workflows[0]?.criticalJob?.jobName, 'Cancelled Queued Job')
+  assert.equal(skipShaRow?.workflows[0]?.criticalJob?.queueWaitMs, 45_000, 'completed job without start must not use now')
+  assert.equal(
+    edgeSummary.topSlowJobs.find((j) => j.jobName === 'Skipped Job')?.queueWaitMs.max,
+    0,
+    'skipped job without start must report 0 queueWaitMs',
+  )
+  const queuedShaRow = edgeSummary.bySha.find((s) => s.sha === shaEdgeQueued)
+  assert.equal(queuedShaRow?.workflows[0]?.executionMs, 0)
+  assert.equal(queuedShaRow?.workflows[0]?.queueWaitMs, 7 * 60_000)
+
+  const rerunShaRow = edgeSummary.bySha.find((s) => s.sha === shaEdgeRerun)
+  assert.equal(rerunShaRow?.workflows[0]?.runAttempt, 2)
+  assert.equal(rerunShaRow?.workflows[0]?.queueWaitMs, 2 * 60_000, 'rerun must not count 4h inter-attempt gap as queueWaitMs')
+  assert.equal(rerunShaRow?.workflows[0]?.totalMs, 8 * 60_000)
+  assert.equal(rerunShaRow?.shaWallClockMs, 8 * 60_000)
+
+  // Mature repo with total_count=500 where oldest returned run is older than 1h window is NOT falsely truncated!
+  const matureCi = await collectGithubPushCiTelemetry({
+    repo,
+    root: 'repos/acme/widget',
+    branch: 'main',
+    windowHours: 1,
+    now,
+    get: async (path: string) => {
+      if (path.includes('/actions/runs?')) {
+        return {
+          total_count: 500,
+          workflow_runs: [
+            {
+              id: 8101,
+              name: 'CI',
+              path: '.github/workflows/ci.yml',
+              head_sha: sha1679,
+              status: 'completed',
+              conclusion: 'success',
+              created_at: iso(-20 * 60_000),
+              run_started_at: iso(-19 * 60_000),
+              updated_at: iso(-10 * 60_000),
+            },
+            {
+              id: 8100,
+              name: 'CI',
+              path: '.github/workflows/ci.yml',
+              head_sha: sha1676,
+              status: 'completed',
+              conclusion: 'success',
+              created_at: iso(-3 * 3_600_000),
+              run_started_at: iso(-3 * 3_600_000),
+              updated_at: iso(-3 * 3_600_000 + 60_000),
+            },
+          ],
+        }
+      }
+      return { total_count: 0, jobs: [] }
+    },
+  })
+  assert.equal(matureCi.truncated, undefined, 'mature repo with older runs outside 1h window must not falsely set truncated=true')
+
+  // CLI `bakery metrics` with BAKERY_OFFLINE=1 exits cleanly and reports reason='offline' without leaking or hanging.
+  const cliDataDir = mkdtempSync(join(tmpdir(), 'bakery-cli-metrics-'))
+  t.after(() => rmSync(cliDataDir, { recursive: true, force: true }))
+  const cliOut = execFileSync(process.execPath, ['cli/main.ts', 'metrics', '--hours', '1', '--limit', '0', repo], {
+    cwd: process.cwd(),
+    env: { ...process.env, BAKERY_DATA_DIR: cliDataDir, BAKERY_OFFLINE: '1' },
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  const cliJson = JSON.parse(cliOut)
+  assert.equal(cliJson.githubPushCi?.observable, false)
+  assert.equal(cliJson.githubPushCi?.reason, 'offline')
+  assert.equal(cliJson.holds?.totalHolds, 0)
+})
