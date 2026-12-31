@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
@@ -8,7 +8,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { z, ZodError } from 'zod'
 import { candidates } from './candidates.ts'
-import { fleetConfig, fleetRole, type FleetConfig, type FleetRole } from './landing.ts'
+import { GitHubRateLimitError, GitHubTransientError } from './installation.ts'
+import { fleetConfig, fleetRole, GitTransientError, type FleetConfig, type FleetRole } from './landing.ts'
 import {
   discoverHostUrls,
   discoverLanIPv4s,
@@ -16,8 +17,52 @@ import {
   type ViewerHandlerContext,
 } from './mobileHost.ts'
 import { dataDir } from './paths.ts'
+import type { RepairAfterShaLineage, RepoPolicy } from './repoPolicy.ts'
+import { LOADED_BUILD_ID, LOADED_VERSION, PROTOCOL_VERSION } from './runtime.ts'
 import { team } from './team.ts'
-import { readWakeToken, waitForWake, wakeCoordinator } from './telemetry.ts'
+import {
+  ensureWakeEventsTable,
+  isValidConsumerId,
+  readLocalOrchestratorConsumerHeartbeat,
+  readOrchestratorConsumerHeartbeat,
+  readWakeEvents,
+  readWakeToken,
+  recordEvent,
+  recordObservedAuthorityEvents,
+  recordOrchestratorConsumerHeartbeat,
+  recordWakeEvent,
+  waitForWake,
+  WAKE_CONSUMER_STALE_MS,
+  WAKE_EVENT_KINDS,
+  wakeCoordinator,
+  type ExternalOrchestratorState,
+  type ObservedOrchestratorConsumer,
+  type OrchestratorConsumerHeartbeat,
+  type WakeEventKind,
+  type WakeEventRecord,
+} from './telemetry.ts'
+export {
+  isValidConsumerId,
+  readLocalOrchestratorConsumerHeartbeat,
+  readOrchestratorConsumerHeartbeat,
+  readWakeEvents,
+  recordObservedAuthorityEvents,
+  recordOrchestratorConsumerHeartbeat,
+  recordWakeEvent,
+  WAKE_CONSUMER_STALE_MS,
+  WAKE_EVENT_KINDS,
+  type ExternalOrchestratorState,
+  type ObservedOrchestratorConsumer,
+  type OrchestratorConsumerHeartbeat,
+  type WakeEventKind,
+  type WakeEventRecord,
+}
+import {
+  WRITER_HEARTBEAT_STALE_MS,
+  type ObservedWriterHeartbeat,
+  type WriterHeartbeat,
+  type WriterLiveness,
+} from './train.ts'
 import {
   WORKER_FEATURES,
   WORKER_PROTOCOL_VERSION,
@@ -39,10 +84,36 @@ const envelope = z.strictObject({
   args: z.unknown(),
 })
 
+const safeLogReason = (error: unknown) => {
+  const raw = error instanceof Error ? error.message : 'unknown_error'
+  return raw
+    .replace(/https?:\/\/[^\s'"]+/gi, '<url>')
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<uuid>')
+    .replace(/\b[0-9a-f]{40}\b/gi, '<sha>')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|bks_[0-9a-f]+)\b/gi, '<token>')
+    .replace(/[A-Za-z]:\\[^\s'"]+/g, '<path>')
+    .replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, '<path>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120)
+}
+
 export class FleetAuthError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'FleetAuthError'
+  }
+}
+
+export class PeerIdentityError extends Error {
+  readonly retryAfterSec: number
+  constructor(
+    message = 'Coordinator peer identity lookup temporarily unavailable. Retry shortly.',
+    retryAfterSec = 2,
+  ) {
+    super(message)
+    this.name = 'PeerIdentityError'
+    this.retryAfterSec = retryAfterSec
   }
 }
 
@@ -128,8 +199,526 @@ function safeEqual(a: string, b: string) {
 export function openCoordinationDb() {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 })
   const db = new DatabaseSync(join(dataDir, 'coordination.sqlite'))
-  db.exec('PRAGMA busy_timeout=5000')
+  db.exec('PRAGMA busy_timeout=15000')
+  db.exec('PRAGMA journal_mode=WAL')
   return db
+}
+
+const sanitizedOutcomeRe = /^[a-z][a-z0-9_]{0,47}$/
+const sanitizedPermRe = /^[a-z][a-z0-9_]{0,31}:(?:read|write|admin)$/
+const MAX_HEARTBEAT_FUTURE_SKEW_MS = 60_000
+
+function sanitizeWriterOutcome(outcome?: string): string | undefined {
+  if (typeof outcome !== 'string') return undefined
+  const clean = outcome.trim().toLowerCase()
+  return sanitizedOutcomeRe.test(clean) ? clean : undefined
+}
+
+function sanitizeMissingPerms(perms?: readonly string[]): string[] | undefined {
+  if (!Array.isArray(perms) || !perms.length) return undefined
+  const clean = [...new Set(perms.map((p) => String(p).trim().toLowerCase()).filter((p) => sanitizedPermRe.test(p)))]
+  return clean.length ? clean.slice(0, 16) : undefined
+}
+
+function ensureWriterHeartbeatTable(db: DatabaseSync) {
+  db.exec(`CREATE TABLE IF NOT EXISTS writer_heartbeats (
+    repo TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`)
+}
+
+export function recordWriterHeartbeat(
+  db: DatabaseSync,
+  repository: string,
+  input: {
+    instanceId: string
+    state?: 'running' | 'stopped'
+    watch: boolean
+    directLanding: boolean
+    trainPolicy: boolean
+    trainExecution: boolean
+    trainWriterAuth?: 'installation' | 'local_gh'
+    trainWriterVerified?: boolean
+    installationTrainEnabled: boolean
+    appPermissionsVerified?: boolean
+    missingAppPermissions?: readonly string[]
+    lastOutcome?: string
+    buildId?: string
+    version?: string
+    protocolVersion?: number
+    now?: number
+  },
+): WriterHeartbeat {
+  const repo = repository.toLowerCase()
+  const now = input.now ?? Date.now()
+  const lastOutcome = sanitizeWriterOutcome(input.lastOutcome)
+  const missingAppPermissions = sanitizeMissingPerms(input.missingAppPermissions)
+  const trainWriterAuth = input.trainWriterAuth === 'local_gh' ? 'local_gh' : 'installation'
+  const trainCapable =
+    trainWriterAuth === 'local_gh'
+      ? Boolean(input.trainPolicy && input.trainExecution && input.trainWriterVerified)
+      : Boolean(
+          input.trainPolicy &&
+            input.trainExecution &&
+            input.installationTrainEnabled &&
+            !missingAppPermissions?.length &&
+            input.appPermissionsVerified !== false,
+        )
+  const heartbeat: WriterHeartbeat = {
+    repo,
+    state: input.state ?? 'running',
+    lastSeenAt: now,
+    buildId: input.buildId ?? LOADED_BUILD_ID,
+    version: input.version ?? LOADED_VERSION,
+    protocolVersion: input.protocolVersion ?? PROTOCOL_VERSION,
+    watch: Boolean(input.watch),
+    directLanding: Boolean(input.directLanding),
+    trainPolicy: Boolean(input.trainPolicy),
+    trainExecution: Boolean(input.trainExecution),
+    trainWriterAuth,
+    ...(typeof input.trainWriterVerified === 'boolean'
+      ? { trainWriterVerified: input.trainWriterVerified }
+      : {}),
+    installationTrainEnabled: Boolean(input.installationTrainEnabled),
+    trainCapable,
+    ...(typeof input.appPermissionsVerified === 'boolean'
+      ? { appPermissionsVerified: input.appPermissionsVerified }
+      : {}),
+    ...(missingAppPermissions ? { missingAppPermissions } : {}),
+    ...(lastOutcome ? { lastOutcome } : {}),
+  }
+  ensureWriterHeartbeatTable(db)
+  db.prepare(
+    `INSERT INTO writer_heartbeats (repo, instance_id, payload, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(repo) DO UPDATE SET
+       instance_id=excluded.instance_id,
+       payload=excluded.payload,
+       updated_at=excluded.updated_at`,
+  ).run(repo, input.instanceId, JSON.stringify(heartbeat), now)
+  return heartbeat
+}
+
+// CAS-guarded shutdown: only marks stopped if this exact writer instance still owns the row,
+// so a shutting-down previous writer can never clobber a newly started replacement writer.
+export function markWriterStopped(
+  db: DatabaseSync,
+  repository: string,
+  instanceId: string,
+  lastOutcome?: string,
+  now = Date.now(),
+): boolean {
+  const repo = repository.toLowerCase()
+  ensureWriterHeartbeatTable(db)
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const row = db
+      .prepare('SELECT payload FROM writer_heartbeats WHERE repo=? AND instance_id=?')
+      .get(repo, instanceId) as { payload: string } | undefined
+    if (!row) {
+      db.exec('COMMIT')
+      return false
+    }
+    const prior = JSON.parse(String(row.payload)) as WriterHeartbeat
+    const cleanOutcome = sanitizeWriterOutcome(lastOutcome) ?? prior.lastOutcome
+    const next: WriterHeartbeat = {
+      ...prior,
+      state: 'stopped',
+      lastSeenAt: now,
+      ...(cleanOutcome ? { lastOutcome: cleanOutcome } : {}),
+    }
+    const res = db
+      .prepare('UPDATE writer_heartbeats SET payload=?, updated_at=? WHERE repo=? AND instance_id=?')
+      .run(JSON.stringify(next), now, repo, instanceId)
+    db.exec('COMMIT')
+    return Number(res.changes) > 0
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+
+export function readWriterHeartbeat(
+  db: DatabaseSync,
+  repository: string,
+  options?: { now?: number; staleAfterMs?: number },
+): ObservedWriterHeartbeat {
+  const repo = repository.toLowerCase()
+  const now = options?.now ?? Date.now()
+  const staleAfterMs = options?.staleAfterMs ?? WRITER_HEARTBEAT_STALE_MS
+  const hasTable = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='writer_heartbeats'").get(),
+  )
+  if (!hasTable) {
+    return { observable: false, liveness: 'unknown', staleAfterMs }
+  }
+  const row = db.prepare('SELECT payload FROM writer_heartbeats WHERE repo=?').get(repo) as
+    | { payload: string }
+    | undefined
+  if (!row) {
+    return { observable: false, liveness: 'unknown', staleAfterMs }
+  }
+  try {
+    const parsed = JSON.parse(String(row.payload)) as Partial<WriterHeartbeat>
+    if (
+      !parsed ||
+      parsed.repo !== repo ||
+      (parsed.state !== 'running' && parsed.state !== 'stopped') ||
+      typeof parsed.lastSeenAt !== 'number' ||
+      !Number.isFinite(parsed.lastSeenAt) ||
+      typeof parsed.buildId !== 'string' ||
+      typeof parsed.version !== 'string' ||
+      typeof parsed.protocolVersion !== 'number'
+    ) {
+      return { observable: false, liveness: 'unknown', staleAfterMs }
+    }
+    if (parsed.lastSeenAt - now > MAX_HEARTBEAT_FUTURE_SKEW_MS) {
+      return { observable: false, liveness: 'unknown', staleAfterMs }
+    }
+    const ageMs = Math.max(0, now - parsed.lastSeenAt)
+    const lastOutcome = sanitizeWriterOutcome(parsed.lastOutcome)
+    const missingAppPermissions = sanitizeMissingPerms(parsed.missingAppPermissions)
+    const appPermissionsVerified =
+      typeof parsed.appPermissionsVerified === 'boolean' ? parsed.appPermissionsVerified : undefined
+    const trainWriterAuth = parsed.trainWriterAuth === 'local_gh' ? 'local_gh' : 'installation'
+    const trainWriterVerified =
+      typeof parsed.trainWriterVerified === 'boolean' ? parsed.trainWriterVerified : undefined
+    const trainCapable =
+      trainWriterAuth === 'local_gh'
+        ? Boolean(parsed.trainPolicy && parsed.trainExecution && trainWriterVerified)
+        : Boolean(
+            parsed.trainPolicy &&
+              parsed.trainExecution &&
+              parsed.installationTrainEnabled &&
+              !missingAppPermissions?.length &&
+              appPermissionsVerified !== false,
+          )
+    const heartbeat: WriterHeartbeat = {
+      repo,
+      state: parsed.state,
+      lastSeenAt: parsed.lastSeenAt,
+      buildId: parsed.buildId,
+      version: parsed.version,
+      protocolVersion: parsed.protocolVersion,
+      watch: Boolean(parsed.watch),
+      directLanding: Boolean(parsed.directLanding),
+      trainPolicy: Boolean(parsed.trainPolicy),
+      trainExecution: Boolean(parsed.trainExecution),
+      trainWriterAuth,
+      ...(trainWriterVerified !== undefined ? { trainWriterVerified } : {}),
+      installationTrainEnabled: Boolean(parsed.installationTrainEnabled),
+      trainCapable,
+      ...(appPermissionsVerified !== undefined ? { appPermissionsVerified } : {}),
+      ...(missingAppPermissions ? { missingAppPermissions } : {}),
+      ...(lastOutcome ? { lastOutcome } : {}),
+    }
+    const liveness: WriterLiveness =
+      heartbeat.state === 'stopped' ? 'stopped' : ageMs > staleAfterMs ? 'stale' : 'live'
+    return { observable: true, liveness, ageMs, staleAfterMs, heartbeat }
+  } catch {
+    return { observable: false, liveness: 'unknown', staleAfterMs }
+  }
+}
+
+export const OBSERVED_BOARD_STALE_MS = 10 * 60_000
+
+export function isObservedTimestampStale(
+  timestamp: number,
+  now = Date.now(),
+  staleAfterMs = OBSERVED_BOARD_STALE_MS,
+): boolean {
+  if (!Number.isFinite(timestamp)) return true
+  if (timestamp - now > MAX_HEARTBEAT_FUTURE_SKEW_MS) return true
+  return now - timestamp > staleAfterMs
+}
+
+export type ObservedRepairPull = {
+  number: number
+  author?: string
+  fullCiPassed?: boolean
+  hasAuditRepairLabel?: boolean
+  hasIndependentApproval?: boolean
+}
+
+export type ObservedBoardContext = {
+  repo: string
+  branch: string
+  mainSha: string
+  mainState: string
+  observedAt: number
+  repairPulls?: ObservedRepairPull[]
+  directRepairAfterSha?: string
+  directRepairAfterShaLineage?: RepairAfterShaLineage
+}
+
+const safeBranchRe = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]{0,127}$/
+const safeShaRe = /^[a-f0-9]{40}$/i
+const allowedMainStates = new Set(['passed', 'pending', 'failed', 'cancelled', 'action_required', 'unknown'])
+const allowedRepairLineages = new Set<RepairAfterShaLineage>(['descendant', 'same', 'ancestor', 'diverged', 'unknown'])
+
+function ensureObservedBoardTable(db: DatabaseSync) {
+  db.exec(`CREATE TABLE IF NOT EXISTS observed_board_context (
+    repo TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`)
+}
+
+export function recordObservedBoardContext(
+  db: DatabaseSync,
+  repository: string,
+  input: {
+    branch: string
+    mainSha: string
+    mainState: string
+    repairPulls?: readonly ObservedRepairPull[]
+    preserveRepairPullsOnSameSha?: boolean
+    directRepairAfterSha?: string
+    directRepairAfterShaLineage?: RepairAfterShaLineage
+    now?: number
+  },
+): ObservedBoardContext | null {
+  const repo = repository.toLowerCase()
+  const branch = input.branch.trim()
+  const mainSha = input.mainSha.trim().toLowerCase()
+  const mainState = input.mainState.trim().toLowerCase()
+  if (!safeBranchRe.test(branch) || !safeShaRe.test(mainSha) || !allowedMainStates.has(mainState)) {
+    return null
+  }
+  const now = input.now ?? Date.now()
+  ensureObservedBoardTable(db)
+  ensureWakeEventsTable(db)
+  let context: ObservedBoardContext
+  let mainRecovered = false
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const prior = readObservedBoardContext(db, repo, { now, staleAfterMs: OBSERVED_BOARD_STALE_MS })
+    const priorState = prior.context?.mainState
+    mainRecovered = Boolean(
+      priorState &&
+        (((priorState === 'failed' || priorState === 'cancelled' || priorState === 'action_required') &&
+          (mainState === 'pending' || mainState === 'passed')) ||
+          (priorState === 'pending' && mainState === 'passed')),
+    )
+    let repairPulls: ObservedRepairPull[] | undefined
+    if (input.repairPulls !== undefined) {
+      repairPulls = input.repairPulls
+        .filter((p) => Number.isInteger(p.number) && p.number > 0)
+        .slice(0, 10)
+        .map((p) => ({
+          number: p.number,
+          ...(typeof p.author === 'string' && p.author.trim() ? { author: p.author.trim().slice(0, 100) } : {}),
+          ...(typeof p.fullCiPassed === 'boolean' ? { fullCiPassed: p.fullCiPassed } : {}),
+          ...(typeof p.hasAuditRepairLabel === 'boolean' ? { hasAuditRepairLabel: p.hasAuditRepairLabel } : {}),
+          ...(typeof p.hasIndependentApproval === 'boolean'
+            ? { hasIndependentApproval: p.hasIndependentApproval }
+            : {}),
+        }))
+    } else if (input.preserveRepairPullsOnSameSha && mainState !== 'passed') {
+      if (!prior.stale && prior.context && prior.context.mainSha === mainSha && prior.context.repairPulls?.length) {
+        repairPulls = prior.context.repairPulls
+      }
+    }
+    let directRepairAfterSha: string | undefined
+    let directRepairAfterShaLineage: RepairAfterShaLineage | undefined
+    if (
+      typeof input.directRepairAfterSha === 'string' &&
+      safeShaRe.test(input.directRepairAfterSha.trim()) &&
+      input.directRepairAfterShaLineage &&
+      allowedRepairLineages.has(input.directRepairAfterShaLineage)
+    ) {
+      directRepairAfterSha = input.directRepairAfterSha.trim().toLowerCase()
+      directRepairAfterShaLineage = input.directRepairAfterShaLineage
+    } else if (
+      input.preserveRepairPullsOnSameSha &&
+      !prior.stale &&
+      prior.context &&
+      prior.context.mainSha === mainSha &&
+      prior.context.directRepairAfterSha &&
+      prior.context.directRepairAfterShaLineage
+    ) {
+      directRepairAfterSha = prior.context.directRepairAfterSha
+      directRepairAfterShaLineage = prior.context.directRepairAfterShaLineage
+    }
+    context = {
+      repo,
+      branch,
+      mainSha,
+      mainState,
+      observedAt: now,
+      ...(repairPulls?.length ? { repairPulls } : {}),
+      ...(directRepairAfterSha && directRepairAfterShaLineage
+        ? { directRepairAfterSha, directRepairAfterShaLineage }
+        : {}),
+    }
+    db.prepare(
+      `INSERT INTO observed_board_context (repo, payload, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(repo) DO UPDATE SET
+         payload=excluded.payload,
+         updated_at=excluded.updated_at`,
+    ).run(repo, JSON.stringify(context), now)
+    if (mainRecovered) {
+      recordWakeEvent(
+        db,
+        repo,
+        'main_recovered',
+        {
+          branch,
+          sha: mainSha.slice(0, 12),
+          fromState: priorState ?? 'unknown',
+          toState: mainState,
+        },
+        { now, emitWake: false },
+      )
+    }
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // Ignore rollback error.
+    }
+    throw error
+  }
+  if (mainRecovered) {
+    try {
+      wakeCoordinator()
+    } catch {
+      // Best-effort post-commit wakeup.
+    }
+  }
+  return context
+}
+
+export function readObservedBoardContext(
+  db: DatabaseSync,
+  repository: string,
+  options?: { now?: number; staleAfterMs?: number },
+): { context?: ObservedBoardContext; stale: boolean; ageMs?: number } {
+  const repo = repository.toLowerCase()
+  const now = options?.now ?? Date.now()
+  const staleAfterMs = options?.staleAfterMs ?? OBSERVED_BOARD_STALE_MS
+  const hasTable = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observed_board_context'").get(),
+  )
+  if (!hasTable) return { stale: true }
+  const row = db.prepare('SELECT payload FROM observed_board_context WHERE repo=?').get(repo) as
+    | { payload: string }
+    | undefined
+  if (!row) return { stale: true }
+  try {
+    const parsed = JSON.parse(String(row.payload)) as Partial<ObservedBoardContext>
+    if (
+      !parsed ||
+      parsed.repo !== repo ||
+      typeof parsed.branch !== 'string' ||
+      !safeBranchRe.test(parsed.branch) ||
+      typeof parsed.mainSha !== 'string' ||
+      !safeShaRe.test(parsed.mainSha) ||
+      typeof parsed.mainState !== 'string' ||
+      !allowedMainStates.has(parsed.mainState) ||
+      typeof parsed.observedAt !== 'number' ||
+      !Number.isFinite(parsed.observedAt)
+    ) {
+      return { stale: true }
+    }
+    if (parsed.observedAt - now > MAX_HEARTBEAT_FUTURE_SKEW_MS) {
+      return { stale: true }
+    }
+    const ageMs = Math.max(0, now - parsed.observedAt)
+    const repairPulls = Array.isArray(parsed.repairPulls)
+      ? parsed.repairPulls
+          .filter((p) => p && Number.isInteger(p.number) && p.number > 0)
+          .slice(0, 10)
+          .map((p) => ({
+            number: p.number,
+            ...(typeof p.author === 'string' && p.author.trim() ? { author: p.author.trim().slice(0, 100) } : {}),
+            ...(typeof p.fullCiPassed === 'boolean' ? { fullCiPassed: p.fullCiPassed } : {}),
+            ...(typeof p.hasAuditRepairLabel === 'boolean' ? { hasAuditRepairLabel: p.hasAuditRepairLabel } : {}),
+            ...(typeof p.hasIndependentApproval === 'boolean'
+              ? { hasIndependentApproval: p.hasIndependentApproval }
+              : {}),
+          }))
+      : undefined
+    const directRepairAfterSha =
+      typeof parsed.directRepairAfterSha === 'string' && safeShaRe.test(parsed.directRepairAfterSha.trim())
+        ? parsed.directRepairAfterSha.trim().toLowerCase()
+        : undefined
+    const directRepairAfterShaLineage =
+      typeof parsed.directRepairAfterShaLineage === 'string' &&
+      allowedRepairLineages.has(parsed.directRepairAfterShaLineage as RepairAfterShaLineage)
+        ? (parsed.directRepairAfterShaLineage as RepairAfterShaLineage)
+        : undefined
+    return {
+      context: {
+        repo,
+        branch: parsed.branch,
+        mainSha: parsed.mainSha.toLowerCase(),
+        mainState: parsed.mainState,
+        observedAt: parsed.observedAt,
+        ...(repairPulls?.length ? { repairPulls } : {}),
+        ...(directRepairAfterSha && directRepairAfterShaLineage
+          ? { directRepairAfterSha, directRepairAfterShaLineage }
+          : {}),
+      },
+      stale: isObservedTimestampStale(parsed.observedAt, now, staleAfterMs),
+      ageMs,
+    }
+  } catch {
+    return { stale: true }
+  }
+}
+
+// Fail-closed offline/cache reader for `directRepairAfterSha` lineage:
+// returns cached lineage ONLY when observed context is fresh and matches both `directRepairAfterSha`
+// and `mainSha`. Stale/missing/mismatched cache returns `'unknown'` (keeps PR repair mode).
+export function observedRepairAfterShaLineage(
+  observed: { context?: ObservedBoardContext; stale: boolean },
+  policy: Pick<RepoPolicy, 'repairMode' | 'directRepairAfterSha'>,
+  mainSha?: string,
+): RepairAfterShaLineage | undefined {
+  if (policy.repairMode === 'pull_request' || !policy.directRepairAfterSha) return undefined
+  const afterLc = policy.directRepairAfterSha.trim().toLowerCase()
+  const shaLc = mainSha?.trim().toLowerCase()
+  if (shaLc && shaLc === afterLc) return 'same'
+  if (observed.stale || !observed.context) return 'unknown'
+  if (
+    observed.context.directRepairAfterSha?.toLowerCase() === afterLc &&
+    (!shaLc || observed.context.mainSha.toLowerCase() === shaLc) &&
+    observed.context.directRepairAfterShaLineage
+  ) {
+    return observed.context.directRepairAfterShaLineage
+  }
+  return 'unknown'
+}
+
+// Read-only observation from local coordination.sqlite without creating or mutating any DB file.
+// Returns liveness='unknown' whenever no local coordination DB or heartbeat row exists for this repo.
+export function readLocalWriterHeartbeat(
+  repository: string,
+  options?: { db?: DatabaseSync | null; dbPath?: string; now?: number; staleAfterMs?: number },
+): ObservedWriterHeartbeat {
+  const staleAfterMs = options?.staleAfterMs ?? WRITER_HEARTBEAT_STALE_MS
+  if (options?.db) {
+    return readWriterHeartbeat(options.db, repository, { now: options.now, staleAfterMs })
+  }
+  const dbPath = options?.dbPath ?? join(dataDir, 'coordination.sqlite')
+  if (!existsSync(dbPath)) {
+    return { observable: false, liveness: 'unknown', staleAfterMs }
+  }
+  let ro: DatabaseSync | undefined
+  try {
+    ro = new DatabaseSync(dbPath, { readOnly: true })
+    ro.exec('PRAGMA busy_timeout=5000')
+    return readWriterHeartbeat(ro, repository, { now: options?.now, staleAfterMs })
+  } catch {
+    return { observable: false, liveness: 'unknown', staleAfterMs }
+  } finally {
+    ro?.close()
+  }
 }
 
 export function fleetSlots(db: DatabaseSync, repository: string) {
@@ -283,14 +872,14 @@ export function fleetSlots(db: DatabaseSync, repository: string) {
     if (entry.status !== 'active') throw new FleetAuthError('Unregistered or revoked slot.')
     if (!entry.device && !entry.tokenHash)
       throw new FleetAuthError('Slot has no remote authentication proof.')
+    if (entry.tokenHash) {
+      if (!proof.token || !safeEqual(hashWorkerToken(proof.token), entry.tokenHash))
+        throw new FleetAuthError('Invalid worker token.')
+    }
     if (entry.device) {
       const node = typeof proof.node === 'function' ? await proof.node() : proof.node
       if (!node || !safeEqual(node, entry.device))
         throw new FleetAuthError('Unregistered device or slot.')
-    }
-    if (entry.tokenHash) {
-      if (!proof.token || !safeEqual(hashWorkerToken(proof.token), entry.tokenHash))
-        throw new FleetAuthError('Invalid worker token.')
     }
     return entry
   }
@@ -338,14 +927,17 @@ export function fleetSlots(db: DatabaseSync, repository: string) {
     if (!slotPattern.test(slot)) throw Error('Invalid worker slot.')
     ensureCoordinationTables()
     const released = atomic(() => releaseActiveLocked(slot))
-    wakeCoordinator()
+    const total = released.reservations + released.candidateChecks + released.slices + released.inspections
+    if (total > 0) {
+      recordWakeEvent(db, repo, 'slot_released', { slot, reason: 'operator_release_stopped', released: total })
+    }
     return { slot, released }
   }
 
   function revoke(slot: string, releaseStoppedWork = false) {
     if (!slotPattern.test(slot)) throw Error('Invalid worker slot.')
     if (releaseStoppedWork) ensureCoordinationTables()
-    return atomic(() => {
+    const result = atomic(() => {
       const existing = db.prepare('SELECT payload FROM fleet_slots WHERE repo=? AND slot=?').get(repo, slot)
       const now = Date.now()
       if (existing) {
@@ -366,6 +958,16 @@ export function fleetSlots(db: DatabaseSync, repository: string) {
       const released = releaseStoppedWork ? releaseActiveLocked(slot) : undefined
       return { slot, revoked: true, ...(released ? { released } : {}) }
     })
+    const total = result.released
+      ? result.released.reservations +
+        result.released.candidateChecks +
+        result.released.slices +
+        result.released.inspections
+      : 0
+    if (total > 0) {
+      recordWakeEvent(db, repo, 'slot_released', { slot, reason: 'operator_revoke', released: total })
+    }
+    return result
   }
 
   function recordContact(slot: string, client: WorkerClientInfo, now = Date.now()) {
@@ -484,10 +1086,36 @@ export async function tailscaleIPv4(): Promise<string | null> {
   }
 }
 
-async function who(ip: string): Promise<string> {
+export async function resolveTailscalePeer(
+  ip: string,
+  execWhois: (ip: string) => Promise<string> = async (targetIp) => {
+    const { stdout } = await run('tailscale', ['whois', '--json', targetIp], { timeout: 5000 })
+    return stdout
+  },
+): Promise<string> {
   if (!isTailscaleIPv4(ip)) throw new FleetAuthError('Tailscale peer required.')
-  const { stdout } = await run('tailscale', ['whois', '--json', ip], { timeout: 5000 })
-  return z.string().min(1).parse(JSON.parse(stdout).Node?.StableID)
+  let stdout: string
+  try {
+    stdout = await execWhois(ip)
+  } catch (error) {
+    if (error instanceof FleetAuthError || error instanceof PeerIdentityError) throw error
+    const detail = [(error as { stderr?: unknown })?.stderr, (error as Error)?.message]
+      .filter((v): v is string => typeof v === 'string' && v.length > 0)
+      .join(' ')
+    if (/no node found|not found|invalid ip/i.test(detail)) {
+      throw new FleetAuthError('Unrecognized Tailscale peer.')
+    }
+    throw new PeerIdentityError()
+  }
+  try {
+    return z.string().min(1).parse(JSON.parse(stdout).Node?.StableID)
+  } catch {
+    throw new FleetAuthError('Unrecognized Tailscale peer.')
+  }
+}
+
+async function who(ip: string): Promise<string> {
+  return resolveTailscalePeer(ip)
 }
 
 function bearerToken(header?: string) {
@@ -525,6 +1153,21 @@ export async function fleetRequest(
     if (isVerifierAction && !roles.some((r) => r !== 'build'))
       throw new FleetAuthError('Action outside assigned role.')
     const params = workerActions[action].parse(args)
+    if (action === 'work') {
+      const workParams = params as { mode?: 'auto' | 'build_only'; gates?: string[]; head?: string }
+      if (workParams.mode === 'build_only' && (workParams.gates?.length || workParams.head))
+        throw new ZodError([
+          {
+            code: 'custom',
+            path: ['mode'],
+            message: 'mode="build_only" cannot be combined with gates or head verification filters.',
+          },
+        ])
+      if (workParams.mode === 'build_only' && !roles.includes('build'))
+        throw new FleetAuthError('Action outside assigned role.')
+      if (workParams.head && !roles.some((r) => r !== 'build'))
+        throw new FleetAuthError('Action outside assigned role.')
+    }
     const dispatch = options?.run ?? (await import('./coordinator.ts')).coordinate
     if (action === 'take')
       await dispatch('register', { repo, role: 'implement', capabilities: roles }, slot)
@@ -536,14 +1179,26 @@ export async function fleetRequest(
       typeof params.waitSeconds === 'number'
         ? params.waitSeconds
         : 0
-    if (options?.signal?.aborted) return { next: 'wait', aborted: true }
+    if (options?.signal?.aborted) {
+      return {
+        next: 'wait',
+        aborted: true,
+        callCancelled: true,
+        workersAffected: false,
+        autoResume: false,
+      }
+    }
     let tokenBefore = options?.run && waitSec > 0 ? readWakeToken(options?.wakeFile) : ''
     let result = await dispatch(
       action,
-      { ...params, repo, ...(options?.run ? {} : { signal: options?.signal, wakeFile: options?.wakeFile }) },
+      {
+        ...(params as Record<string, unknown>),
+        repo,
+        ...(options?.run ? {} : { signal: options?.signal, wakeFile: options?.wakeFile }),
+      } as Parameters<typeof dispatch>[1],
       slot,
     )
-    if (['release', 'recover', 'candidate_recover', 'candidate_withdraw'].includes(action)) {
+    if (['release', 'recover', 'submit', 'candidate_recover', 'candidate_withdraw'].includes(action)) {
       wakeCoordinator(options?.wakeFile)
     }
     if (
@@ -561,11 +1216,17 @@ export async function fleetRequest(
         const woken = await waitForWake(remaining, options?.signal, options?.wakeFile, tokenBefore)
         if (!woken || options?.signal?.aborted) break
         tokenBefore = readWakeToken(options?.wakeFile)
-        result = await dispatch(action, { ...params, repo }, slot)
+        result = await dispatch(action, { ...(params as Record<string, unknown>), repo } as Parameters<typeof dispatch>[1], slot)
         if (!result || typeof result !== 'object' || (result as { next?: unknown }).next !== 'wait') break
       }
       if (result && typeof result === 'object' && (result as { next?: unknown }).next === 'wait') {
-        result = { ...(result as Record<string, unknown>), waitedMs: Math.max(0, Date.now() - started) }
+        result = {
+          ...(result as Record<string, unknown>),
+          waitedMs: Math.max(0, Date.now() - started),
+          ...(options?.signal?.aborted
+            ? { aborted: true, callCancelled: true, workersAffected: false, autoResume: false }
+            : {}),
+        }
       }
     }
     if (options?.workerClient && result && typeof result === 'object' && !Array.isArray(result)) {
@@ -690,6 +1351,7 @@ export async function host(
           contentType !== 'application/json'
         )
           return res.writeHead(403).end('{}')
+        let actionName = 'unknown'
         try {
           let body = ''
           req.setEncoding('utf8')
@@ -709,7 +1371,11 @@ export async function host(
           res.on('close', () => {
             if (!res.writableEnded) abort.abort()
           })
-          const result = await fleetRequest(repo, { node, token }, JSON.parse(body), {
+          const parsedBody = JSON.parse(body)
+          if (parsedBody && typeof parsedBody === 'object' && typeof (parsedBody as { action?: unknown }).action === 'string') {
+            actionName = (parsedBody as { action: string }).action.replace(/[^a-z0-9_]/gi, '').slice(0, 32) || 'unknown'
+          }
+          const result = await fleetRequest(repo, { node, token }, parsedBody, {
             db: opts.db,
             config: opts.config,
             wakeFile: opts.wakeFile,
@@ -719,21 +1385,103 @@ export async function host(
           })
           if (!res.writableEnded && !res.destroyed) res.end(JSON.stringify(result))
         } catch (error) {
-          if (error instanceof FleetAuthError)
+          if (error instanceof FleetAuthError) {
+            console.error(`[bakery-host] action=${actionName} status=403 code=unauthorized`)
             return res.writeHead(403).end(JSON.stringify({ error: 'Slot unauthorized or revoked.' }))
-          if (error instanceof SyntaxError || error instanceof ZodError)
+          }
+          if (error instanceof PeerIdentityError) {
+            console.error(
+              `[bakery-host] action=${actionName} status=503 code=peer_identity_unavailable retryAfterSec=${error.retryAfterSec}`,
+            )
+            res.setHeader('Retry-After', String(error.retryAfterSec))
+            return res.writeHead(503).end(
+              JSON.stringify({
+                code: 'peer_identity_unavailable',
+                retryable: true,
+                retryAfterSec: error.retryAfterSec,
+                error: error.message,
+              }),
+            )
+          }
+          if (error instanceof SyntaxError || error instanceof ZodError) {
+            console.error(`[bakery-host] action=${actionName} status=400 code=malformed`)
             return res.writeHead(400).end(JSON.stringify({ error: 'Malformed worker request.' }))
+          }
+          if (error instanceof GitHubRateLimitError) {
+            const retrySec = error.retryAfterSec ?? 5
+            console.error(`[bakery-host] action=${actionName} status=503 code=rate_limited retryAfterSec=${retrySec}`)
+            try {
+              recordEvent(viewerDb, repo, 'rate_limited', { action: actionName, retryAfterSec: retrySec })
+            } catch {
+              // Never allow telemetry write failures to obscure the retryable 503 response.
+            }
+            res.setHeader('Retry-After', String(retrySec))
+            return res.writeHead(503).end(
+              JSON.stringify({
+                code: 'rate_limited',
+                retryable: true,
+                retryAfterSec: retrySec,
+                error: 'GitHub API rate limit reached on the coordinator. Retry shortly without releasing work.',
+              }),
+            )
+          }
+          if (error instanceof GitHubTransientError) {
+            console.error(
+              `[bakery-host] action=${actionName} status=503 code=${error.code} retryAfterSec=${error.retryAfterSec}`,
+            )
+            res.setHeader('Retry-After', String(error.retryAfterSec))
+            return res.writeHead(503).end(
+              JSON.stringify({
+                code: error.code,
+                retryable: true,
+                retryableSameRequest: true,
+                retryAfterSec: error.retryAfterSec,
+                error: error.message,
+              }),
+            )
+          }
+          if (error instanceof GitTransientError) {
+            const status = error.retryableSameRequest ? 503 : 409
+            console.error(
+              `[bakery-host] action=${actionName} status=${status} code=${error.code} stage=${error.stage} retryableSameRequest=${error.retryableSameRequest}`,
+            )
+            if (error.retryableSameRequest) res.setHeader('Retry-After', String(error.retryAfterSec))
+            return res.writeHead(status).end(
+              JSON.stringify({
+                code: error.code,
+                stage: error.stage,
+                retryable: error.retryableSameRequest,
+                retryableSameRequest: error.retryableSameRequest,
+                ...(error.retryableSameRequest ? { retryAfterSec: error.retryAfterSec } : {}),
+                error: error.message,
+              }),
+            )
+          }
           if (
             error instanceof Error &&
             (error.message === 'Stale or empty result. Stop and release.' ||
-              error.message === 'Reconcile the prior assignment.')
-          )
+              error.message === 'Reconcile the prior assignment.' ||
+              error.message === 'Stale or expired candidate check. Stop and release.' ||
+              error.message === 'Batch changed or blocked. Stop and release.')
+          ) {
+            console.error(`[bakery-host] action=${actionName} status=409 code=stale_assignment`)
             return res.writeHead(409).end(
               JSON.stringify({
                 code: 'stale_assignment',
                 error: 'Assignment superseded or expired. Stop work and release with verdict released.',
               }),
             )
+          }
+          if (error instanceof Error && error.message.startsWith('Missing required consumer verification(s)')) {
+            console.error(`[bakery-host] action=${actionName} status=409 code=missing_verified_consumers`)
+            return res.writeHead(409).end(
+              JSON.stringify({
+                code: 'missing_verified_consumers',
+                error: error.message,
+              }),
+            )
+          }
+          console.error(`[bakery-host] action=${actionName} status=409 reason=${JSON.stringify(safeLogReason(error))}`)
           res.writeHead(409).end(JSON.stringify({ error: 'Request refused. Reconcile on the coordinator.' }))
         }
       })

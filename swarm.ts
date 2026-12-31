@@ -1,4 +1,6 @@
 import { isDirectFleet, type Dashboard } from './coordinator.ts'
+import { effectiveRepairMode, isProtectedPullBranch, repoPolicy } from './repoPolicy.ts'
+import { buildPullToolPreflight, type PullToolPreflight, type ScopeCompanionWarning } from './triage.ts'
 
 import type { Ticket } from './src/issues.ts'
 
@@ -12,6 +14,7 @@ type Brief = { base: string; done: string } & (
       url: string
       head: string
       check: string
+      toolPreflight: PullToolPreflight
       claimRequired: true
     }
   | { kind: 'inspect_main'; readOnly: true; branch: string; checks: Live['main']['problems'] }
@@ -23,6 +26,12 @@ type Brief = { base: string; done: string } & (
       url: string
       head: string
       target: string
+      sourceBranch: string | null
+      author?: string
+      mergeable?: string
+      editEligible: boolean
+      editPath: 'incremental_edit' | 'replacement_from_main' | 'ineligible'
+      editInfeasibleReason?: string
       overlaps: number[]
       waitingHours: number | null
       dependsOn: number[]
@@ -32,19 +41,63 @@ type Brief = { base: string; done: string } & (
       profile?: Live['pulls'][number]['profile']
       train?: Live['pulls'][number]['train']
       failedChecks: string[]
+      toolPreflight: PullToolPreflight
+      repairPriority?: boolean
+      nonMutatingDuringMainHold?: boolean
     }
-  | (Issue & { kind: 'triage'; readOnly: true; track?: string })
+  | {
+      kind: 'edit_pull'
+      claimRequired: true
+      readOnly: false
+      number: number
+      url: string
+      head: string
+      target: string
+      headRef: string
+      author: string
+      draft: boolean
+      mergeable?: string
+      overlaps: number[]
+      failedChecks: string[]
+      blocker?: string
+      toolPreflight: PullToolPreflight
+    }
+  | (Issue & {
+      kind: 'triage'
+      readOnly: true
+      track?: string
+      scopeWarnings?: ScopeCompanionWarning[]
+      nonMutatingDuringMainHold?: boolean
+    })
   | (Issue & {
       kind: 'candidate'
       branch: string
       capability: string | null
       track?: string
       scope: Ticket['scope']
+      scopeWarnings?: ScopeCompanionWarning[]
+      requiredConsumers?: string[]
+      claimRequired: true
+    })
+  | (Issue & {
+      kind: 'repair_pr' | 'repair'
+      branch: string
+      capability: string | null
+      track?: string
+      scope: Ticket['scope']
+      scopeWarnings?: ScopeCompanionWarning[]
+      requiredConsumers?: string[]
+      delivery: 'pull_request' | 'direct'
       claimRequired: true
     })
 )
 
-export function frame(board: Dashboard, limit: number, reservationOnly = false) {
+export function frame(
+  board: Dashboard,
+  limit: number,
+  reservationOnly = false,
+  options?: { canEditPull?: boolean },
+) {
   const common = {
     repo: board.repo,
     reservationOnly,
@@ -55,8 +108,58 @@ export function frame(board: Dashboard, limit: number, reservationOnly = false) 
     ...(board.runtime ? { runtime: board.runtime } : {}),
   }
   const briefs: Brief[] = []
-  if (board.stale === true) return { ...common, stale: true, truncated: false, reason: board.error, briefs }
+  if (board.stale === true)
+    return {
+      ...common,
+      stale: true,
+      truncated: false,
+      boardTruncated: false,
+      briefsTruncated: false,
+      totalBriefs: 0,
+      reason: board.error,
+      briefs,
+    }
   const { main, branch, pulls, ready, held } = board
+  limit = Math.min(limit, board.team?.maxActive ?? limit)
+  const available = Math.max(0, limit - board.progress.active)
+  if (
+    board.runtime?.staleSession ||
+    board.recovery?.diagnostics?.pause.state === 'orchestrator_paused' ||
+    board.recovery?.diagnostics?.pause.state === 'orchestrator_goal_cleared'
+  ) {
+    return {
+      ...common,
+      stale: false,
+      branch,
+      main,
+      progress: board.progress,
+      recovery: board.recovery,
+      saturation: board.recovery.saturation,
+      approvals: board.approvals,
+      ...(board.inheritedFailureWaitlist?.length
+        ? { inheritedFailureWaitlist: board.inheritedFailureWaitlist }
+        : {}),
+      ...('trainExecutor' in board && board.trainExecutor ? { trainExecutor: board.trainExecutor } : {}),
+      ...('activeTrain' in board && board.activeTrain ? { activeTrain: board.activeTrain } : {}),
+      awaitingMain: board.team?.awaitingMain ?? [],
+      handoffs: pulls.flatMap((p) =>
+        'handoff' in p && p.handoff ? [{ ...p.handoff, gate: p.nextAction }] : [],
+      ),
+      capacity: { total: limit, active: board.progress.active, available },
+      truncated: board.truncated,
+      boardTruncated: board.truncated,
+      briefsTruncated: false,
+      totalBriefs: 0,
+      briefs: [],
+      held: held.map(({ number, reason, owner, scopeWarnings, dependencyPostMerge }) => ({
+        number,
+        reason,
+        owner,
+        ...(scopeWarnings?.length ? { scopeWarnings } : {}),
+        ...(dependencyPostMerge ? { dependencyPostMerge } : {}),
+      })),
+    }
+  }
   const mainBlocksSwarm = isDirectFleet(board.direct)
     ? main.state !== 'passed' && main.state !== 'pending'
     : main.state !== 'passed'
@@ -69,8 +172,7 @@ export function frame(board: Dashboard, limit: number, reservationOnly = false) 
       checks: main.problems,
       done: 'Identify the blocking check, owner and next action. No reruns.',
     })
-  limit = Math.min(limit, board.team?.maxActive ?? limit)
-  const available = Math.max(0, limit - board.progress.active)
+  const policy = repoPolicy(board.repo)
   if (!board.truncated)
     for (const handoff of board.team?.work ?? []) {
       if (handoff.next !== 'Verify changes') continue
@@ -90,18 +192,44 @@ export function frame(board: Dashboard, limit: number, reservationOnly = false) 
           head: p.head,
           base: p.base,
           check,
-          done: 'Reserve via bakery_take as an independent verifier. Use only the returned assignment. Report evidence with bakery_report_check.',
+          toolPreflight: buildPullToolPreflight(p.head, policy.toolCacheRules, {
+            prBaseSha: p.prBaseSha,
+            targetSha: p.base,
+          }),
+          done: 'Reserve via bakery_take as an independent verifier. Verify tool versions and recompute test/shard assignments against target PR head (isolated rebuild on mismatch; no global env mutation). Use only the returned assignment and report evidence with bakery_report_check.',
         })
       }
     }
+  const canEditPull = options?.canEditPull ?? !reservationOnly
+  const isEditEligiblePull = (p: Live['pulls'][number]) =>
+    canEditPull &&
+    p.source !== null &&
+    Boolean(p.author) &&
+    p.nextAction !== 'Parked' &&
+    p.editEligible !== false &&
+    p.editPath !== 'replacement_from_main' &&
+    p.editPath !== 'ineligible' &&
+    !isProtectedPullBranch(p.source, branch, policy)
+  const isRepairLabelList = (labels: readonly string[]) =>
+    labels.some((l) => /^(?:bakery:repair|queue:\s*repair)$/i.test(l.trim()))
+  const mainFailing = main.state === 'failed' || main.state === 'cancelled'
   const inspections: Brief[] = []
-  for (const p of pulls.filter(
-    (p) =>
-      !('handoff' in p && p.handoff) &&
-      !p.inspection &&
-      p.nextAction !== 'Parked' &&
-      (!p.draft || p.blocker || p.review === 'CHANGES_REQUESTED' || ['FAILURE', 'ERROR'].includes(p.ci)),
-  ))
+  const inspectCandidates = pulls
+    .filter(
+      (p) =>
+        !('handoff' in p && p.handoff) &&
+        !p.inspection &&
+        p.nextAction !== 'Parked' &&
+        (isRepairLabelList(p.labels) ||
+          !p.draft ||
+          p.blocker ||
+          p.mergeable === 'CONFLICTING' ||
+          p.review === 'CHANGES_REQUESTED' ||
+          ['FAILURE', 'ERROR'].includes(p.ci)),
+    )
+    .sort((a, b) => Number(isRepairLabelList(b.labels)) - Number(isRepairLabelList(a.labels)))
+  for (const p of inspectCandidates) {
+    const isRepairPr = isRepairLabelList(p.labels)
     inspections.push({
       kind: 'inspect_pull',
       claimRequired: board.authority === 'local-coordinator-only',
@@ -111,6 +239,17 @@ export function frame(board: Dashboard, limit: number, reservationOnly = false) 
       head: p.head,
       base: p.base,
       target: p.target,
+      sourceBranch: p.source,
+      ...(p.author ? { author: p.author } : {}),
+      ...(p.mergeable ? { mergeable: p.mergeable } : {}),
+      editEligible: isEditEligiblePull(p),
+      editPath:
+        p.editPath === 'replacement_from_main'
+          ? 'replacement_from_main'
+          : isEditEligiblePull(p)
+            ? 'incremental_edit'
+            : 'ineligible',
+      ...(p.editInfeasibleReason ? { editInfeasibleReason: p.editInfeasibleReason } : {}),
       overlaps: p.overlaps,
       waitingHours: p.waitingHours,
       dependsOn: p.dependsOn,
@@ -123,10 +262,107 @@ export function frame(board: Dashboard, limit: number, reservationOnly = false) 
       profile: p.profile,
       train: p.train,
       failedChecks: p.failedChecks,
-      done: 'Call bakery_gate for this PR. Check the target branch and confirm both SHAs and report blockers. No approval or merge.',
+      toolPreflight: buildPullToolPreflight(p.head, policy.toolCacheRules, {
+        prBaseSha: p.prBaseSha,
+        targetSha: p.base,
+      }),
+      ...(mainFailing && isRepairPr ? { repairPriority: true } : {}),
+      ...(mainBlocksSwarm ? { nonMutatingDuringMainHold: true } : {}),
+      done:
+        mainFailing && isRepairPr
+          ? 'Priority existing repair PR (do not duplicate): verify exact head/base/full CI via bakery_gate, record independent non-author review evidence, and follow authorized independent audit/approval without bypassing checks or self-approving.'
+          : 'Call bakery_gate for this PR. Verify tool/cache versions and recompute test/shard assignments against target PR head (isolated rebuild only on mismatch; no global env mutation), check target branch/SHAs, and report blockers. No approval or merge.',
     })
-  const work: Brief[] = []
-  if (board.authority === 'local-coordinator-only') {
+  }
+  const pullEdits: Brief[] = []
+  if (board.authority === 'local-coordinator-only' && canEditPull) {
+    for (const p of pulls.filter(
+      (p) =>
+        !('handoff' in p && p.handoff) &&
+        p.inspection?.outcome === 'blocked' &&
+        !('inheritedFailure' in p && p.inheritedFailure?.doNotDuplicateFixOnPull) &&
+        isEditEligiblePull(p),
+    )) {
+      pullEdits.push({
+        kind: 'edit_pull',
+        claimRequired: true,
+        readOnly: false,
+        number: p.number,
+        url: p.url,
+        head: p.head,
+        base: p.base,
+        target: p.target,
+        headRef: p.source!,
+        author: p.author!,
+        draft: p.draft,
+        ...(p.mergeable ? { mergeable: p.mergeable } : {}),
+        overlaps: p.overlaps,
+        failedChecks: p.failedChecks,
+        ...(p.inspection?.evidence ? { blocker: p.inspection.evidence } : {}),
+        toolPreflight: buildPullToolPreflight(p.head, policy.toolCacheRules, {
+          prBaseSha: p.prBaseSha,
+          targetSha: p.base,
+        }),
+        done: 'Reserve via bakery_claim_pull(mode="edit", author, paths) on the existing PR head/base. Preflight tool/cache versions and recompute test/shard assignments against target PR head (rebuild ONLY in this isolated worktree on mismatch; no global env mutation or check weakening), use bounded bakery_renew_pull with sanitized progress before expiry if needed (immediately rotating fence), push a single fast-forward fix within paths (no new PR, no approval/train bypass), then call bakery_finish_pull(outcome="updated", newHead).',
+      })
+    }
+  }
+  const work: Brief[] = [...pullEdits]
+  const hasOpenRepairPr = pulls.some((p) => isRepairLabelList(p.labels))
+  const swarmRepairMode = effectiveRepairMode(policy, isDirectFleet(board.direct), {
+    failingSha: main.sha,
+    hasOpenRepairPull: hasOpenRepairPr,
+    directRepairAfterShaLineage: board.recovery?.main?.directRepairAfterShaLineage,
+  })
+  if (board.authority === 'local-coordinator-only' && mainFailing && !board.truncated) {
+    const hasActiveRepair =
+      hasOpenRepairPr ||
+      board.reservations.some((r) => !r.candidate && Boolean(r.repairBase)) ||
+      Boolean(
+        board.direct?.candidates.some(
+          (c) => c.repair && c.repairBase === main.sha && (c.state === 'queued' || c.state === 'batched'),
+        ),
+      )
+    if (!hasActiveRepair) {
+      const repairCandidate = [...ready, ...held.filter((h) => h.reason === 'capacity')].find((r) => {
+        if (!isRepairLabelList(r.labels) || !r.scope?.paths.length) return false
+        const contract = r.scope.repair
+        return Boolean(
+          contract &&
+            contract.failingSha.toLowerCase() === main.sha.toLowerCase() &&
+            contract.repro?.trim() &&
+            contract.verify?.trim(),
+        )
+      })
+      if (repairCandidate) {
+        work.push({
+          kind: swarmRepairMode === 'pull_request' ? 'repair_pr' : 'repair',
+          number: repairCandidate.number,
+          url: repairCandidate.url,
+          revision: repairCandidate.revision,
+          capability: repairCandidate.assign,
+          track: repairCandidate.track,
+          scope: repairCandidate.scope,
+          ...(repairCandidate.scopeWarnings?.length ? { scopeWarnings: repairCandidate.scopeWarnings } : {}),
+          ...(repairCandidate.requiredConsumers?.length
+            ? { requiredConsumers: repairCandidate.requiredConsumers }
+            : {}),
+          base: main.sha,
+          branch,
+          delivery: swarmRepairMode,
+          claimRequired: true,
+          done:
+            swarmRepairMode === 'pull_request'
+              ? 'Reserve single isolated repair PR bound to failing ' +
+                main.sha.slice(0, 7) +
+                '. Open a PR labeled bakery:repair referencing Fixes #' +
+                repairCandidate.number +
+                ' (never apply audit-only labels such as queue: repair) within scope paths, stop work, and call bakery_submit to idempotently hand off the PR and release the claim; do not call candidate_submit or bypass independent PR review, CI, or approval.'
+              : 'Claim single scoped repair issue for failing ' + main.sha.slice(0, 7) + ' before work.',
+        })
+      }
+    }
+  } else if (board.authority === 'local-coordinator-only' && !mainBlocksSwarm) {
     for (const r of ready)
       work.push({
         kind: 'candidate',
@@ -136,13 +372,15 @@ export function frame(board: Dashboard, limit: number, reservationOnly = false) 
         capability: r.assign,
         track: r.track,
         scope: r.scope,
+        ...(r.scopeWarnings?.length ? { scopeWarnings: r.scopeWarnings } : {}),
+        ...(r.requiredConsumers?.length ? { requiredConsumers: r.requiredConsumers } : {}),
         base: main.sha,
         branch,
         claimRequired: true,
         done: reservationOnly ? 'Reserve only. Do not start implementation.' : 'Claim before any work. Verify the issue acceptance criteria and report evidence for the exact commit.',
       })
   }
-  if (board.authority !== 'local-coordinator-only' || !ready.length) {
+  if (board.authority !== 'local-coordinator-only' || (!mainBlocksSwarm && !ready.length)) {
     for (const r of [
       ...ready,
       ...held.filter((h) => h.reason === 'triage' || h.reason === 'declare_scope'),
@@ -150,12 +388,29 @@ export function frame(board: Dashboard, limit: number, reservationOnly = false) 
       work.push({
         kind: 'triage',
         track: r.track,
+        ...(r.scopeWarnings?.length ? { scopeWarnings: r.scopeWarnings } : {}),
         readOnly: true,
         number: r.number,
         url: r.url,
         revision: r.revision,
         base: main.sha,
         done: 'Inspect the GitHub issue and propose independent scope, dependencies and acceptance evidence. Do not edit.',
+      })
+    }
+  } else if (mainBlocksSwarm) {
+    // While main is failing, write candidates remain blocked; allow non-conflicting read-only triage/scope prep.
+    for (const r of held.filter((h) => h.reason === 'triage' || h.reason === 'declare_scope')) {
+      work.push({
+        kind: 'triage',
+        track: r.track,
+        ...(r.scopeWarnings?.length ? { scopeWarnings: r.scopeWarnings } : {}),
+        readOnly: true,
+        nonMutatingDuringMainHold: true,
+        number: r.number,
+        url: r.url,
+        revision: r.revision,
+        base: main.sha,
+        done: 'Read-only non-conflicting triage during failing-main hold: inspect issue scope, companion paths, and dependencies. Do not claim or edit.',
       })
     }
   }
@@ -172,13 +427,27 @@ export function frame(board: Dashboard, limit: number, reservationOnly = false) 
     recovery: board.recovery,
     saturation: board.recovery.saturation,
     approvals:board.approvals,
+    ...(board.inheritedFailureWaitlist?.length
+      ? { inheritedFailureWaitlist: board.inheritedFailureWaitlist }
+      : {}),
+    ...('trainExecutor' in board && board.trainExecutor ? { trainExecutor: board.trainExecutor } : {}),
+    ...('activeTrain' in board && board.activeTrain ? { activeTrain: board.activeTrain } : {}),
     awaitingMain: board.team?.awaitingMain ?? [],
     handoffs: pulls.flatMap((p) =>
       'handoff' in p && p.handoff ? [{ ...p.handoff, gate: p.nextAction }] : [],
     ),
     capacity: { total: limit, active: board.progress.active, available },
-    truncated: board.truncated || briefs.length > available,
+    truncated: board.truncated,
+    boardTruncated: board.truncated,
+    briefsTruncated: briefs.length > available,
+    totalBriefs: briefs.length,
     briefs: briefs.slice(0, available),
-    held: held.map(({ number, reason, owner }) => ({ number, reason, owner })),
+    held: held.map(({ number, reason, owner, scopeWarnings, dependencyPostMerge }) => ({
+      number,
+      reason,
+      owner,
+      ...(scopeWarnings?.length ? { scopeWarnings } : {}),
+      ...(dependencyPostMerge ? { dependencyPostMerge } : {}),
+    })),
   }
 }

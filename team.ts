@@ -4,7 +4,14 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { reservations, type Claim, type TaskIdentity } from './queue.ts'
 import { inspections } from './inspection.ts'
+import { isExcludedPull, repoPolicy } from './repoPolicy.ts'
 import type { PullSummary } from './delivery.ts'
+import {
+  readWakeEvents,
+  readWakeToken,
+  recordOrchestratorConsumerHeartbeat,
+  waitForWake,
+} from './telemetry.ts'
 
 export const capacityFull = 'Coordinator capacity reached. Wait for a free slot.'
 
@@ -81,16 +88,74 @@ export function team(db: DatabaseSync, repo: string) {
   }
   const readRevision = db.prepare('SELECT revision FROM queue_changes WHERE repo=?')
   const cursor = () => Number(readRevision.get(repo)?.revision ?? 0)
-  async function wait(after: number, seconds: number) {
+  async function wait(
+    after: number,
+    seconds: number,
+    signal?: AbortSignal,
+    options?: { afterEventId?: number; consumerId?: string; wakeFile?: string },
+  ) {
+    const startEvents = readWakeEvents(db, repo, { afterId: options?.afterEventId })
+    const baselineEventId = options?.afterEventId ?? startEvents.latestEventId
+    if (options?.consumerId && !signal?.aborted) {
+      recordOrchestratorConsumerHeartbeat(db, repo, options.consumerId, {
+        state: 'active',
+        lastEventId: startEvents.lastEventId,
+      })
+    }
+    const hasNewEvent = () => {
+      if (options?.afterEventId === undefined) return false
+      return readWakeEvents(db, repo, { afterId: options.afterEventId, limit: 1 }).events.length > 0
+    }
+    if (signal?.aborted) {
+      const revision = cursor()
+      const currentEvents = readWakeEvents(db, repo, { afterId: baselineEventId })
+      return {
+        changed: revision !== after || currentEvents.events.length > 0,
+        cursor: revision,
+        lastEventId: currentEvents.lastEventId,
+        ...(currentEvents.hasMore ? { hasMore: true as const } : {}),
+        events: currentEvents.events,
+        triggers: [...new Set(currentEvents.events.map((e) => e.kind))],
+        scope: 'local-reservations',
+        next: 'refresh_required',
+        callCancelled: true as const,
+        workersAffected: false as const,
+        autoResume: false as const,
+      }
+    }
     const deadline = performance.now() + seconds * 1000
-    while (cursor() === after && performance.now() < deadline)
-      await sleep(Math.min(500, deadline - performance.now()))
+    let tokenBefore = readWakeToken(options?.wakeFile)
+    while (cursor() === after && !hasNewEvent() && performance.now() < deadline && !signal?.aborted) {
+      const remaining = Math.max(0, deadline - performance.now())
+      if (remaining <= 0) break
+      await waitForWake(Math.min(500, remaining), signal, options?.wakeFile, tokenBefore)
+      tokenBefore = readWakeToken(options?.wakeFile)
+    }
     const revision = cursor()
+    const currentEvents = readWakeEvents(db, repo, { afterId: baselineEventId })
+    if (options?.consumerId && !signal?.aborted) {
+      recordOrchestratorConsumerHeartbeat(db, repo, options.consumerId, {
+        state: 'active',
+        lastEventId: currentEvents.lastEventId,
+      })
+    }
+    const cancelled = Boolean(signal?.aborted)
     return {
-      changed: revision !== after,
+      changed: revision !== after || currentEvents.events.length > 0,
       cursor: revision,
+      lastEventId: currentEvents.lastEventId,
+      ...(currentEvents.hasMore ? { hasMore: true as const } : {}),
+      events: currentEvents.events,
+      triggers: [...new Set(currentEvents.events.map((e) => e.kind))],
       scope: 'local-reservations',
       next: 'refresh_required',
+      ...(cancelled
+        ? {
+            callCancelled: true as const,
+            workersAffected: false as const,
+            autoResume: false as const,
+          }
+        : {}),
     }
   }
   function atomic<T>(run: () => T) {
@@ -192,20 +257,79 @@ export function team(db: DatabaseSync, repo: string) {
       return report
     })
   }
-  function submit(agent: string, issue: number, fence: string, pull: LivePull, evidence: string) {
+  function replaySubmit(
+    agent: string,
+    issue: number,
+    fence: string,
+    pullNumber: number,
+    head: string,
+    base: string,
+    evidence: string,
+    author?: string,
+  ): (Report & {
+    author?: string
+    repair?: boolean
+    repairBase?: string
+    delivery?: 'pull_request' | 'direct'
+    files?: string[]
+    labels?: string[]
+  }) | null {
+    const old = db.prepare('SELECT payload FROM reports WHERE repo=? AND fence=?').get(repo, fence)
+    if (!old) return null
+    const parsed = JSON.parse(String(old.payload))
+    if (
+      parsed.agent !== agent ||
+      parsed.issue !== issue ||
+      parsed.number !== pullNumber ||
+      parsed.head !== head ||
+      parsed.base !== base ||
+      parsed.evidence !== evidence ||
+      (author && parsed.author && String(parsed.author).toLowerCase() !== author.trim().toLowerCase())
+    ) {
+      throw Error('Report changed. Reconcile the original submission.')
+    }
+    return parsed
+  }
+  function submit(
+    agent: string,
+    issue: number,
+    fence: string,
+    pull: LivePull,
+    evidence: string,
+    extra?: {
+      author?: string
+      repair?: boolean
+      repairBase?: string
+      delivery?: 'pull_request' | 'direct'
+      files?: string[]
+      labels?: string[]
+    },
+  ) {
     return atomic(() => {
-      const old = db.prepare('SELECT payload FROM reports WHERE repo=? AND fence=?').get(repo, fence)
-      const report = { agent, issue, number: pull.number, head: pull.head, base: pull.base, evidence }
-      if (old) {
-        const { at, task, ...saved } = JSON.parse(String(old.payload))
-        if (JSON.stringify(saved) !== JSON.stringify(report))
-          throw Error('Report changed. Reconcile the original submission.')
-        return { ...saved, task, at } as Report
-      }
+      const replayed = replaySubmit(agent, issue, fence, pull.number, pull.head, pull.base, evidence, extra?.author)
+      if (replayed) return replayed
       const claim = jobs.list().find((j) => j.number === issue && j.owner === agent && j.fence === fence)
       if (!claim || claim.expires <= Date.now() || !pull.issues.includes(issue) || !evidence.trim())
         throw Error('An active reservation and an explicitly linked PR are required.')
+      const resRow = db
+        .prepare("SELECT request FROM reservations WHERE repo=? AND number=? AND released=0 AND json_extract(payload,'$.fence')=?")
+        .get(repo, issue, fence) as { request?: string } | undefined
       const { number, scope, parentUrl, assignment } = claim
+      const report = {
+        agent,
+        issue,
+        number: pull.number,
+        head: pull.head,
+        base: pull.base,
+        evidence,
+        ...(resRow?.request ? { requestId: resRow.request } : {}),
+        ...(extra?.author ? { author: extra.author } : {}),
+        ...(extra?.repair ? { repair: true } : {}),
+        ...(extra?.repairBase ? { repairBase: extra.repairBase } : {}),
+        ...(extra?.delivery ? { delivery: extra.delivery } : {}),
+        ...(extra?.files?.length ? { files: extra.files } : {}),
+        ...(extra?.labels?.length ? { labels: extra.labels } : {}),
+      }
       const saved = { ...report, task: { number, scope, parentUrl, assignment }, at: Date.now() }
       jobs.finish(issue, fence, true)
       db.prepare('INSERT INTO reports VALUES(?,?,?)').run(repo, fence, JSON.stringify(saved))
@@ -215,7 +339,7 @@ export function team(db: DatabaseSync, repo: string) {
   const same = (p: Work, q: Work) => p.number === q.number && p.head === q.head && p.base === q.base
   function linked(p: LivePull, agent: string, submitted: Report[]) {
     return (
-      !p.labels.includes('queue: waiting') &&
+      !isExcludedPull(p.labels, repoPolicy(repo)) &&
       submitted.some((r) => r.number === p.number && r.head === p.head && p.issues.includes(r.issue)) &&
       !submitted.some((r) => r.number === p.number && r.agent === agent)
     )
@@ -314,7 +438,7 @@ export function team(db: DatabaseSync, repo: string) {
       const next =
         report.head !== p.head || !p.issues.includes(report.issue)
           ? 'Refresh handoff'
-          : p.labels.includes('queue: waiting')
+          : isExcludedPull(p.labels, repoPolicy(repo))
             ? 'Parked'
             : reserved.some((r) => r.number === p.number && r.outcome === 'active')
               ? 'Finish existing inspection'
@@ -399,6 +523,7 @@ export function team(db: DatabaseSync, repo: string) {
     task: (issue: number) => reports().find((r) => r.issue === issue)?.task,
     recover,
     refresh,
+    replaySubmit,
     submit,
     take,
     finish,

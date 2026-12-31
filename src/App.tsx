@@ -11,7 +11,23 @@ import { Markdown } from './Markdown'
 import { AppState, Platform } from '@bake-native/core'
 import { Welcome } from './Welcome'
 import { Settings } from './Settings'
-import { ios, auth, mobileRequest, openLink, desktopRequest } from './mobile'
+import { HostConnect } from './HostConnect'
+import { QrScanner } from './QrScanner'
+import { parsePairingUrl, type HostSession, type PairingPayload } from './hostPairing.ts'
+import {
+  ios,
+  auth,
+  mobileRequest,
+  hostRequest,
+  openLink,
+  desktopRequest,
+  readHostSession,
+  clearHostCache,
+  disconnectHostSession,
+  consumePendingPairUrl,
+  pairWithHost,
+  HostUnauthorizedError,
+} from './mobile'
 import { readTimeout } from './readTimeout'
 import { normalizeLastView, sameLastView, type LastView } from './lastView.ts'
 import './styles.css'
@@ -147,7 +163,7 @@ function Branch({item, tree, expanded, toggle, select, current, compact, depth=0
   )
 }
 
-function Detail({ item, select, close, save, error }) {
+function Detail({ item, select, close, save, error, readOnly = false }) {
   const b = item.branch
   const {width} = useWindowDimensions()
   return (
@@ -162,7 +178,7 @@ function Detail({ item, select, close, save, error }) {
           {!!item.url && <Action icon="github" label="Open issue on GitHub" on={() => openLink(item.url)} />}
           <Action icon="close" on={close} />
         </view>
-        {!!item.title && <Editor item={item} save={save} />}
+        {!!item.title && <Editor item={item} save={save} readOnly={readOnly} />}
         {!!item.labels?.length && <text>{item.labels.join('  ')}</text>}
         {item.parent && (
           <Action
@@ -244,29 +260,198 @@ function WindowHeader({ title }: { title?: string }) {
 
 export default function App() {
   const [account, change] = useState(null)
+  const [hostSession, setHostSession] = useState<HostSession | null>(null)
+  const [hostReady, setHostReady] = useState(!ios)
+  const [standaloneMode, setStandaloneMode] = useState(false)
+  const [scannerOpen, setScannerOpen] = useState(false)
+  const [pendingPair, setPendingPair] = useState<{ rawUrl: string; parsed: PairingPayload } | null>(null)
+  const [confirmBusy, setConfirmBusy] = useState(false)
+  const [deepLinkError, setDeepLinkError] = useState('')
   const [failed, fail] = useState(false)
+  const hostSessionRef = useRef<HostSession | null>(null)
+  hostSessionRef.current = hostSession
+
+  const checkPendingDeepLink = useCallback(async () => {
+    if (!ios) return
+    const pending = await consumePendingPairUrl()
+    if (!pending) return
+    setDeepLinkError('')
+    try {
+      const parsed = parsePairingUrl(pending)
+      setScannerOpen(false)
+      setPendingPair({ rawUrl: pending, parsed })
+    } catch (error) {
+      setDeepLinkError(error instanceof Error ? error.message : 'Invalid Bakery pairing link.')
+    }
+  }, [])
+
   useEffect(() => {
     auth('status')
       .then(change)
       .catch(() => fail(true))
-  }, [])
-  if (!account)
+    if (ios) {
+      readHostSession()
+        .then((session) => setHostSession(session))
+        .catch(() => {})
+        .finally(() => {
+          setHostReady(true)
+          void checkPendingDeepLink()
+        })
+      const sub = AppState.addEventListener('change', (state) => {
+        if (state === 'active') void checkPendingDeepLink()
+      })
+      const timer = setInterval(() => {
+        if (AppState.currentState !== 'background') void checkPendingDeepLink()
+      }, 1000)
+      return () => {
+        sub.remove()
+        clearInterval(timer)
+      }
+    }
+  }, [checkPendingDeepLink])
+
+  async function disconnectHost() {
+    const current = hostSessionRef.current
+    setHostSession(null)
+    await disconnectHostSession(current)
+  }
+
+  function handlePaired(session: HostSession) {
+    const previous = hostSessionRef.current
+    setScannerOpen(false)
+    setPendingPair(null)
+    setStandaloneMode(false)
+    setHostSession(session)
+    if (previous && previous.sessionId !== session.sessionId) {
+      void clearHostCache(previous)
+    }
+  }
+
+  async function confirmPendingPair() {
+    if (!pendingPair || confirmBusy) return
+    setConfirmBusy(true)
+    setDeepLinkError('')
+    try {
+      const session = await pairWithHost(pendingPair.rawUrl, { deviceName: 'iPhone' })
+      handlePaired(session)
+    } catch (error) {
+      setPendingPair(null)
+      setDeepLinkError(error instanceof Error ? error.message : 'Could not pair with host.')
+    } finally {
+      setConfirmBusy(false)
+    }
+  }
+
+  const pairConfirmModal = ios && pendingPair && (
+    <view className="absolute inset-0 bg-[#111216]/60 items-center justify-center p-5">
+      <view className="surface bg-white w-full max-w-[360px] p-5 gap-3">
+        <view className="flex-row items-center gap-2">
+          <Icon name="qr" />
+          <text className="text-[16px] font-semibold text-ink flex-1">Connect to Bakery host?</text>
+        </view>
+        <text className="text-xs text-muted leading-[18px]">
+          Confirm you want to sign in as a read-only viewer on{' '}
+          {pendingPair.parsed.hostName || 'this Bakery host'}.
+        </text>
+        <view className="rounded-lg bg-card p-3 gap-1 border border-divider">
+          {!!pendingPair.parsed.repo && (
+            <text className="text-xs font-medium text-ink">Repo: {pendingPair.parsed.repo}</text>
+          )}
+          <text className="font-mono text-[11px] text-muted leading-[16px]">
+            {pendingPair.parsed.urls.join('\n')}
+          </text>
+        </view>
+        {hostSession && (
+          <text className="text-xs text-pending leading-[17px]">
+            This will replace your current connection to {hostSession.hostName}.
+          </text>
+        )}
+        <view className="flex-row items-center justify-end gap-2 pt-1">
+          <Action outlined on={() => setPendingPair(null)}>
+            Cancel
+          </Action>
+          <Action active on={() => void confirmPendingPair()}>
+            {confirmBusy ? 'Connecting…' : 'Connect'}
+          </Action>
+        </view>
+      </view>
+    </view>
+  )
+
+  if (!account || !hostReady)
     return (
       <SafeAreaView className="phone">
         <text className="notice">{failed ? 'Unlock your device and reopen Bakery.' : 'Opening Bakery…'}</text>
       </SafeAreaView>
     )
   if (!ios && !account.id && account.configured) return <Welcome account={account} change={change} />
-  return <Board key={account.id || 'guest'} account={account} change={change} />
+  if (ios && !hostSession && !account.id && !standaloneMode) {
+    return (
+      <view className="flex-1 min-h-0">
+        <HostConnect
+          onScan={() => setScannerOpen(true)}
+          onPaired={handlePaired}
+          onStandalone={() => setStandaloneMode(true)}
+        />
+        <QrScanner open={scannerOpen} onClose={() => setScannerOpen(false)} onPaired={handlePaired} />
+        {pairConfirmModal}
+        {!!deepLinkError && <Alert message={deepLinkError} dismiss={() => setDeepLinkError('')} />}
+      </view>
+    )
+  }
+  return (
+    <view className="flex-1 min-h-0">
+      <Board
+        key={hostSession ? 'host:' + hostSession.sessionId : account.id || 'guest'}
+        account={account}
+        change={change}
+        hostSession={hostSession}
+        onHostSessionUpdate={setHostSession}
+        onScanQr={() => setScannerOpen(true)}
+        onDisconnectHost={disconnectHost}
+      />
+      {ios && <QrScanner open={scannerOpen} onClose={() => setScannerOpen(false)} onPaired={handlePaired} />}
+      {pairConfirmModal}
+      {ios && !!deepLinkError && <Alert message={deepLinkError} dismiss={() => setDeepLinkError('')} />}
+    </view>
+  )
 }
-function Board({ account, change }) {
-  const request = useCallback((path: string, body?: object) => {
-    if (ios) return mobileRequest(path, body, account.id)
-    const id = account.id || 'public'
-    return body
-      ? desktopRequest(path, { ...body, account: id })
-      : desktopRequest(path + (path.includes('?') ? '&' : '?') + 'account=' + id)
-  }, [account.id])
+function Board({
+  account,
+  change,
+  hostSession,
+  onHostSessionUpdate,
+  onScanQr,
+  onDisconnectHost,
+}: {
+  account: any
+  change: (next: any) => void
+  hostSession: HostSession | null
+  onHostSessionUpdate: (next: HostSession) => void
+  onScanQr: () => void
+  onDisconnectHost: () => Promise<void>
+}) {
+  const isHostMode = ios && Boolean(hostSession)
+  const canShowQueue = !ios || isHostMode
+  const hostSessionRef = useRef(hostSession)
+  hostSessionRef.current = hostSession
+  const [hostAuthError, setHostAuthError] = useState('')
+  const effectiveAccount = isHostMode ? hostSession?.account ?? {} : account
+  const request = useCallback(
+    (path: string, body?: object) => {
+      if (isHostMode && hostSessionRef.current) {
+        return hostRequest(hostSessionRef.current, path, body, {
+          onSessionUpdate: onHostSessionUpdate,
+        })
+      }
+      if (ios) return mobileRequest(path, body, account.id)
+      const id = account.id || 'public'
+      return body
+        ? desktopRequest(path, { ...body, account: id })
+        : desktopRequest(path + (path.includes('?') ? '&' : '?') + 'account=' + id)
+    },
+    [account.id, isHostMode, onHostSessionUpdate],
+  )
   const [settings, showSettings] = useState(false)
   const [booting, setBooting] = useState(true)
   const [picking, pick] = useState(true)
@@ -282,6 +467,7 @@ function Board({ account, change }) {
   const [submitted, submit] = useState('')
   const [allRows, setRows] = useState<Ticket[]>([])
   const [liveOverlay, setLiveOverlay] = useState<LiveIssueOverlay>({})
+  const [statusWriteEnabled, setStatusWriteEnabled] = useState(false)
   const projectedRows = React.useMemo(
     () => applyLiveIssueState(allRows, liveOverlay),
     [allRows, liveOverlay],
@@ -326,18 +512,56 @@ function Board({ account, change }) {
     try {
       cached = await sync(url + 'cache')
       if (id !== sequence.current) return
-      if (cached) done(cached.data, cached.initial, cached.liveOverlay)
+      if (cached) done(cached.data, cached.initial, cached.liveOverlay, cached.statusWrite)
       if (id !== sequence.current) return
       if (cached && !force && Date.now() - cached.synced < 60000) return
       const next = await sync(url + 'refresh')
       if (id !== sequence.current) return
       status('')
-      done(next.data, next.initial, next.liveOverlay)
+      setHostAuthError('')
+      done(next.data, next.initial, next.liveOverlay, next.statusWrite)
     } catch (e) {
       if (id !== sequence.current) return
+      if (e instanceof HostUnauthorizedError) {
+        setHostAuthError(e.message)
+        return
+      }
       status((cached ? 'Showing saved data · ' : '') + e.message)
     }
   }, [sync])
+  function openQueue(nextRepo: string, nextTab = 'Next') {
+    const bootSeq = ++sequence.current
+    status('')
+    show(null)
+    submit('')
+    setRepo(nextRepo)
+    pick(false)
+    filter('Queue')
+    setQueueTab(nextTab)
+    setRows([])
+    setLiveOverlay({})
+    setStatusWriteEnabled(false)
+    request('search?tree=1&mode=cache&repo=' + encodeURIComponent(nextRepo))
+      .then((cached) => {
+        if (bootSeq !== sequence.current) return
+        if (cached?.data) {
+          setRows(cached.data)
+          if (cached.liveOverlay) setLiveOverlay(cached.liveOverlay)
+          if (typeof cached.statusWrite === 'boolean') setStatusWriteEnabled(cached.statusWrite)
+          return
+        }
+        request('search?tree=1&mode=refresh&repo=' + encodeURIComponent(nextRepo))
+          .then((fresh) => {
+            if (bootSeq === sequence.current && fresh?.data) {
+              setRows(fresh.data)
+              if (fresh.liveOverlay) setLiveOverlay(fresh.liveOverlay)
+              if (typeof fresh.statusWrite === 'boolean') setStatusWriteEnabled(fresh.statusWrite)
+            }
+          })
+          .catch(() => {})
+      })
+      .catch(() => {})
+  }
   function list(next, tab, q = '') {
     submit(q)
     pick(!next)
@@ -347,17 +571,24 @@ function Board({ account, change }) {
     more(50)
     setRows([])
     setLiveOverlay({})
+    setStatusWriteEnabled(false)
     if (!next)
       return load('repos', (data, initial) => {
         setRepos(data)
-        if (initial) list(initial, 'Open')
+        if (initial) {
+          if (isHostMode) openQueue(initial, 'Next')
+          else list(initial, 'Open')
+        } else if (isHostMode && Array.isArray(data) && data.length === 1) {
+          openQueue(data[0], 'Next')
+        }
       })
     load(
       'search?tree=1&repo=' + encodeURIComponent(next) + (q ? '&query=' + encodeURIComponent(q) : ''),
-      (data, _initial, overlay) => {
+      (data, _initial, overlay, statusWrite) => {
         setRows(data)
         if (overlay) setLiveOverlay(overlay)
-        if (ios && !account.id) setRepos((old) => [next, ...old.filter((r) => r !== next)])
+        if (typeof statusWrite === 'boolean') setStatusWriteEnabled(statusWrite)
+        if (ios && !isHostMode && !account.id) setRepos((old) => [next, ...old.filter((r) => r !== next)])
       },
     )
   }
@@ -370,7 +601,7 @@ function Board({ account, change }) {
         const saved = await request('last-view')
         if (cancelled) return
         initial = typeof saved?.initial === 'string' ? saved.initial.trim() : ''
-        view = normalizeLastView(saved?.view, !ios)
+        view = normalizeLastView(saved?.view, canShowQueue)
       } catch {
         // Fall back to the repository picker if saved view cannot be read.
       }
@@ -378,41 +609,14 @@ function Board({ account, change }) {
       restoredRef.current = true
       setBooting(false)
       if (initial) {
-        list(initial, 'Open')
+        if (isHostMode) openQueue(initial, view?.repo === initial ? view.queueTab : 'Next')
+        else list(initial, 'Open')
         return
       }
       if (view) {
         savedViewRef.current = view
-        if (view.group === 'Queue' && !ios) {
-          const bootSeq = ++sequence.current
-          status('')
-          show(null)
-          submit('')
-          setRepo(view.repo)
-          pick(false)
-          filter('Queue')
-          setQueueTab(view.queueTab)
-          setRows([])
-          setLiveOverlay({})
-          // Populate sidebar Open/Active/Closed counts from local cache (and live overlay) without leaving Queue.
-          request('search?tree=1&mode=cache&repo=' + encodeURIComponent(view.repo))
-            .then((cached) => {
-              if (cancelled || bootSeq !== sequence.current) return
-              if (cached?.data) {
-                setRows(cached.data)
-                if (cached.liveOverlay) setLiveOverlay(cached.liveOverlay)
-                return
-              }
-              request('search?tree=1&mode=refresh&repo=' + encodeURIComponent(view.repo))
-                .then((fresh) => {
-                  if (!cancelled && bootSeq === sequence.current && fresh?.data) {
-                    setRows(fresh.data)
-                    if (fresh.liveOverlay) setLiveOverlay(fresh.liveOverlay)
-                  }
-                })
-                .catch(() => {})
-            })
-            .catch(() => {})
+        if (view.group === 'Queue' && canShowQueue) {
+          openQueue(view.repo, view.queueTab)
           return
         }
         setQueueTab(view.queueTab)
@@ -428,7 +632,7 @@ function Board({ account, change }) {
   }, [])
   useEffect(() => {
     if (!restoredRef.current || picking || settings || !repo || group === 'Search') return
-    const next = normalizeLastView({ repo, group, queueTab }, !ios)
+    const next = normalizeLastView({ repo, group, queueTab }, canShowQueue)
     if (!next || sameLastView(savedViewRef.current, next)) return
     savedViewRef.current = next
     persistChainRef.current = persistChainRef.current
@@ -436,7 +640,7 @@ function Board({ account, change }) {
       .catch(() => {
         if (sameLastView(savedViewRef.current, next)) savedViewRef.current = null
       })
-  }, [repo, group, queueTab, picking, settings, request])
+  }, [repo, group, queueTab, picking, settings, request, canShowQueue])
   useEffect(() => {
     if (!repo || picking || settings || group === 'Queue') return
     let running = false,
@@ -452,6 +656,7 @@ function Board({ account, change }) {
         if (closed || id !== sequence.current) return
         setRows(result.data)
         if (result.liveOverlay) setLiveOverlay(result.liveOverlay)
+        if (typeof result.statusWrite === 'boolean') setStatusWriteEnabled(result.statusWrite)
         status('')
         if (item) {
           const detail = await sync(
@@ -460,7 +665,10 @@ function Board({ account, change }) {
           if (!closed && id === sequence.current) show(detail.data)
         }
       } catch (e) {
-        if (!closed && id === sequence.current) status(e.message)
+        if (!closed && id === sequence.current) {
+          if (e instanceof HostUnauthorizedError) setHostAuthError(e.message)
+          else status(e.message)
+        }
       } finally {
         running = false
       }
@@ -563,11 +771,12 @@ function Board({ account, change }) {
   if ((ios || width < 1020) && item && !picking && !settings)
     return (
       <SafeAreaView className="phone">
-        <StatusLayer enabled={!!account.id} save={setIssueStatus}>
+        <StatusLayer enabled={!!account.id && !isHostMode && statusWriteEnabled} save={setIssueStatus}>
         {!ios && <WindowHeader title={repo + ' #' + item.number} />}
         <Detail
           error={message}
           save={save}
+          readOnly={isHostMode}
           key={item.url}
           item={item}
           select={select}
@@ -602,8 +811,34 @@ function Board({ account, change }) {
           change={changeGroup}
         />
       )}
-      {settings && <Settings account={account} change={change} close={() => showSettings(false)}/>}
+      {settings && (
+        <Settings
+          account={account}
+          change={change}
+          repo={repo}
+          hostSession={hostSession}
+          onScanQr={onScanQr}
+          onDisconnectHost={async () => {
+            showSettings(false)
+            await onDisconnectHost()
+          }}
+          close={() => showSettings(false)}
+        />
+      )}
       <view className={settings ? 'hidden' : 'flex-1 min-h-0 min-w-0'}>
+        {isHostMode && !!hostAuthError && (
+          <view className="px-3 py-2.5 bg-[#fff2f1] border-b border-[#f3bfbb] gap-2 shrink-0">
+            <text className="text-xs text-danger leading-[17px]">{hostAuthError}</text>
+            <view className="flex-row items-center gap-2">
+              <Action icon="qr" outlined on={onScanQr}>
+                Scan new QR
+              </Action>
+              <Action outlined on={() => void onDisconnectHost()}>
+                Disconnect
+              </Action>
+            </view>
+          </view>
+        )}
         {compact && !picking && (
           <>
             <view className="flex-row items-center gap-2 px-2 py-[5px]">
@@ -613,17 +848,34 @@ function Board({ account, change }) {
                   sequence.current++
                   type('')
                   pick(true)
-                  load('repos', setRepos, !!account.id)
+                  load('repos', setRepos, isHostMode || !!account.id)
                 }}
               >
-                {repo}
+                {repo.includes('/') ? repo.split('/')[1] : repo}
               </Action>
+              {isHostMode && hostSession && (
+                <pressable accessibilityLabel="Connected Bakery host" onPress={() => showSettings(true)}>
+                  <view className="flex-row items-center gap-1.5 px-2 py-1 rounded-md bg-card border border-divider">
+                    <view
+                      className="statusDot shrink-0"
+                      style={{ backgroundColor: hostAuthError ? '#ac2825' : '#218968' }}
+                    />
+                    <text className="text-[11px] font-medium text-heading max-w-[110px]" numberOfLines={1}>
+                      {hostSession.hostName}
+                    </text>
+                  </view>
+                </pressable>
+              )}
               <view className="flex-1 min-h-0 min-w-0" />
               <Action icon="settings" label="Open settings" on={()=>showSettings(true)}/>
-              {!ios && <Action icon="stack" active={group==='Queue'} on={()=>changeGroup('Queue')}>Queue</Action>}
               {group !== 'Queue' && <Action icon="sync" on={() => refreshNow.current?.()} />}
             </view>
-            <view className="flex-row items-center gap-2 px-2 py-[5px]">
+            <view className="flex-row items-center gap-1.5 px-2 py-[5px]">
+              {canShowQueue && (
+                <Action icon="stack" active={group === 'Queue'} on={() => changeGroup('Queue')}>
+                  Queue
+                </Action>
+              )}
               {['Open', 'Active', 'Closed'].map((g) => (
                 <Action key={g} active={group === g} on={() => changeGroup(g)}>
                   {g}
@@ -666,19 +918,33 @@ function Board({ account, change }) {
         )}
         {picking ? (
           <Picker
-            account={account}
+            account={isHostMode ? { id: hostSession?.account?.id || 'host' } : account}
             current={repo}
             settings={compact ? () => showSettings(true) : null}
             loading={pending}
             input={input}
             type={type}
             repos={repos}
-            open={(r) => list(r, 'Open')}
+            open={(r) => (isHostMode ? openQueue(r, 'Next') : list(r, 'Open'))}
             cancel={repo ? () => pick(false) : null}
           />
         ) : (
           <view className="flex-1 min-h-0 min-w-0 flex-row">
-            {group === 'Queue' ? <Queue visible={!settings && !picking} key={repo} repo={repo} account={account} select={select} tab={queueTab} switchTab={setQueueTab} onOverlay={setLiveOverlay}/> :
+            {group === 'Queue' ? (
+              <Queue
+                visible={!settings && !picking}
+                key={repo}
+                repo={repo}
+                account={effectiveAccount}
+                select={select}
+                tab={queueTab}
+                switchTab={setQueueTab}
+                onOverlay={setLiveOverlay}
+                request={isHostMode ? request : undefined}
+                readOnly={isHostMode}
+                onUnauthorized={isHostMode ? setHostAuthError : undefined}
+              />
+            ) :
             <scroll-view key={group + repo} className="flex-1 min-h-0 min-w-0">
               {['In Progress', 'Review', 'Blocked', 'Todo', 'Backlog', 'Draft', 'Done', 'Not planned', 'Duplicate'].map((stage) => {
                 const items = visible.filter((i) => i.stage === stage)
@@ -709,6 +975,7 @@ function Board({ account, change }) {
                 key={item.url}
                 item={item}
                 save={save}
+                readOnly={isHostMode}
                 select={select}
                 close={() => {
                   sequence.current++
@@ -725,7 +992,7 @@ function Board({ account, change }) {
     </>
   )
   const content = (
-    <StatusLayer enabled={!!account.id} save={setIssueStatus}>
+    <StatusLayer enabled={!!account.id && !isHostMode && statusWriteEnabled} save={setIssueStatus}>
       {ios ? workspace : (
         <>
           <WindowHeader title={settings ? 'Settings' : picking ? 'Repositories' : repo} />

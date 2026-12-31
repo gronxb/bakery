@@ -1,4 +1,4 @@
-import { statusRepo } from './src/issueStatus.ts'
+import { normalizeRepoSlug } from './repoPolicy.ts'
 import { row } from './src/mobileData.ts'
 import { stages } from './src/workflow.ts'
 import { matchesTask, type Claim } from './queue.ts'
@@ -11,8 +11,9 @@ export type StageIO = {
   remove: (path: string, label: string) => Promise<unknown>
 }
 
-export async function moveStage(number: number, from: Stage, to: Stage, io: StageIO, claim?: Claim) {
-  const path = 'repos/' + statusRepo + '/issues/' + number
+export async function moveStage(repo: string, number: number, from: Stage, to: Stage, io: StageIO, claim?: Claim) {
+  const targetRepo = normalizeRepoSlug(repo)
+  const path = 'repos/' + targetRepo + '/issues/' + number
   const previous = 'bakery:' + from
   const target = 'bakery:' + to
   async function inspect() {
@@ -22,7 +23,7 @@ export async function moveStage(number: number, from: Stage, to: Stage, io: Stag
     const current = stages.map((s) => 'bakery:' + s).filter((s) => names.includes(s))
     if (
       raw.pull_request ||
-      issue.repo.toLowerCase() !== statusRepo ||
+      issue.repo.toLowerCase() !== targetRepo ||
       issue.number !== number ||
       !current.length ||
       current.some((s) => s !== previous && s !== target) ||

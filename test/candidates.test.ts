@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { CandidateInvalidError, candidates, gates } from '../candidates.ts'
+import { CandidateInvalidError, MergeConflictError, candidates, gates } from '../candidates.ts'
 import { landingGit, integrate, isCoreScope } from '../landing.ts'
 import { reservations, plan } from '../queue.ts'
 import { team } from '../team.ts'
@@ -1147,6 +1147,39 @@ test('continuousLanding holds landing when concurrency group already has a queue
   assert.equal(writer.tip(), tip2)
   assert.equal(capHold.next, 'wait')
   assert.equal('reason' in capHold ? capHold.reason : undefined, 'target_ci_inflight_cap')
+
+  // Even when targetChecks(tip) returns 'passed', publicationHold MUST still call pendingAdvanceCheck(tip)
+  // so a serial deployment workflow running on an earlier SHA or an unspawned discovered workflow cannot be evicted.
+  let passedGuardSafe = false
+  const passedHold = await integrate(queue, writer, validate, {
+    maxBatchSize: 1,
+    pipelineDepth: 4,
+    continuousLanding: true,
+    targetChecks: async (tip) => ({ sha: tip, state: 'passed' }),
+    pendingAdvanceCheck: async () =>
+      passedGuardSafe
+        ? { safeToAdvance: true }
+        : {
+            safeToAdvance: false,
+            reason: 'workflow_run_not_spawned',
+            workflow: '.github/workflows/release.yml',
+          },
+  })
+  assert.equal(writer.tip(), tip2)
+  assert.equal(passedHold.next, 'wait')
+  assert.equal('reason' in passedHold ? passedHold.reason : undefined, 'workflow_run_not_spawned')
+  assert.equal('workflow' in passedHold ? passedHold.workflow : undefined, '.github/workflows/release.yml')
+
+  passedGuardSafe = true
+  const passedLand = await integrate(queue, writer, validate, {
+    maxBatchSize: 1,
+    pipelineDepth: 4,
+    continuousLanding: true,
+    targetChecks: async (tip) => ({ sha: tip, state: 'passed' }),
+    pendingAdvanceCheck: async () => ({ safeToAdvance: true }),
+  })
+  assert.equal(passedLand.next, 'landed')
+  assert.equal(writer.tip(), b3Re.head)
 })
 
 test('opt-in autoReapExpiredChecks and bounded maxAutoRework self-heal read-only checks and blocked candidates without touching writable leases', async (t) => {
@@ -1340,4 +1373,458 @@ test('opt-in autoReapExpiredChecks and bounded maxAutoRework self-heal read-only
   assert.equal(reopenedHealed.next, 'recovered_queue')
   assert.equal(queue.list().find((c) => c.id === id3)?.state, 'withdrawn')
   assert.equal(queue.reworkInfo(3)?.attempts, 1)
+})
+
+test('failed speculative batch behind a 4-gate-verified held front is isolated so independent queued candidates restack on the last verified parent without waiting for main CI concurrency', async (t) => {
+  const { queue, submit, writer, passBatch, git, remote } = fixture(t, 6)
+  submit(1) // front batch (#1660 analog) — passes all 4 gates, held on main CI concurrency
+  submit(2) // speculative #2 (#1661 analog) — singleton, hits macos blocked with undetermined diagnostic
+  submit(3) // speculative #3 (#1655 analog) — independent, stacked behind #2
+  submit(4) // queued (#1662 analog) — independent
+
+  let ciHeld = true
+  const concurrencyOpts = {
+    maxBatchSize: 1,
+    pipelineDepth: 3,
+    maxAutoRework: 2,
+    continuousLanding: true,
+    targetChecks: async (t: string) => ({ sha: t, state: ciHeld ? 'pending' : 'passed' }),
+    pendingAdvanceCheck: async () =>
+      ciHeld
+        ? { safeToAdvance: false, reason: 'target_ci_concurrency_queue' }
+        : { safeToAdvance: true },
+  }
+
+  // Stage 3-deep chain: B1(#1 on tip) -> B2(#2 on H1) -> B3(#3 on H2); #4 stays queued.
+  const initial = await integrate(queue, writer, validate, concurrencyOpts)
+  assert.equal(initial.next, 'verify')
+  assert.equal(initial.batches.length, 3)
+  const [b1, b2, b3] = initial.batches
+  assert.deepEqual(b1.issues, [1])
+  assert.deepEqual(b2.issues, [2])
+  assert.deepEqual(b3.issues, [3])
+  assert.equal(b2.parent, b1.head)
+  assert.equal(b3.parent, b2.head)
+
+  // Pass all 4 gates on front batch B1 (#1); B1 is now 100% gate-verified, held ONLY on main CI concurrency.
+  passBatch(b1.head)
+  // Speculative B2 (#2) reports macos blocked with undetermined diagnostic (non-defect).
+  const m2 = queue.take('mac-2', 'req-mac-2', ['macos'])!
+  assert.equal(m2.head, b2.head)
+  queue.report(m2.agent, m2.fence, m2.head, 'blocked', 19, 'timeout under load', {
+    failure: {
+      class: 'undetermined',
+      test: 'doc-examples',
+      location: 'docs/examples.test.ts:42',
+      predecessorSha: b1.head,
+      elapsedMs: 67563,
+      timeoutMs: 60000,
+      cpuCount: 10,
+      loadAvg: [23.76, 28.66, 36.1],
+    },
+  })
+
+  // Run integrate while B1 is STILL held on target_ci_concurrency_queue (with maxBatchSize=2 to pack #3 and #4):
+  // - B2 (#2) is isolated as blocked (diagnostic preserved, NO auto-rework!)
+  // - B3 (#3) is superseded and #3 + #4 immediately re-stack onto H1 (b1.head) as a fresh batch!
+  const bypassed = await integrate(queue, writer, validate, { ...concurrencyOpts, maxBatchSize: 2 })
+  assert.equal(bypassed.next, 'verify')
+  assert.equal(bypassed.landingHold?.reason, 'target_ci')
+  assert.equal(bypassed.batches.length, 1)
+  const bNew = bypassed.batches[0]
+  assert.equal(bNew.parent, b1.head)
+  assert.deepEqual(bNew.issues, [3, 4])
+  assert.notEqual(bNew.head, b2.head)
+  assert.notEqual(bNew.head, b3.head)
+
+  // #2 is isolated as blocked with full blockDiagnostic preserved and ZERO auto-rework.
+  const blocked2 = queue.list().find((c) => c.claim.number === 2)!
+  assert.equal(blocked2.state, 'blocked')
+  assert.equal(blocked2.blockDiagnostic?.failure.class, 'undetermined')
+  assert.equal(blocked2.blockDiagnostic?.parentSha, b1.head)
+  assert.equal(queue.reworkInfo(2), null)
+
+  // Fresh 4-gate verification passes on the bypassed batch [#3, #4] (still while B1 waits for main CI!).
+  passBatch(bNew.head)
+
+  // Now main CI concurrency clears: B1 lands, preserving B_new's 4-gate passes, and B_new lands next with ZERO re-checks!
+  ciHeld = false
+  const landed1 = await integrate(queue, writer, validate, { ...concurrencyOpts, maxBatchSize: 2 })
+  assert.equal(landed1.next, 'landed')
+  assert.deepEqual(landed1.landed, [1])
+  assert.equal(landed1.head, b1.head)
+
+  const landed34 = await integrate(queue, writer, validate, { ...concurrencyOpts, maxBatchSize: 2 })
+  assert.equal(landed34.next, 'landed')
+  assert.deepEqual(landed34.landed, [3, 4])
+  assert.equal(landed34.head, bNew.head)
+  assert.equal(git('-C', remote, 'rev-parse', 'main'), bNew.head)
+  assert.equal(queue.list().find((c) => c.claim.number === 2)?.state, 'blocked')
+
+  // Multi-candidate defect batch [#2, #3] stacked behind a verified held front bisects in parallel onto the verified parent!
+  const f2 = fixture(t, 3)
+  f2.submit(1)
+  f2.submit(2) // defective
+  f2.submit(3) // clean
+  let hold2 = true
+  const opts2 = {
+    maxBatchSize: 2,
+    pipelineDepth: 3,
+    continuousLanding: true,
+    targetChecks: async (t: string) => ({ sha: t, state: hold2 ? 'pending' : 'passed' }),
+    pendingAdvanceCheck: async () =>
+      hold2 ? { safeToAdvance: false, reason: 'target_ci_concurrency_queue' } : { safeToAdvance: true },
+  }
+  const sFront = await integrate(f2.queue, f2.writer, validate, { ...opts2, maxBatchSize: 1, pipelineDepth: 1 })
+  assert.equal(sFront.next, 'verify')
+  const front2 = sFront.batches[0]
+  f2.passBatch(front2.head)
+  const sMulti = await integrate(f2.queue, f2.writer, validate, opts2)
+  assert.equal(sMulti.next, 'verify')
+  assert.equal(sMulti.batches.length, 1)
+  const multi2 = sMulti.batches[0]
+  assert.equal(multi2.parent, front2.head)
+  assert.deepEqual(multi2.issues, [2, 3])
+  const mMulti = f2.queue.take('lin-m', 'req-lin-m', ['linux'])!
+  f2.queue.report(mMulti.agent, mMulti.fence, mMulti.head, 'blocked', 1, 'unit test failed', {
+    failure: { class: 'defect', test: 't2', location: 'src/t2.test.ts:10' },
+  })
+  const splitOnVerified = await integrate(f2.queue, f2.writer, validate, opts2)
+  assert.equal(splitOnVerified.next, 'verify')
+  assert.equal(splitOnVerified.batches.length, 2)
+  assert.equal(splitOnVerified.batches[0].parent, front2.head)
+  assert.equal(splitOnVerified.batches[1].parent, front2.head)
+  // #2 fails alone, #3 passes all 4 gates on front2.head; once main CI clears, front2 then #3 land without re-checking #3!
+  const b2Check = f2.queue.take('lin-2', 'req-lin-2', ['linux'])!
+  const b2Half = splitOnVerified.batches.find((b) => b.issues.includes(2))!
+  const b3Half = splitOnVerified.batches.find((b) => b.issues.includes(3))!
+  assert.ok(b2Check.head === b2Half.head || b2Check.head === b3Half.head)
+  if (b2Check.head === b2Half.head) {
+    f2.queue.report(b2Check.agent, b2Check.fence, b2Check.head, 'blocked', 1, 'unit test failed', {
+      failure: { class: 'defect' },
+    })
+    f2.passBatch(b3Half.head)
+  } else {
+    f2.queue.report(b2Check.agent, b2Check.fence, b2Check.head, 'pass', 1, 'ok')
+    for (const g of gates.filter((x) => x !== 'linux')) {
+      const r = f2.queue.take('v3-' + g, 'r3-' + g, [g])!
+      f2.queue.report(r.agent, r.fence, r.head, 'pass', 1, 'ok')
+    }
+    const r2 = f2.queue.take('lin-2b', 'req-lin-2b', ['linux'])!
+    f2.queue.report(r2.agent, r2.fence, r2.head, 'blocked', 1, 'unit test failed', {
+      failure: { class: 'defect' },
+    })
+  }
+  hold2 = false
+  const landF2 = await integrate(f2.queue, f2.writer, validate, opts2)
+  assert.equal(landF2.next, 'landed')
+  assert.deepEqual(landF2.landed, [1])
+  const land3 = await integrate(f2.queue, f2.writer, validate, opts2)
+  assert.equal(land3.next, 'landed')
+  assert.deepEqual(land3.landed, [3])
+  assert.equal(f2.queue.list().find((c) => c.claim.number === 2)?.state, 'blocked')
+
+  // Edge case A: MergeConflictError in tryStageGroup on unlanded bisectParent !== tip MUST defer cleanly
+  // (never permanently block clean candidates against an unlanded parent) and fall back to tip if front is invalidated!
+  const f3 = fixture(t, 3)
+  f3.submit(1)
+  f3.submit(2)
+  f3.submit(3)
+  const opts3 = {
+    maxBatchSize: 2,
+    pipelineDepth: 3,
+    continuousLanding: true,
+    targetChecks: async (t: string) => ({ sha: t, state: 'pending' }),
+  }
+  const s3Front = await integrate(f3.queue, f3.writer, validate, { ...opts3, maxBatchSize: 1, pipelineDepth: 1 })
+  assert.equal(s3Front.next, 'verify')
+  const front3 = s3Front.batches[0]
+  f3.passBatch(front3.head)
+  const s3Multi = await integrate(f3.queue, f3.writer, validate, opts3)
+  assert.equal(s3Multi.next, 'verify')
+  const r3m = f3.queue.take('lin-3m', 'req-lin-3m', ['linux'])!
+  f3.queue.report(r3m.agent, r3m.fence, r3m.head, 'blocked', 1, 'defect', { failure: { class: 'defect' } })
+
+  // Inject MergeConflictError ONLY when stacking onto unlanded front3.head during bisect staging.
+  const conflictOnUnlandedWriter = {
+    ...f3.writer,
+    stack: (c: Parameters<typeof f3.writer.stack>[0], parent: string) => {
+      if (parent === front3.head) throw new MergeConflictError('transient unlanded conflict')
+      return f3.writer.stack(c, parent)
+    },
+  }
+  const deferred = await integrate(f3.queue, conflictOnUnlandedWriter, validate, opts3)
+  assert.equal(deferred.next, 'wait')
+  // Candidates #2 and #3 remain queued (NOT permanently blocked!) and BisectGroups stay pending.
+  assert.equal(f3.queue.list().find((c) => c.claim.number === 2)?.state, 'queued')
+  assert.equal(f3.queue.list().find((c) => c.claim.number === 3)?.state, 'queued')
+  assert.equal(f3.queue.bisects().length, 2)
+
+  // Now front #1 fails publish-time validation (CandidateInvalidError): bisect groups fall back to live tip and stage cleanly!
+  const fallback = await integrate(
+    f3.queue,
+    f3.writer,
+    async (c) => {
+      if (c.claim.number === 1) throw new CandidateInvalidError('issue_closed')
+    },
+    opts3,
+  )
+  assert.equal(fallback.next, 'verify')
+  assert.equal(fallback.batches.length, 2)
+  assert.equal(fallback.batches[0].parent, f3.base)
+  assert.equal(fallback.batches[1].parent, f3.base)
+
+  // Edge case B: Multi-candidate batch blocked with non-defect diagnostic behind a verified held front
+  // pauses as 'Paused · diagnosis' without auto-bisecting while superseding downstream speculative work.
+  const { batchPositionLabel } = await import('../src/fleetView.ts')
+  const f4 = fixture(t, 4)
+  f4.submit(1)
+  f4.submit(2)
+  f4.submit(3)
+  f4.submit(4)
+  const opts4 = {
+    maxBatchSize: 2,
+    pipelineDepth: 3,
+    continuousLanding: true,
+    targetChecks: async (t: string) => ({ sha: t, state: 'pending' }),
+  }
+  const s4Front = await integrate(f4.queue, f4.writer, validate, { ...opts4, maxBatchSize: 1, pipelineDepth: 1 })
+  assert.equal(s4Front.next, 'verify')
+  const front4 = s4Front.batches[0]
+  f4.passBatch(front4.head)
+  const s4Chain = await integrate(f4.queue, f4.writer, validate, opts4)
+  assert.equal(s4Chain.next, 'verify')
+  assert.equal(s4Chain.batches.length, 2)
+  const [mid4, tail4] = s4Chain.batches
+  assert.deepEqual(mid4.issues, [2, 3])
+  assert.deepEqual(tail4.issues, [4])
+  const r4m = f4.queue.take('mac-4m', 'req-mac-4m', ['macos'])!
+  f4.queue.report(r4m.agent, r4m.fence, r4m.head, 'blocked', 19, 'overloaded', {
+    failure: { class: 'environment', cpuCount: 10, loadAvg: [24, 28, 35] },
+  })
+  const paused4 = await integrate(f4.queue, f4.writer, validate, opts4)
+  assert.equal(paused4.next, 'wait')
+  const st4 = f4.queue.status()
+  assert.equal(st4.pendingBisects, 0)
+  const midStatus = st4.batches.find((b) => b.id === mid4.id)!
+  assert.equal(midStatus.blockDiagnostic?.failure.class, 'environment')
+  assert.equal(f4.queue.batches().find((b) => b.id === tail4.id)?.state, 'superseded')
+  assert.equal(batchPositionLabel(midStatus, f4.base, 1, st4.batches), 'Paused · diagnosis')
+})
+
+test('repairMode="pull_request" binds single isolated repair PR reservation to failing SHA, blocks normal/duplicate/direct integration, and preserves PR review/CI/approval', async (t) => {
+  const { scope } = await import('../src/workflow.ts')
+  const { dashboard, isEligibleRepairIssue } = await import('../coordinator.ts')
+  const { frame } = await import('../swarm.ts')
+
+  const failingSha = 'b'.repeat(40)
+  const otherSha = 'c'.repeat(40)
+
+  // 1. Strict repair contract parsing in ```bakery``` block.
+  const validBody =
+    '```bakery\n' +
+    JSON.stringify({
+      paths: ['packages/compiler/src/svg.ts'],
+      devices: [],
+      dependsOn: [],
+      repair: {
+        failingSha,
+        repro: 'pnpm test -- svg-transform',
+        verify: 'Scaffold smoke + Linux CI + independent review',
+      },
+    }) +
+    '\n```'
+  const parsedValid = scope(validBody)
+  assert.ok(parsedValid?.repair)
+  assert.equal(parsedValid!.repair!.failingSha, failingSha)
+  // Malformed repair contracts fail closed (return undefined -> declare_scope).
+  assert.equal(
+    scope('```bakery\n{"paths":["a.ts"],"repair":{"failingSha":"short","repro":"x","verify":"y"}}\n```'),
+    undefined,
+  )
+  assert.equal(
+    scope(`\`\`\`bakery\n{"paths":["a.ts"],"repair":{"failingSha":"${failingSha}","repro":"  ","verify":"y"}}\n\`\`\``),
+    undefined,
+  )
+  assert.equal(
+    scope(`\`\`\`bakery\n{"paths":["a.ts"],"repair":{"failingSha":"${failingSha}","repro":"x","verify":"y","extra":1}}\n\`\`\``),
+    undefined,
+  )
+
+  // 2. Eligibility checks: pull_request mode requires exact failingSha + repro + verify.
+  const makeTicket = (number: number, path: string, labels: string[], body?: string) =>
+    ticket({
+      number,
+      title: 'Issue #' + number,
+      url: 'https://github.com/org/repo/issues/' + number,
+      state: 'OPEN',
+      updatedAt: '2026-12-31T00:00:00Z',
+      repository: { nameWithOwner: 'org/repo' },
+      status: { name: 'Todo' },
+      assignees: { nodes: [] },
+      subIssues: { totalCount: 0 },
+      labels: { nodes: labels.map((name) => ({ name })) },
+      body: body ?? '```bakery\n{"paths":["' + path + '"],"devices":[],"dependsOn":[]}\n```',
+    })
+
+  const normalIssue = makeTicket(10, 'src/normal.ts', ['bakery:ready'])
+  const repairNoContract = makeTicket(11, 'src/r1.ts', ['bakery:ready', 'bakery:repair'])
+  const repairWrongSha = makeTicket(
+    12,
+    'src/r2.ts',
+    ['bakery:ready', 'bakery:repair'],
+    `\`\`\`bakery\n{"paths":["src/r2.ts"],"repair":{"failingSha":"${otherSha}","repro":"pnpm test","verify":"CI"}}\n\`\`\``,
+  )
+  const repairValid = makeTicket(13, 'src/r3.ts', ['bakery:ready', 'bakery:repair'], validBody)
+  const repairValid2 = makeTicket(
+    14,
+    'src/r4.ts',
+    ['bakery:ready', 'bakery:repair'],
+    `\`\`\`bakery\n{"paths":["src/r4.ts"],"repair":{"failingSha":"${failingSha}","repro":"pnpm test","verify":"CI"}}\n\`\`\``,
+  )
+
+  assert.equal(isEligibleRepairIssue(normalIssue, failingSha, 'pull_request'), false)
+  assert.equal(isEligibleRepairIssue(repairNoContract, failingSha, 'pull_request'), false)
+  assert.equal(isEligibleRepairIssue(repairWrongSha, failingSha, 'pull_request'), false)
+  assert.equal(isEligibleRepairIssue(repairValid, failingSha, 'pull_request'), true)
+  // Even in direct mode, mismatched failingSha is rejected fail-closed.
+  assert.equal(isEligibleRepairIssue(repairWrongSha, failingSha, 'direct'), false)
+
+  // 3. Atomic single-repair mutual exclusion in queue.ts:claim (two builders racing on #13 and #14).
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const jobs = reservations(db, 'org/repo')
+  const rows = [normalIssue, repairNoContract, repairWrongSha, repairValid, repairValid2]
+  const c1 = jobs.claim(rows, 13, 'slot-1@11111111-1111-4111-8111-111111111111', 'req-r1', repairValid.revision, repairValid.scope!, new Map(), {
+    repairBase: failingSha,
+    delivery: 'pull_request',
+  })
+  assert.equal(c1.repairBase, failingSha)
+  assert.equal(c1.delivery, 'pull_request')
+  // Second repair reservation on a different issue (#14) MUST be rejected atomically!
+  assert.throws(
+    () =>
+      jobs.claim(rows, 14, 'slot-2@22222222-2222-4222-8222-222222222222', 'req-r2', repairValid2.revision, repairValid2.scope!, new Map(), {
+        repairBase: failingSha,
+        delivery: 'pull_request',
+      }),
+    /Repair reservation already active/,
+  )
+  // Replaying with wrong repairBase fails closed.
+  assert.throws(
+    () =>
+      jobs.claim(rows, 13, 'slot-1@11111111-1111-4111-8111-111111111111', 'req-r1', repairValid.revision, repairValid.scope!, new Map(), {
+        repairBase: otherSha,
+        delivery: 'pull_request',
+      }),
+    /Spent or mismatched request/,
+  )
+
+  // 4. Dashboard & swarm visibility: normal candidates suppressed on failing main; single repair_pr brief
+  //    emitted ONLY when valid contract matches failingSha and NO active repair reservation/PR exists.
+  const failingDelivery = {
+    branch: 'main',
+    main: { sha: failingSha, state: 'failed' as const, problems: [{ name: 'Scaffold smoke', result: 'failure', url: 'https://github.com/org/repo/runs/1' }] },
+    pulls: [] as any[],
+    truncated: false,
+  }
+  // When no active repair reservation or PR exists, dashboard + swarm surface single claim_repair_pr_work / repair_pr brief
+  // and NEVER emit normal candidate #10.
+  const boardReady = dashboard('org/repo', 'local-coordinator-only', failingDelivery as any, rows, [], 8, [], null, [], null)
+  assert.ok(boardReady.recovery.nextPermittedActions.some((a) => a.action === 'claim_repair_pr_work' && a.ref === '#13'))
+  const waveReady = frame(boardReady, 8)
+  const repairBriefs = waveReady.briefs.filter(
+    (b): b is Extract<typeof b, { kind: 'repair_pr' | 'repair' }> => b.kind === 'repair_pr',
+  )
+  assert.equal(repairBriefs.length, 1)
+  assert.equal(repairBriefs[0].number, 13)
+  assert.equal(waveReady.briefs.some((b) => b.kind === 'candidate'), false)
+
+  // Once repair reservation c1 is active, duplicate claim_repair_pr_work / repair_pr brief is suppressed.
+  const boardReserved = dashboard('org/repo', 'local-coordinator-only', failingDelivery as any, rows, [c1], 8, [], null, [], null)
+  assert.equal(boardReserved.recovery.nextPermittedActions.some((a) => a.action === 'claim_repair_pr_work'), false)
+  assert.equal(frame(boardReserved, 8).briefs.some((b) => b.kind === 'repair_pr'), false)
+
+  // Once an open repair PR exists on GitHub, duplicate repair reservation is also suppressed.
+  const withOpenRepairPr = {
+    ...failingDelivery,
+    pulls: [
+      {
+        number: 99,
+        title: 'fix: restore main',
+        url: 'https://github.com/org/repo/pull/99',
+        draft: false,
+        author: 'alice',
+        source: 'fix/main-repair',
+        head: 'd'.repeat(40),
+        base: failingSha,
+        target: 'main',
+        labels: ['queue: repair'],
+        ci: 'PENDING',
+        review: 'REVIEW_REQUIRED',
+        nextAction: 'Independent review',
+        overlaps: [],
+        waitingHours: 0,
+        dependsOn: [],
+        issues: [13],
+        failedChecks: [],
+      },
+    ],
+  }
+  const boardWithPr = dashboard('org/repo', 'local-coordinator-only', withOpenRepairPr as any, rows, [], 8, [], null, [], null)
+  assert.equal(boardWithPr.recovery.nextPermittedActions.some((a) => a.action === 'claim_repair_pr_work'), false)
+  assert.equal(frame(boardWithPr, 8).briefs.some((b) => b.kind === 'repair_pr'), false)
+
+  // 5. Direct integration stays strictly BLOCKED under repairMode="pull_request":
+  //    integrate() refuses to stage or land any repair candidate on failing main — even when
+  //    targetChecks is omitted OR when a repair batch was already 4-gate-verified / publishing!
+  const fPr = fixture(t, 3)
+  const rCandId = fPr.submit(1, { repair: true, repairBase: fPr.base })
+  const resPr = await integrate(fPr.queue, fPr.writer, validate, {
+    repairMode: 'pull_request',
+    targetChecks: async (tip) => ({ sha: tip, state: 'failed' }),
+  })
+  assert.notEqual(resPr.next, 'landed')
+  assert.notEqual(resPr.next, 'verify')
+  const blockedRepair = fPr.queue.list().find((c) => c.id === rCandId)!
+  assert.equal(blockedRepair.state, 'blocked')
+  assert.equal(blockedRepair.blockReason, 'repair_pr_required')
+  assert.equal(fPr.git('-C', fPr.remote, 'rev-parse', 'main'), fPr.base)
+
+  // Already-staged & 4-gate-verified repair batch (and even without targetChecks!) is STILL blocked, never landed!
+  const rCandId2 = fPr.submit(2, { repair: true, repairBase: fPr.base })
+  const stagedR2 = await integrate(fPr.queue, fPr.writer, validate, {
+    repairMode: 'direct',
+    targetChecks: async (tip) => ({ sha: tip, state: 'failed' }),
+  })
+  assert.equal(stagedR2.next, 'verify')
+  fPr.passBatch(stagedR2.batches[0].head)
+  const resPrNoTargetChecks = await integrate(fPr.queue, fPr.writer, validate, {
+    repairMode: 'pull_request',
+  })
+  assert.equal(resPrNoTargetChecks.next, 'wait')
+  assert.equal('reason' in resPrNoTargetChecks && resPrNoTargetChecks.reason, 'repair_pr_required')
+  assert.equal(fPr.queue.list().find((c) => c.id === rCandId2)?.state, 'blocked')
+  assert.equal(fPr.queue.list().find((c) => c.id === rCandId2)?.blockReason, 'repair_pr_required')
+  assert.equal(fPr.git('-C', fPr.remote, 'rev-parse', 'main'), fPr.base)
+
+  // 6. Historical blocked or landed repair candidates in `candidates` MUST NOT brick future repair reservations!
+  const histDb = new DatabaseSync(':memory:')
+  t.after(() => histDb.close())
+  const histJobs = reservations(histDb, 'org/repo')
+  const histQueue = candidates(histDb, 'org/repo')
+  const histOldClaim = histJobs.claim(rows, 13, 'slot-old@11111111-1111-4111-8111-111111111111', 'req-old', repairValid.revision, repairValid.scope!, new Map(), {
+    repairBase: otherSha,
+    delivery: 'direct',
+  })
+  const histCandId = histQueue.submit(histOldClaim, 'e'.repeat(40), otherSha, { core: true, repair: true, repairBase: otherSha })
+  histQueue.blockCandidate(histCandId, 'repair_base_moved')
+  assert.equal(histQueue.list().find((c) => c.id === histCandId)?.state, 'blocked')
+  // Now a fresh repair reservation for the new failingSha MUST succeed cleanly!
+  const freshRepair = histJobs.claim(rows, 14, 'slot-new@22222222-2222-4222-8222-222222222222', 'req-new', repairValid2.revision, repairValid2.scope!, new Map(), {
+    repairBase: failingSha,
+    delivery: 'pull_request',
+  })
+  assert.equal(freshRepair.number, 14)
+  assert.equal(freshRepair.repairBase, failingSha)
 })

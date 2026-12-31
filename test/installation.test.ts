@@ -72,3 +72,18 @@ test('an installation reservation keeps its fence but never authorizes implement
     db.close()
   }
 })
+
+test('installationReader exposes trainExecution opt-in on status without enabling directLanding', async () => {
+  const trainOnly = installationReader(
+    { appId: 1, installationId: 2, repositoryId: 3, repo: 'acme/widget', trainExecution: true },
+    async () => 'token',
+    async () => new Response('{}'),
+  )
+  const status = await trainOnly({ action: 'status', repo: 'acme/widget' })
+  assert.deepEqual(status, {
+    id: 'app-2-3',
+    login: 'GitHub App',
+    readOnly: true,
+    trainExecution: true,
+  })
+})

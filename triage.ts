@@ -1,4 +1,383 @@
+import type { ConsumerVerificationRule, ScopeCompanionRule, ToolCacheRule } from './repoPolicy.ts'
+import { isSafePolicyRegex } from './repoPolicy.ts'
 import type { Ticket } from './src/issues.ts'
+
+export type PullToolPreflight = {
+  targetHead: string
+  cacheKeyDimension: string
+  divergedFromTarget: boolean
+  verifyBeforeRun: true
+  recomputeShardsFromHead: true
+  rebuildPolicy: 'isolated_worktree_only'
+  noGlobalEnvMutation: true
+  noCheckWeakening: true
+  requiredChecks?: {
+    name: string
+    manifestPath: string
+    cacheKeyScope: 'head_manifest' | 'lockfile' | 'toolchain'
+    hint: string
+  }[]
+  guidance: string
+}
+
+export type ConsumerVerificationRequirement = {
+  rule: string
+  matchedPaths: string[]
+  requiredConsumers: string[]
+  gates?: string[]
+  hint: string
+}
+
+export type ScopeCompanionOverlap = {
+  pull: number
+  draft: boolean
+  conflicting: boolean
+  mergeable: string
+  owner: string | null
+  files: string[]
+}
+
+export type ScopeCompanionWarning = {
+  rule: string
+  matchedPaths: string[]
+  requiredPattern: string
+  requiredGlob?: string
+  hint: string
+  autoExpanded: false
+  potentialPullOverlaps: ScopeCompanionOverlap[]
+}
+
+function normalizeRelativePath(raw: string): string {
+  return raw.normalize().replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '')
+}
+
+const safeCaptureSegmentRe = /^[a-z0-9._-]+$/i
+const globLiteralCharRe = /[a-z0-9._-]/i
+
+// Linear-time single-segment glob matcher (* and ?) with zero regex backtracking.
+function matchGlobSegment(pattern: string, text: string): boolean {
+  let pi = 0
+  let ti = 0
+  let starPi = -1
+  let starTi = 0
+  while (ti < text.length) {
+    if (pi < pattern.length && (pattern[pi] === '?' || pattern[pi] === text[ti])) {
+      pi++
+      ti++
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starPi = pi++
+      starTi = ti
+    } else if (starPi !== -1) {
+      pi = starPi + 1
+      ti = ++starTi
+    } else {
+      return false
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === '*') pi++
+  return pi === pattern.length
+}
+
+// Bounded polynomial-time path glob matcher supporting ** (zero or more path segments), *, and ?.
+export function matchCompanionGlob(pattern: string, candidate: string): boolean {
+  const normPat = normalizeRelativePath(pattern).toLowerCase()
+  const normTxt = normalizeRelativePath(candidate).toLowerCase()
+  if (!normPat || !normTxt) return false
+  const pSegs = normPat.split('/')
+  const tSegs = normTxt.split('/')
+  const P = pSegs.length
+  const T = tSegs.length
+  let dp = new Array<boolean>(T + 1).fill(false)
+  dp[0] = true
+  for (let i = 1; i <= P; i++) {
+    const seg = pSegs[i - 1]
+    const next = new Array<boolean>(T + 1).fill(false)
+    if (seg === '**') {
+      let seen = false
+      for (let j = 0; j <= T; j++) {
+        if (dp[j]) seen = true
+        next[j] = seen
+      }
+    } else {
+      const collapsed = seg.replace(/\*+/g, '*')
+      for (let j = 1; j <= T; j++) {
+        if (dp[j - 1] && matchGlobSegment(collapsed, tSegs[j - 1])) next[j] = true
+      }
+    }
+    dp = next
+  }
+  return dp[T]
+}
+
+function expandCompanionGlob(template: string, match: RegExpExecArray): string | null {
+  let valid = true
+  const expanded = template.replace(/\$(\d*)/g, (_, idxStr) => {
+    if (!idxStr || !/^[1-9]$/.test(idxStr)) {
+      valid = false
+      return ''
+    }
+    const seg = match[Number(idxStr)]
+    if (!seg || !safeCaptureSegmentRe.test(seg) || seg === '.' || seg === '..') {
+      valid = false
+      return ''
+    }
+    return seg
+  })
+  if (!valid || expanded.includes('..') || expanded.startsWith('/') || !globLiteralCharRe.test(expanded)) return null
+  return normalizeRelativePath(expanded)
+}
+
+function scopeEntrySatisfiesGlob(normScopePath: string, expandedGlob: string): boolean {
+  const entry = normScopePath.toLowerCase()
+  const target = expandedGlob.toLowerCase()
+  if (!entry || !globLiteralCharRe.test(entry)) return false
+  if (entry === target) return true
+  const hasWildcard = /[*?]/.test(entry)
+  if (!hasWildcard) {
+    return matchCompanionGlob(target, entry) || target.startsWith(entry + '/')
+  }
+  // If a caller supplies a wildcard entry directly, require matching two distinct probes of different
+  // characters, lengths, and depths so narrower/unrelated globs cannot falsely satisfy the target.
+  const probe1 = target.replace(/\*\*/g, 'a/b').replace(/\*/g, 'x').replace(/\?/g, 'x')
+  const probe2 = target.replace(/\*\*/g, 'p/q/r').replace(/\*/g, 'yyy').replace(/\?/g, 'z')
+  return matchCompanionGlob(entry, probe1) && matchCompanionGlob(entry, probe2)
+}
+
+// Read-only pre-publication companion path check driven strictly by per-repository policy rules.
+// Surfaces missing companion paths (e.g. changelogs, API inventories, central test registries) and
+// previews open PR overlaps on those companion paths without ever auto-expanding scope.paths.
+export function checkScopeCompanions(
+  paths: readonly string[] | undefined,
+  rules: readonly ScopeCompanionRule[] | undefined,
+  openPulls: readonly {
+    number: number
+    files?: string[]
+    draft?: boolean
+    mergeable?: string
+    author?: string
+    inspection?: { outcome?: string; owner?: string } | null
+  }[] = [],
+): ScopeCompanionWarning[] {
+  if (!paths?.length || !rules?.length) return []
+  const normalized = paths.map((p) => ({ raw: p, norm: normalizeRelativePath(p) }))
+  const warnings: ScopeCompanionWarning[] = []
+  const collectOverlaps = (matchFile: (normFile: string) => boolean): ScopeCompanionOverlap[] => {
+    const potentialPullOverlaps: ScopeCompanionOverlap[] = []
+    for (const pr of openPulls) {
+      const files = (pr.files ?? []).filter((f) => matchFile(normalizeRelativePath(f)))
+      if (!files.length) continue
+      const mergeable = pr.mergeable ?? 'UNKNOWN'
+      potentialPullOverlaps.push({
+        pull: pr.number,
+        draft: Boolean(pr.draft),
+        conflicting: mergeable === 'CONFLICTING',
+        mergeable,
+        owner: pr.inspection?.outcome === 'active' && pr.inspection.owner ? pr.inspection.owner : pr.author || null,
+        files,
+      })
+    }
+    potentialPullOverlaps.sort(
+      (a, b) => Number(a.draft) - Number(b.draft) || Number(a.conflicting) - Number(b.conflicting) || a.pull - b.pull,
+    )
+    return potentialPullOverlaps
+  }
+
+  for (const rule of rules) {
+    if (!isSafePolicyRegex(rule.whenPathMatches)) continue
+    if (rule.excludePathMatches && !isSafePolicyRegex(rule.excludePathMatches)) continue
+    if (rule.requirePathMatches && !isSafePolicyRegex(rule.requirePathMatches)) continue
+    let whenRe: RegExp
+    let excludeRe: RegExp | null = null
+    let reqRe: RegExp | null = null
+    try {
+      whenRe = new RegExp(rule.whenPathMatches, 'i')
+      excludeRe = rule.excludePathMatches ? new RegExp(rule.excludePathMatches, 'i') : null
+      reqRe = rule.requirePathMatches ? new RegExp(rule.requirePathMatches, 'i') : null
+    } catch {
+      continue
+    }
+    const matchedEntries: { raw: string; norm: string; match: RegExpExecArray }[] = []
+    for (const entry of normalized) {
+      if (excludeRe && excludeRe.test(entry.norm)) continue
+      const m = whenRe.exec(entry.norm)
+      if (m) matchedEntries.push({ ...entry, match: m })
+    }
+    if (!matchedEntries.length) continue
+
+    if (rule.requirePathGlob) {
+      const byTarget = new Map<string, string[]>()
+      const unexpandablePaths: string[] = []
+      for (const entry of matchedEntries) {
+        const target = expandCompanionGlob(rule.requirePathGlob, entry.match)
+        if (!target) {
+          unexpandablePaths.push(entry.raw)
+          continue
+        }
+        const list = byTarget.get(target) ?? []
+        list.push(entry.raw)
+        byTarget.set(target, list)
+      }
+      for (const [targetGlob, matchedPaths] of byTarget.entries()) {
+        if (normalized.some((p) => scopeEntrySatisfiesGlob(p.norm, targetGlob))) continue
+        warnings.push({
+          rule: rule.name,
+          matchedPaths,
+          requiredPattern: rule.requirePathMatches ?? targetGlob,
+          requiredGlob: targetGlob,
+          hint: rule.hint,
+          autoExpanded: false,
+          potentialPullOverlaps: collectOverlaps((normFile) => matchCompanionGlob(targetGlob, normFile)),
+        })
+      }
+      if (unexpandablePaths.length) {
+        // Fail closed when a capture placeholder cannot expand safely: fall back to requirePathMatches
+        // if configured, otherwise emit an advisory warning with the unexpanded template.
+        if (!reqRe || !normalized.some((p) => reqRe.test(p.norm))) {
+          warnings.push({
+            rule: rule.name,
+            matchedPaths: unexpandablePaths,
+            requiredPattern: rule.requirePathMatches ?? rule.requirePathGlob,
+            requiredGlob: rule.requirePathGlob,
+            hint: rule.hint,
+            autoExpanded: false,
+            potentialPullOverlaps: reqRe ? collectOverlaps((normFile) => reqRe.test(normFile)) : [],
+          })
+        }
+      }
+      continue
+    }
+
+    if (!reqRe) continue
+    if (normalized.some((p) => reqRe.test(p.norm))) continue
+    warnings.push({
+      rule: rule.name,
+      matchedPaths: matchedEntries.map((p) => p.raw),
+      requiredPattern: rule.requirePathMatches!,
+      hint: rule.hint,
+      autoExpanded: false,
+      potentialPullOverlaps: collectOverlaps((normFile) => reqRe.test(normFile)),
+    })
+  }
+  return warnings
+}
+
+// Match per-repository downstream consumer verification requirements (e.g. starters, host contracts,
+// downstream packages) strictly from explicit repoPolicy.consumerVerificationRules.
+export function matchConsumerVerificationRules(
+  paths: readonly string[] | undefined,
+  rules: readonly ConsumerVerificationRule[] | undefined,
+  gate?: string,
+): ConsumerVerificationRequirement[] {
+  if (!paths?.length || !rules?.length) return []
+  const normalized = paths.map((p) => ({ raw: p, norm: normalizeRelativePath(p) }))
+  const matched: ConsumerVerificationRequirement[] = []
+  for (const rule of rules) {
+    if (gate && rule.gates?.length && !rule.gates.includes(gate)) continue
+    if (!isSafePolicyRegex(rule.whenPathMatches)) continue
+    if (rule.excludePathMatches && !isSafePolicyRegex(rule.excludePathMatches)) continue
+    let whenRe: RegExp
+    let excludeRe: RegExp | null = null
+    try {
+      whenRe = new RegExp(rule.whenPathMatches, 'i')
+      excludeRe = rule.excludePathMatches ? new RegExp(rule.excludePathMatches, 'i') : null
+    } catch {
+      continue
+    }
+    const matchedPaths = normalized
+      .filter((entry) => !(excludeRe && excludeRe.test(entry.norm)) && whenRe.test(entry.norm))
+      .map((entry) => entry.raw)
+    if (!matchedPaths.length) continue
+    matched.push({
+      rule: rule.name,
+      matchedPaths,
+      requiredConsumers: [...new Set(rule.requiredConsumers.map((c) => c.trim()).filter(Boolean))],
+      ...(rule.gates?.length ? { gates: [...rule.gates] } : {}),
+      hint: rule.hint,
+    })
+  }
+  return matched
+}
+
+export function requiredConsumersFor(
+  paths: readonly string[] | undefined,
+  rules: readonly ConsumerVerificationRule[] | undefined,
+  gate?: string,
+): { consumers: string[]; requirements: ConsumerVerificationRequirement[] } {
+  const requirements = matchConsumerVerificationRules(paths, rules, gate)
+  const seen = new Set<string>()
+  const consumers: string[] = []
+  for (const req of requirements) {
+    for (const c of req.requiredConsumers) {
+      const key = c.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      consumers.push(c)
+    }
+  }
+  return { consumers, requirements }
+}
+
+// Build a structured, repo-agnostic tool-version vs worker-cache preflight contract for existing PR
+// work (inspect_pull, edit_pull, verify_pull, claim_pull). Never mutates global caches/PATH or weakens
+// checks: instructs workers to verify cached tool versions against the checked-out PR head and rebuild
+// strictly inside the isolated per-slot worktree on any mismatch.
+export function buildPullToolPreflight(
+  targetHead: string,
+  rules: readonly ToolCacheRule[] | undefined,
+  options?: { paths?: readonly string[]; prBaseSha?: string; targetSha?: string },
+): PullToolPreflight {
+  const head = targetHead.trim()
+  const shortHead = head ? head.slice(0, 7) : 'unknown'
+  const cacheKeyDimension = 'head:' + (head || 'unknown')
+  const divergedFromTarget = Boolean(
+    options?.prBaseSha && options?.targetSha && options.prBaseSha !== options.targetSha,
+  )
+  const normPaths = options?.paths?.length ? options.paths.map((p) => normalizeRelativePath(p)) : null
+  const requiredChecks: NonNullable<PullToolPreflight['requiredChecks']> = []
+  for (const rule of rules ?? []) {
+    if (rule.whenPathMatches) {
+      if (!isSafePolicyRegex(rule.whenPathMatches)) continue
+      if (normPaths) {
+        let re: RegExp
+        try {
+          re = new RegExp(rule.whenPathMatches, 'i')
+        } catch {
+          continue
+        }
+        if (!normPaths.some((p) => re.test(p))) continue
+      }
+    }
+    requiredChecks.push({
+      name: rule.name,
+      manifestPath: rule.manifestPath,
+      cacheKeyScope: rule.cacheKeyScope ?? 'head_manifest',
+      hint: rule.hint,
+    })
+  }
+  const divergenceNote = divergedFromTarget
+    ? ' This PR head diverged from the current target branch tip, so prebuilt target-branch caches are likely mismatched.'
+    : ''
+  const ruleNote = requiredChecks.length
+    ? ` Check configured manifests (${requiredChecks.map((c) => `${c.name}@${c.manifestPath}`).join(', ')}).`
+    : ''
+  return {
+    targetHead: head,
+    cacheKeyDimension,
+    divergedFromTarget,
+    verifyBeforeRun: true,
+    recomputeShardsFromHead: true,
+    rebuildPolicy: 'isolated_worktree_only',
+    noGlobalEnvMutation: true,
+    noCheckWeakening: true,
+    ...(requiredChecks.length ? { requiredChecks } : {}),
+    guidance:
+      `Preflight tool/binary versions against checked-out PR head ${shortHead} (${cacheKeyDimension}) before running checks.` +
+      divergenceNote +
+      ruleNote +
+      ` Recompute any test/shard assignments against checked-out PR head ${shortHead} instead of reusing shard indices from historical train or target-branch CI runs.` +
+      ' On any version mismatch with prebuilt worker caches, rebuild ONLY inside this slot’s isolated worktree/output directory without modifying global caches/PATH/environment or weakening checks.',
+  }
+}
 
 export function issueTrack(item: Pick<Ticket,'assign' | 'workflow' | 'scope'>, reason?: string) {
   if (reason === 'triage' || reason === 'declare_scope' || reason === 'split_into_children') return 'Triage'

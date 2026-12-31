@@ -1,0 +1,3476 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import test from 'node:test'
+import type { PullSummary } from '../delivery.ts'
+import { landingGit } from '../landing.ts'
+import type { RepoPolicy } from '../repoPolicy.ts'
+import { activeTrainRun, listLandedTrainRiders, stepTrain, type TrainChecksResult } from '../trainWriter.ts'
+
+const gitEnv = {
+  ...process.env,
+  GIT_AUTHOR_NAME: 'Fixture',
+  GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+  GIT_COMMITTER_NAME: 'Fixture',
+  GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+  GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+}
+
+function makeBareRepos(t: test.TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'bakery-train-writer-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const remoteDir = join(root, 'remote.git')
+  const coordDir = join(root, 'coord.git')
+  const run = (cwd: string, args: string[], input?: string) =>
+    execFileSync('git', args, { cwd, env: gitEnv, input, encoding: 'utf8', stdio: 'pipe' }).trim()
+  run(root, ['init', '--bare', '--initial-branch=main', remoteDir])
+  run(root, ['init', '--bare', '--initial-branch=main', coordDir])
+  const commit = (files: Record<string, string>, parent?: string) => {
+    const entries = Object.entries(files)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, content]) => {
+        const blob = run(remoteDir, ['hash-object', '-w', '--stdin'], content)
+        return `100644 blob ${blob}\t${name}`
+      })
+      .join('\n')
+    const tree = run(remoteDir, ['mktree'], entries + '\n')
+    return run(remoteDir, ['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', 'commit'])
+  }
+  const baseSha = commit({ 'README.md': 'v1\n', 'app.ts': 'export const ok = false\n' })
+  run(remoteDir, ['update-ref', 'refs/heads/main', baseSha])
+  const repairHead = commit({ 'README.md': 'v1\n', 'app.ts': 'export const ok = true\n' }, baseSha)
+  run(remoteDir, ['update-ref', 'refs/heads/fix/repair-1673', repairHead])
+  const conflictHead = commit({ 'README.md': 'v1\n', 'app.ts': 'export const ok = "conflict"\n' }, baseSha)
+  run(remoteDir, ['update-ref', 'refs/heads/fix/conflict', conflictHead])
+  const movedBase = commit({ 'README.md': 'v2\n', 'app.ts': 'export const ok = false\n' }, baseSha)
+  return {
+    root,
+    remoteDir,
+    coordDir,
+    baseSha,
+    repairHead,
+    conflictHead,
+    movedBase,
+    remoteRef: (ref: string) => {
+      try {
+        return run(remoteDir, ['rev-parse', '--verify', ref])
+      } catch {
+        return null
+      }
+    },
+    setMain: (sha: string) => run(remoteDir, ['update-ref', 'refs/heads/main', sha]),
+  }
+}
+
+function makeRepairSummary(number: number, head: string, base: string, labels: string[]): PullSummary {
+  return {
+    number,
+    title: `Repair PR #${number}`,
+    url: `https://example.com/pr/${number}`,
+    author: 'builder-1',
+    draft: false,
+    head,
+    base,
+    target: 'main',
+    source: `fix/repair-${number}`,
+    labels,
+    files: ['app.ts'],
+    issues: [1668],
+    ci: 'FAILURE',
+    failedChecks: ['CI gate'],
+    review: 'APPROVED',
+    mergeable: 'MERGEABLE',
+    train: {
+      fast: 'passed',
+      deferred: true,
+      scope: 'full',
+      policyGateCount: 2,
+      policyGateRuns: [],
+      previousFailure: null,
+    },
+  }
+}
+
+test('single-writer stepTrain stays disabled unless opted in, then stages, verifies full CI, honors concurrency hold, lands via GitHub merge API, and cleans up', async (t) => {
+  const { remoteDir, coordDir, baseSha, repairHead, remoteRef } = makeBareRepos(t)
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+
+  const git = landingGit({
+    repo: 'acme/widget',
+    directory: coordDir,
+    remote: remoteDir,
+    target: 'main',
+  })
+
+  const basePolicy: RepoPolicy = {
+    repo: 'acme/widget',
+    branch: 'main',
+    trainPolicy: true,
+    trainExecution: false,
+    trainBranchPattern: '^train/[0-9]+$',
+    trainAuthorizedActors: ['maintainer-1'],
+    repairAuditors: ['auditor-1'],
+    requiredPrChecks: ['Scaffold smoke', 'CI gate'],
+    deferredCheckPolicy: {
+      checkName: 'CI gate',
+      appSlug: 'github-actions',
+      fastPattern: '^fast$',
+      fullPattern: '^full$',
+      trainBranchPrefix: 'train/',
+    },
+  }
+
+  let openedPulls: { number: number; head: string; base: string; state: string; headSha: string; mergeable: boolean | null }[] = []
+  let closedPulls: number[] = []
+  let mergedCalls: { number: number; sha: string; mergeMethod: string }[] = []
+  let trainHeadChecks: TrainChecksResult = {
+    sha: '',
+    state: 'pending',
+    count: 1,
+    passed: ['Scaffold smoke'],
+    problems: [{ kind: 'check_run', name: 'CI gate', result: 'pending', url: '', id: 1 }],
+  }
+  let queueSafe = false
+
+  const writer = {
+    gitEnv: async () => ({}),
+    createPull: async ({ head, base }: { title: string; body: string; head: string; base: string }) => {
+      const headSha = remoteRef('refs/heads/' + head)!
+      const num = 200 + openedPulls.length + 1
+      openedPulls.push({ number: num, head, base, state: 'open', headSha, mergeable: true })
+      return { number: num, html_url: `https://example.com/pr/${num}` }
+    },
+    closePull: async (number: number) => {
+      closedPulls.push(number)
+      const p = openedPulls.find((x) => x.number === number)
+      if (p) p.state = 'closed'
+    },
+    mergePull: async (number: number, sha: string, mergeMethod: 'merge' | 'squash' | 'rebase') => {
+      mergedCalls.push({ number, sha, mergeMethod })
+      const p = openedPulls.find((x) => x.number === number)
+      if (p) p.state = 'closed'
+      return { merged: true, sha }
+    },
+  }
+
+  const repairPr = makeRepairSummary(1673, repairHead, baseSha, ['bakery:repair', 'queue: repair', 'queue: approved'])
+  const timeline = [
+    { event: 'committed', sha: repairHead, created_at: '2026-12-30T10:00:00Z' },
+    { event: 'labeled', label: { name: 'queue: repair' }, actor: { login: 'auditor-1' }, created_at: '2026-12-30T10:05:00Z' },
+    { event: 'labeled', label: { name: 'queue: approved' }, actor: { login: 'maintainer-1' }, created_at: '2026-12-30T10:06:00Z' },
+  ]
+
+  const get = async (path: string) => {
+    if (path.includes('/issues/1673/timeline')) return timeline
+    const m = path.match(/\/pulls\/(\d+)$/)
+    if (m) {
+      const found = openedPulls.find((x) => x.number === Number(m[1]))
+      if (!found) throw Error('404')
+      return {
+        number: found.number,
+        state: found.state,
+        mergeable: found.mergeable,
+        head: { ref: found.head, sha: found.headSha },
+        base: { ref: found.base },
+      }
+    }
+    throw Error('unexpected ' + path)
+  }
+
+  const deps = (policy: RepoPolicy) => ({
+    get,
+    root: 'repos/acme/widget',
+    policy,
+    git,
+    writer,
+    readOverview: async () => ({
+      branch: 'main',
+      main: { sha: baseSha, state: 'failed', problems: [{ name: 'Scaffold smoke', result: 'failure' }] },
+      truncated: false,
+      pulls: [repairPr],
+    }),
+    readHeadChecks: async (headSha: string) => ({ ...trainHeadChecks, sha: headSha }),
+    pendingAdvanceCheck: async () => ({ safeToAdvance: queueSafe, reason: queueSafe ? undefined : 'target_ci_concurrency_queue' }),
+  })
+
+  // 1. Disabled by default (separation of implementation vs operational activation).
+  const disabledRes = await stepTrain(db, 'acme/widget', deps(basePolicy))
+  assert.equal(disabledRes.action, 'disabled')
+  assert.equal(openedPulls.length, 0)
+  assert.equal(remoteRef('refs/heads/train/1'), null)
+
+  // 2. Opted-in: Tick 1 stages official `train/1` branch + opens official PR #201.
+  const activePolicy: RepoPolicy = { ...basePolicy, trainExecution: true }
+  const staged = await stepTrain(db, 'acme/widget', deps(activePolicy))
+  assert.equal(staged.action, 'staged_train')
+  assert.equal(staged.run.trainBranch, 'train/1')
+  assert.equal(staged.run.trainPullNumber, 201)
+  assert.equal(staged.run.repair, true)
+  assert.equal(remoteRef('refs/heads/train/1'), staged.run.trainHead)
+  assert.equal(activeTrainRun(db, 'acme/widget')?.trainBranch, 'train/1')
+
+  // 3. Tick 2: CI gate still pending -> waits without merging.
+  const waiting = await stepTrain(db, 'acme/widget', deps(activePolicy))
+  assert.equal(waiting.action, 'waiting_train_ci')
+  assert.deepEqual(waiting.pendingChecks, ['CI gate'])
+  assert.deepEqual(waiting.missingRequiredChecks, ['CI gate'])
+  assert.equal(mergedCalls.length, 0)
+
+  // 4. Tick 3: All required checks pass, but main push concurrency queue is busy -> holds without merging.
+  trainHeadChecks = {
+    sha: staged.run.trainHead,
+    state: 'passed',
+    count: 2,
+    passed: ['Scaffold smoke', 'CI gate'],
+    problems: [],
+  }
+  const held = await stepTrain(db, 'acme/widget', deps(activePolicy))
+  assert.equal(held.action, 'held_train_concurrency')
+  assert.equal(mergedCalls.length, 0)
+
+  // 5. Tick 4: Concurrency clears -> merges PR #201 with exact trainHead SHA and deletes remote `train/1`.
+  queueSafe = true
+  const landed = await stepTrain(db, 'acme/widget', deps(activePolicy))
+  assert.equal(landed.action, 'landed_train')
+  assert.equal(mergedCalls.length, 1)
+  assert.deepEqual(mergedCalls[0], { number: 201, sha: staged.run.trainHead, mergeMethod: 'merge' })
+  assert.equal(remoteRef('refs/heads/train/1'), null)
+  assert.equal(activeTrainRun(db, 'acme/widget'), null)
+  assert.equal(closedPulls.length, 0)
+})
+
+test('single-writer stepTrain aborts and cleans up on approval withdrawal, base advance, or train CI failure', async (t) => {
+  const { remoteDir, coordDir, baseSha, repairHead, movedBase, remoteRef, setMain } = makeBareRepos(t)
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+
+  const git = landingGit({
+    repo: 'acme/widget',
+    directory: coordDir,
+    remote: remoteDir,
+    target: 'main',
+  })
+
+  const policy: RepoPolicy = {
+    repo: 'acme/widget',
+    branch: 'main',
+    trainPolicy: true,
+    trainExecution: true,
+    trainBranchPattern: '^train/[0-9]+$',
+    trainAuthorizedActors: ['maintainer-1'],
+    repairAuditors: ['auditor-1'],
+    requiredPrChecks: ['CI gate'],
+    deferredCheckPolicy: {
+      checkName: 'CI gate',
+      appSlug: 'github-actions',
+      fastPattern: '^fast$',
+      fullPattern: '^full$',
+      trainBranchPrefix: 'train/',
+    },
+  }
+
+  let openedPulls: { number: number; head: string; base: string; state: string; headSha: string }[] = []
+  let closedPulls: number[] = []
+  let mergedCount = 0
+  let labels = ['bakery:repair', 'queue: repair', 'queue: approved']
+  let currentMainSha = baseSha
+  let checksState: TrainChecksResult = {
+    sha: '',
+    state: 'pending',
+    count: 1,
+    passed: [],
+    problems: [{ kind: 'check_run', name: 'CI gate', result: 'pending', url: '', id: 1 }],
+  }
+
+  const writer = {
+    gitEnv: async () => ({}),
+    createPull: async ({ head, base }: { title: string; body: string; head: string; base: string }) => {
+      const headSha = remoteRef('refs/heads/' + head)!
+      const num = 300 + openedPulls.length + 1
+      openedPulls.push({ number: num, head, base, state: 'open', headSha })
+      return { number: num, html_url: `https://example.com/pr/${num}` }
+    },
+    closePull: async (number: number) => {
+      closedPulls.push(number)
+      const p = openedPulls.find((x) => x.number === number)
+      if (p) p.state = 'closed'
+    },
+    mergePull: async () => {
+      mergedCount++
+      return { merged: true, sha: 'f'.repeat(40) }
+    },
+  }
+
+  const deps = () => ({
+    get: async (path: string) => {
+      if (path.includes('/issues/1673/timeline')) {
+        return [
+          { event: 'committed', sha: repairHead, created_at: '2026-12-30T10:00:00Z' },
+          { event: 'labeled', label: { name: 'queue: repair' }, actor: { login: 'auditor-1' }, created_at: '2026-12-30T10:05:00Z' },
+          { event: 'labeled', label: { name: 'queue: approved' }, actor: { login: 'maintainer-1' }, created_at: '2026-12-30T10:06:00Z' },
+        ]
+      }
+      const m = path.match(/\/pulls\/(\d+)$/)
+      if (m) {
+        const found = openedPulls.find((x) => x.number === Number(m[1]))!
+        return {
+          number: found.number,
+          state: found.state,
+          mergeable: true,
+          head: { ref: found.head, sha: found.headSha },
+          base: { ref: found.base },
+        }
+      }
+      throw Error('unexpected ' + path)
+    },
+    root: 'repos/acme/widget',
+    policy,
+    git,
+    writer,
+    readOverview: async () => ({
+      branch: 'main',
+      main: { sha: currentMainSha, state: 'failed', problems: [{ name: 'Scaffold smoke', result: 'failure' }] },
+      truncated: false,
+      pulls: [makeRepairSummary(1673, repairHead, currentMainSha, labels)],
+    }),
+    readHeadChecks: async (headSha: string) => ({ ...checksState, sha: headSha }),
+  })
+
+  // Case A: Approval withdrawn while checking -> closes train PR #301 and deletes remote `train/1`.
+  const s1 = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(s1.action, 'staged_train')
+  labels = ['bakery:repair', 'queue: repair']
+  const aborted1 = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(aborted1.action, 'aborted_train')
+  assert.match(aborted1.reason, /approval_withdrawn_or_stale/)
+  assert.deepEqual(closedPulls, [301])
+  assert.equal(remoteRef('refs/heads/train/1'), null)
+
+  // Case B: Full CI fails on `train/2` -> closes train PR #302, marks failed, deletes remote `train/2`,
+  //         AND refuses to re-stage the identical failed (baseSha, riders) combination on the next tick (no infinite loop!).
+  labels = ['bakery:repair', 'queue: repair', 'queue: approved']
+  const s2 = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(s2.action, 'staged_train')
+  assert.equal(s2.run.trainBranch, 'train/2')
+  checksState = {
+    sha: s2.run.trainHead,
+    state: 'failed',
+    count: 1,
+    passed: [],
+    problems: [{ kind: 'check_run', name: 'CI gate', result: 'failure', url: '', id: 2 }],
+  }
+  const failed = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(failed.action, 'failed_train')
+  assert.deepEqual(failed.failingChecks, ['CI gate'])
+  assert.deepEqual(closedPulls, [301, 302])
+  assert.equal(remoteRef('refs/heads/train/2'), null)
+  const noRetryLoop = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(noRetryLoop.action, 'idle')
+  assert.match(noRetryLoop.reason, /train_combination_already_failed/)
+  assert.equal(openedPulls.length, 2)
+
+  // Case C: After `main` advances to `movedBase`, a fresh train `train/3` can stage; if rider becomes draft or excluded,
+  //         active train aborts cleanly and cleans up!
+  setMain(movedBase)
+  currentMainSha = movedBase
+  checksState = { sha: '', state: 'pending', count: 1, passed: [], problems: [{ kind: 'check_run', name: 'CI gate', result: 'pending', url: '', id: 3 }] }
+  const s3 = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(s3.action, 'staged_train')
+  assert.equal(s3.run.trainBranch, 'train/3')
+  labels = ['bakery:repair', 'queue: repair', 'queue: approved', 'bakery:manual']
+  const abortedParked = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(abortedParked.action, 'aborted_train')
+  assert.match(abortedParked.reason, /rider_invalidated:#1673/)
+  assert.equal(remoteRef('refs/heads/train/3'), null)
+  assert.equal(mergedCount, 0)
+})
+
+test('single-writer stepTrain recovers lost mergePull acknowledgement as landed and refuses duplicate open official train PRs', async (t) => {
+  const { remoteDir, coordDir, baseSha, repairHead, movedBase, remoteRef, setMain } = makeBareRepos(t)
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+
+  const git = landingGit({
+    repo: 'acme/widget',
+    directory: coordDir,
+    remote: remoteDir,
+    target: 'main',
+  })
+
+  const policy: RepoPolicy = {
+    repo: 'acme/widget',
+    branch: 'main',
+    trainPolicy: true,
+    trainExecution: true,
+    trainBranchPattern: '^train/[0-9]+$',
+    trainAuthorizedActors: ['maintainer-1'],
+    repairAuditors: ['auditor-1'],
+    requiredPrChecks: ['CI gate'],
+    deferredCheckPolicy: {
+      checkName: 'CI gate',
+      appSlug: 'github-actions',
+      fastPattern: '^fast$',
+      fullPattern: '^full$',
+      trainBranchPrefix: 'train/',
+    },
+  }
+
+  let currentMainSha = baseSha
+  let extraOpenPulls: PullSummary[] = [
+    {
+      ...makeRepairSummary(99, repairHead, baseSha, []),
+      source: 'train/99',
+      train: undefined,
+    },
+  ]
+  const openedPulls: {
+    number: number
+    head: string
+    base: string
+    state: string
+    merged: boolean
+    mergeCommitSha: string
+    headSha: string
+  }[] = []
+  let mergeAttempts = 0
+
+  const writer = {
+    gitEnv: async () => ({}),
+    createPull: async ({ head, base }: { title: string; body: string; head: string; base: string }) => {
+      const headSha = remoteRef('refs/heads/' + head)!
+      const num = 400 + openedPulls.length + 1
+      openedPulls.push({ number: num, head, base, state: 'open', merged: false, mergeCommitSha: '', headSha })
+      return { number: num, html_url: `https://example.com/pr/${num}` }
+    },
+    closePull: async () => {
+      throw Error('should not close a merged train PR')
+    },
+    mergePull: async (number: number) => {
+      mergeAttempts++
+      // Simulate GitHub merging the PR and advancing main, THEN HTTP response timing out before SQLite updates!
+      const found = openedPulls.find((x) => x.number === number)!
+      found.state = 'closed'
+      found.merged = true
+      found.mergeCommitSha = movedBase
+      setMain(movedBase)
+      currentMainSha = movedBase
+      throw Error('ETIMEDOUT after GitHub merged PR')
+    },
+  }
+
+  const repairPr = () =>
+    makeRepairSummary(1673, repairHead, currentMainSha, ['bakery:repair', 'queue: repair', 'queue: approved'])
+  const deps = () => ({
+    get: async (path: string) => {
+      if (path.includes('/issues/1673/timeline')) {
+        return [
+          { event: 'committed', sha: repairHead, created_at: '2026-12-30T10:00:00Z' },
+          { event: 'labeled', label: { name: 'queue: repair' }, actor: { login: 'auditor-1' }, created_at: '2026-12-30T10:05:00Z' },
+          { event: 'labeled', label: { name: 'queue: approved' }, actor: { login: 'maintainer-1' }, created_at: '2026-12-30T10:06:00Z' },
+        ]
+      }
+      const m = path.match(/\/pulls\/(\d+)$/)
+      if (m) {
+        const found = openedPulls.find((x) => x.number === Number(m[1]))!
+        return {
+          number: found.number,
+          state: found.state,
+          merged: found.merged,
+          merge_commit_sha: found.mergeCommitSha,
+          mergeable: true,
+          head: { ref: found.head, sha: found.headSha },
+          base: { ref: found.base },
+        }
+      }
+      throw Error('unexpected ' + path)
+    },
+    root: 'repos/acme/widget',
+    policy,
+    git,
+    writer,
+    readOverview: async () => ({
+      branch: 'main',
+      main: { sha: currentMainSha, state: 'failed', problems: [{ name: 'Scaffold smoke', result: 'failure' }] },
+      truncated: false,
+      pulls: [repairPr(), ...extraOpenPulls],
+    }),
+    readHeadChecks: async (headSha: string) => ({
+      sha: headSha,
+      state: 'passed',
+      count: 1,
+      passed: ['CI gate'],
+      problems: [],
+    }),
+  })
+
+  // 1. Existing open `train/99` PR on GitHub prevents opening a duplicate official train PR.
+  const blockedDup = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(blockedDup.action, 'idle')
+  assert.equal(blockedDup.reason, 'existing_official_train_pull_open:#99')
+  assert.equal(openedPulls.length, 0)
+
+  // 2. Once `train/99` is gone, stage `train/1`, hit lost-ack timeout on mergePull, and recover cleanly as `landed_train`!
+  extraOpenPulls = []
+  const staged = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(staged.action, 'staged_train')
+  await assert.rejects(() => stepTrain(db, 'acme/widget', deps()), /ETIMEDOUT/)
+  assert.equal(mergeAttempts, 1)
+  // Next tick MUST check liveTrainPr BEFORE liveTip !== baseSha and recover as `landed_train` (NOT aborted_train: base_moved)!
+  const recovered = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(recovered.action, 'landed_train')
+  assert.equal(recovered.mergeSha, movedBase)
+  assert.equal(recovered.run.state, 'landed')
+  assert.equal(remoteRef('refs/heads/train/1'), null)
+  assert.equal(activeTrainRun(db, 'acme/widget'), null)
+})
+
+test('stepTrain skips occupied remote train numbers, only CAS-deletes refs it pushed, records squash landedRiders proof, blocks re-staging exact landed head, and preserves updated PR heads', async (t) => {
+  const { remoteDir, coordDir, baseSha, repairHead, movedBase, remoteRef, setMain } = makeBareRepos(t)
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+
+  // Populate historical remote refs train/1, train/2, train/258 on remoteDir before local DB has any rows!
+  execFileSync('git', ['update-ref', 'refs/heads/train/1', baseSha], { cwd: remoteDir, env: gitEnv })
+  execFileSync('git', ['update-ref', 'refs/heads/train/2', baseSha], { cwd: remoteDir, env: gitEnv })
+  execFileSync('git', ['update-ref', 'refs/heads/train/258', baseSha], { cwd: remoteDir, env: gitEnv })
+  // Create a fresh follow-up commit on PR #1673 (simulating an updated PR head after squash).
+  const blobNew = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+    cwd: remoteDir,
+    env: gitEnv,
+    input: 'export const ok = "v2"\n',
+    encoding: 'utf8',
+  }).trim()
+  const readmeBlob = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+    cwd: remoteDir,
+    env: gitEnv,
+    input: 'v2\n',
+    encoding: 'utf8',
+  }).trim()
+  const treeNew = execFileSync('git', ['mktree'], {
+    cwd: remoteDir,
+    env: gitEnv,
+    input: `100644 blob ${readmeBlob}\tREADME.md\n100644 blob ${blobNew}\tapp.ts\n`,
+    encoding: 'utf8',
+  }).trim()
+  const updatedHead = execFileSync('git', ['commit-tree', treeNew, '-p', movedBase, '-m', 'followup'], {
+    cwd: remoteDir,
+    env: gitEnv,
+    encoding: 'utf8',
+  }).trim()
+
+  const git = landingGit({
+    repo: 'acme/widget',
+    directory: coordDir,
+    remote: remoteDir,
+    target: 'main',
+  })
+
+  const policy: RepoPolicy = {
+    repo: 'acme/widget',
+    branch: 'main',
+    trainPolicy: true,
+    trainExecution: true,
+    trainBranchPattern: '^train/[0-9]+$',
+    trainAuthorizedActors: ['maintainer-1'],
+    repairAuditors: ['auditor-1'],
+    trainMergeMethod: 'squash',
+    requiredPrChecks: ['CI gate'],
+    deferredCheckPolicy: {
+      checkName: 'CI gate',
+      appSlug: 'github-actions',
+      fastPattern: '^fast$',
+      fullPattern: '^full$',
+      trainBranchPrefix: 'train/',
+    },
+  }
+
+  let currentMainSha = baseSha
+  let currentPrHead = repairHead
+  const openedPulls: { number: number; head: string; base: string; state: string; headSha: string }[] = []
+  const deletedBranches: string[] = []
+  const trackedGit = {
+    ...git,
+    deleteRemoteBranch: (branch: string, expectedHead: string) => {
+      deletedBranches.push(branch)
+      return git.deleteRemoteBranch(branch, expectedHead)
+    },
+  }
+
+  const writer = {
+    gitEnv: async () => ({}),
+    createPull: async ({ head, base }: { title: string; body: string; head: string; base: string }) => {
+      const headSha = remoteRef('refs/heads/' + head)!
+      const num = 500 + openedPulls.length + 1
+      openedPulls.push({ number: num, head, base, state: 'open', headSha })
+      return { number: num, html_url: `https://example.com/pr/${num}` }
+    },
+    closePull: async (number: number) => {
+      const p = openedPulls.find((x) => x.number === number)
+      if (p) p.state = 'closed'
+    },
+    mergePull: async (number: number, _sha: string, mergeMethod: 'merge' | 'squash' | 'rebase') => {
+      assert.equal(mergeMethod, 'squash')
+      const p = openedPulls.find((x) => x.number === number)
+      if (p) p.state = 'closed'
+      setMain(movedBase)
+      currentMainSha = movedBase
+      return { merged: true, sha: movedBase }
+    },
+  }
+
+  const deps = (overrideGit = trackedGit) => ({
+    get: async (path: string) => {
+      if (path.includes('/issues/1673/timeline')) {
+        return [
+          { event: 'committed', sha: currentPrHead, created_at: '2026-12-30T10:00:00Z' },
+          { event: 'labeled', label: { name: 'queue: repair' }, actor: { login: 'auditor-1' }, created_at: '2026-12-30T10:05:00Z' },
+          { event: 'labeled', label: { name: 'queue: approved' }, actor: { login: 'maintainer-1' }, created_at: '2026-12-30T10:06:00Z' },
+        ]
+      }
+      const m = path.match(/\/pulls\/(\d+)$/)
+      if (m) {
+        const found = openedPulls.find((x) => x.number === Number(m[1]))!
+        return {
+          number: found.number,
+          state: found.state,
+          mergeable: true,
+          head: { ref: found.head, sha: found.headSha },
+          base: { ref: found.base },
+        }
+      }
+      throw Error('unexpected ' + path)
+    },
+    root: 'repos/acme/widget',
+    policy,
+    git: overrideGit,
+    writer,
+    readOverview: async () => ({
+      branch: 'main',
+      main: { sha: currentMainSha, state: 'failed', problems: [{ name: 'Scaffold smoke', result: 'failure' }] },
+      truncated: false,
+      pulls: [makeRepairSummary(1673, currentPrHead, currentMainSha, ['bakery:repair', 'queue: repair', 'queue: approved'])],
+    }),
+    readHeadChecks: async (headSha: string) => ({
+      sha: headSha,
+      state: 'passed',
+      count: 1,
+      passed: ['CI gate'],
+      problems: [],
+    }),
+  })
+
+  // 1. If pushNewBranch fails before pushedByUs=true (e.g. concurrent external branch creation),
+  //    stepTrain MUST NOT call deleteRemoteBranch on a ref it never created!
+  const failingPushGit = {
+    ...trackedGit,
+    pushNewBranch: () => {
+      throw Error('remote ref already exists')
+    },
+  }
+  const pushFail = await stepTrain(db, 'acme/widget', deps(failingPushGit))
+  assert.equal(pushFail.action, 'aborted_train')
+  assert.equal(pushFail.run.trainBranch, 'train/259')
+  assert.equal(deletedBranches.length, 0)
+  assert.equal(remoteRef('refs/heads/train/258'), baseSha)
+
+  // 2. Normal staging skips occupied remote train/1..258 AND prior local 259 -> allocates train/260!
+  const staged = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(staged.action, 'staged_train')
+  assert.equal(staged.run.trainBranch, 'train/260')
+  assert.equal(staged.run.pushedByUs, true)
+  assert.equal(remoteRef('refs/heads/train/260'), staged.run.trainHead)
+
+  // 3. Squash merge succeeds -> records durable landedRiders proof and CAS-deletes ONLY train/260 (never train/1..258!).
+  const landed = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(landed.action, 'landed_train')
+  assert.equal(landed.mergeSha, movedBase)
+  assert.equal(landed.run.mergeMethod, 'squash')
+  assert.equal(landed.run.landedRiders?.length, 1)
+  assert.equal(landed.run.landedRiders?.[0].number, 1673)
+  assert.equal(landed.run.landedRiders?.[0].head, repairHead)
+  assert.equal(landed.run.landedRiders?.[0].mergeSha, movedBase)
+  assert.deepEqual(deletedBranches, ['train/260'])
+  assert.equal(remoteRef('refs/heads/train/258'), baseSha)
+  assert.equal(remoteRef('refs/heads/train/260'), null)
+  assert.equal(listLandedTrainRiders(db, 'acme/widget').length, 1)
+
+  // 4. PR #1673 is STILL open on GitHub at the EXACT same `repairHead` after squash -> MUST NOT re-stage!
+  const blockedRestage = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(blockedRestage.action, 'idle')
+  assert.match(blockedRestage.reason, /rider_head_already_landed_via_train:#1673/)
+
+  // 5. PR #1673 receives a NEW commit (`updatedHead`) with fresh independent approval/audit -> preserved and stages `train/261`!
+  currentPrHead = updatedHead
+  const restagedNewHead = await stepTrain(db, 'acme/widget', deps())
+  assert.equal(restagedNewHead.action, 'staged_train')
+  assert.equal(restagedNewHead.run.trainBranch, 'train/261')
+  assert.equal(restagedNewHead.run.riders[0].head, updatedHead)
+})
+
+test('activeTrainHold holds both normal and direct-repair landings inside git.exclusive while keeping speculative staging running', async (t) => {
+  const { candidates } = await import('../candidates.ts')
+  const { integrate } = await import('../landing.ts')
+  const { reservations } = await import('../queue.ts')
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+
+  const tipSha = 'a'.repeat(40)
+  const cand1Head = '1'.repeat(40)
+  const cand2Head = '2'.repeat(40)
+  const batch1Head = '3'.repeat(40)
+  const batch2Head = '4'.repeat(40)
+  const repairHead = '5'.repeat(40)
+  const repairBatchHead = '6'.repeat(40)
+
+  const makeRow = (number: number, path: string, repairBase?: string) => ({
+    repo: 'acme/widget',
+    number,
+    title: 'Issue #' + number,
+    url: 'https://example.com/issues/' + number,
+    group: 'Open' as const,
+    stage: 'Todo' as const,
+    githubStatus: 'Todo',
+    stateReason: '',
+    workflow: 'ready' as const,
+    assign: '',
+    priority: null,
+    parent: null,
+    revision: 'r1',
+    children: 0,
+    owners: [],
+    blockedBy: [],
+    labels: repairBase ? ['bakery:ready', 'bakery:repair'] : ['bakery:ready'],
+    parentUrl: null,
+    assignment: null,
+    scope: {
+      paths: [path],
+      devices: [],
+      dependsOn: [],
+      ...(repairBase ? { repair: { failingSha: repairBase, repro: 'test', verify: 'test' } } : {}),
+    },
+  })
+
+  const queue = candidates(db, 'acme/widget', { gates: ['review'] })
+  const jobs = reservations(db, 'acme/widget')
+  const rows = [makeRow(10, 'src/a.ts'), makeRow(11, 'src/b.ts')]
+
+  // Case 1: Normal front batch is 100% gate-verified, second candidate is queued, and train/260 is active.
+  // Direct integrate MUST hold landing (never call advance) AND keep speculative staging running behind the hold!
+  const cl1 = jobs.claim(rows, 10, 'slot-1', '11111111-1111-4111-8111-111111111101', 'r1', rows[0].scope)
+  const cl2 = jobs.claim(rows, 11, 'slot-1', '11111111-1111-4111-8111-111111111102', 'r1', rows[1].scope)
+  const c1 = queue.submit(cl1, cand1Head, tipSha)
+  queue.submit(cl2, cand2Head, tipSha)
+  const b1 = queue.stageBatch({
+    candidateIds: [c1],
+    parent: tipSha,
+    head: batch1Head,
+    commits: { [c1]: batch1Head },
+    core: false,
+  })
+  const chk1 = queue.take('slot-2', '11111111-1111-4111-8111-111111111111', ['review'])!
+  queue.report('slot-2', chk1.fence, b1.head, 'pass', 1, 'ok')
+
+  let advancedCount = 0
+  let stagedHeads: string[] = []
+  const mockGit = {
+    tip: () => tipSha,
+    tipAsync: async () => tipSha,
+    anchorTip: () => {},
+    anchorTipIfNewerAsync: async () => {},
+    cleanupStaleTmpPacks: () => [],
+    fetchCommit: () => {},
+    ensureLocalCommit: () => {},
+    ensureLocalCommitAsync: async () => {},
+    hasAncestor: (a: string, b: string) => a === b || a === tipSha,
+    isAncestor: () => true,
+    isAncestorAsync: async () => true,
+    inspect: () => ({ base: tipSha, files: ['src/b.ts'] }),
+    inspectAsync: async () => ['src/b.ts'],
+    stack: (_parent: string, _base: string, head: string) => (head === repairHead ? repairBatchHead : batch2Head),
+    stage: (head: string) => {
+      stagedHeads.push(head)
+    },
+    prune: () => true,
+    listCheckRefs: () => [],
+    listBranchNumbers: () => [],
+    advance: () => {
+      advancedCount++
+    },
+    assembleTrain: () => batch2Head,
+    pushNewBranch: () => {},
+    deleteRemoteBranch: () => true,
+    exclusive: async <T>(fn: () => Promise<T>) => fn(),
+  }
+
+  const normalHold1 = await integrate(queue, mockGit as never, async () => {}, {
+    maxBatchSize: 1,
+    pipelineDepth: 2,
+    activeTrainHold: () => ({ reason: 'active_train_in_flight:train/260' }),
+  })
+  // Speculative batch for c2 WAS staged behind the active-train hold (without advancing main)!
+  assert.equal(normalHold1.next, 'verify')
+  assert.equal(advancedCount, 0)
+  assert.deepEqual(stagedHeads, [batch2Head])
+  assert.ok(queue.batches().some((b) => b.head === batch2Head && b.parent === batch1Head))
+  // Next tick with pipeline full reports the active_train_in_flight hold and still never advances main!
+  const normalHold2 = await integrate(queue, mockGit as never, async () => {}, {
+    maxBatchSize: 1,
+    pipelineDepth: 2,
+    activeTrainHold: () => ({ reason: 'active_train_in_flight:train/260' }),
+  })
+  assert.equal(normalHold2.next, 'wait')
+  assert.equal((normalHold2 as { reason?: string }).reason, 'active_train_in_flight:train/260')
+  assert.equal(advancedCount, 0)
+
+  // Case 2: Direct repair batch on failing main MUST ALSO yield to activeTrainHold (never bypasses it!).
+  const db2 = new DatabaseSync(':memory:')
+  t.after(() => db2.close())
+  const queue2 = candidates(db2, 'acme/widget', { gates: ['review'] })
+  const jobs2 = reservations(db2, 'acme/widget')
+  const rRows = [makeRow(12, 'src/fix.ts', tipSha)]
+  const rcl = jobs2.claim(rRows, 12, 'slot-1', '22222222-2222-4222-8222-222222222201', 'r1', rRows[0].scope, undefined, {
+    repairBase: tipSha,
+  })
+  const rc = queue2.submit(rcl, repairHead, tipSha, { repair: true, repairBase: tipSha })
+  const rb = queue2.stageBatch({
+    candidateIds: [rc],
+    parent: tipSha,
+    head: repairBatchHead,
+    commits: { [rc]: repairBatchHead },
+    core: true,
+    repair: true,
+    repairBase: tipSha,
+  })
+  const rchk = queue2.take('slot-2', '22222222-2222-4222-8222-222222222222', ['review'])!
+  queue2.report('slot-2', rchk.fence, rb.head, 'pass', 1, 'ok')
+
+  const repairHold = await integrate(queue2, mockGit as never, async () => {}, {
+    repairMode: 'direct',
+    targetChecks: async () => ({ sha: tipSha, state: 'failed' }),
+    activeTrainHold: () => ({ reason: 'active_train_in_flight:train/260' }),
+  })
+  assert.equal(repairHold.next, 'wait')
+  assert.equal((repairHold as { reason?: string }).reason, 'active_train_in_flight:train/260')
+  assert.equal(advancedCount, 0)
+})
+
+test('writer heartbeat persistence separates live/stale/stopped/unknown, guards shutdown with CAS, and strips sensitive data', async (t) => {
+  const {
+    markWriterStopped,
+    readLocalWriterHeartbeat,
+    readWriterHeartbeat,
+    recordWriterHeartbeat,
+  } = await import('../fleet.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-writer-hb-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'coordination.sqlite')
+
+  // Missing DB -> unobservable -> unknown (never creates file or lies false/true).
+  const missingObs = readLocalWriterHeartbeat('acme/widget', { dbPath })
+  assert.equal(missingObs.observable, false)
+  assert.equal(missingObs.liveness, 'unknown')
+  assert.equal(missingObs.heartbeat, undefined)
+
+  const db = new DatabaseSync(dbPath)
+  db.exec('PRAGMA journal_mode=WAL')
+  let dbClosed = false
+  t.after(() => {
+    if (!dbClosed) db.close()
+  })
+  // Empty WAL DB without writer_heartbeats table -> unknown.
+  assert.equal(readWriterHeartbeat(db, 'acme/widget').liveness, 'unknown')
+
+  const t0 = 1_750_000_000_000
+  const saved = recordWriterHeartbeat(db, 'Acme/Widget', {
+    instanceId: 'writer-instance-1',
+    watch: true,
+    directLanding: true,
+    trainPolicy: true,
+    trainExecution: false,
+    installationTrainEnabled: false,
+    lastOutcome: 'Wait /path/secret?token=ghp_123',
+    buildId: 'a0511e32b037',
+    version: '0.1.4',
+    protocolVersion: 3,
+    now: t0,
+  })
+  // Sensitive fields never persisted in heartbeat payload (no instanceId, no raw path/token in lastOutcome).
+  assert.equal('instanceId' in saved, false)
+  assert.equal(saved.repo, 'acme/widget')
+  assert.equal(saved.trainCapable, false)
+  assert.equal(saved.lastOutcome, undefined)
+
+  recordWriterHeartbeat(db, 'acme/widget', {
+    instanceId: 'writer-instance-1',
+    watch: true,
+    directLanding: true,
+    trainPolicy: true,
+    trainExecution: false,
+    installationTrainEnabled: false,
+    lastOutcome: 'idle',
+    buildId: 'a0511e32b037',
+    version: '0.1.4',
+    protocolVersion: 3,
+    now: t0,
+  })
+
+  // Separate read-only observer (no DB handle passed) reads exact live heartbeat.
+  const roLive = readLocalWriterHeartbeat('acme/widget', { dbPath, now: t0 + 15_000 })
+  assert.equal(roLive.observable, true)
+  assert.equal(roLive.liveness, 'live')
+  assert.equal(roLive.ageMs, 15_000)
+  assert.equal(roLive.heartbeat?.buildId, 'a0511e32b037')
+  assert.equal(roLive.heartbeat?.lastOutcome, 'idle')
+
+  // Unrelated repo in same DB stays unknown (no cross-repo bleed).
+  assert.equal(readLocalWriterHeartbeat('other/repo', { dbPath, now: t0 + 15_000 }).liveness, 'unknown')
+
+  // Past staleAfterMs -> stale (dead/hung writer).
+  const staleObs = readWriterHeartbeat(db, 'acme/widget', { now: t0 + 125_000 })
+  assert.equal(staleObs.liveness, 'stale')
+  assert.equal(staleObs.ageMs, 125_000)
+
+  // Future timestamp > 60s skew -> fail-closed unknown.
+  const skewedObs = readWriterHeartbeat(db, 'acme/widget', { now: t0 - 90_000 })
+  assert.equal(skewedObs.liveness, 'unknown')
+
+  // Restart race CAS: replacement writer-instance-2 takes over; old writer-instance-1 clean exit MUST NOT clobber it.
+  recordWriterHeartbeat(db, 'acme/widget', {
+    instanceId: 'writer-instance-2',
+    watch: true,
+    directLanding: true,
+    trainPolicy: true,
+    trainExecution: false,
+    installationTrainEnabled: false,
+    lastOutcome: 'idle',
+    buildId: 'b1622f43c148',
+    version: '0.1.4',
+    protocolVersion: 3,
+    now: t0 + 20_000,
+  })
+  assert.equal(markWriterStopped(db, 'acme/widget', 'writer-instance-1', 'stopped', t0 + 21_000), false)
+  const stillLive = readWriterHeartbeat(db, 'acme/widget', { now: t0 + 22_000 })
+  assert.equal(stillLive.liveness, 'live')
+  assert.equal(stillLive.heartbeat?.buildId, 'b1622f43c148')
+
+  // Replacement writer clean exit marks stopped immediately.
+  assert.equal(markWriterStopped(db, 'acme/widget', 'writer-instance-2', 'stopped', t0 + 25_000), true)
+  const stoppedObs = readWriterHeartbeat(db, 'acme/widget', { now: t0 + 26_000 })
+  assert.equal(stoppedObs.liveness, 'stopped')
+  assert.equal(stoppedObs.heartbeat?.state, 'stopped')
+  // Read-only observer continues to read cleanly after WAL checkpoint/close removes -wal/-shm.
+  db.close()
+  dbClosed = true
+  const roAfterClose = readLocalWriterHeartbeat('acme/widget', { dbPath, now: t0 + 26_000 })
+  assert.equal(roAfterClose.observable, true)
+  assert.equal(roAfterClose.liveness, 'stopped')
+})
+
+test('recovery diagnostics cleanly separate normal pause, call cancellation, and worker/writer liveness without auto-resume bypass', async (t) => {
+  const { dashboard } = await import('../coordinator.ts')
+  const { frame } = await import('../swarm.ts')
+  const { team } = await import('../team.ts')
+  const { reservations } = await import('../queue.ts')
+  const now = Date.now()
+  const tipSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  const delivery = {
+    branch: 'main',
+    truncated: false,
+    main: { sha: tipSha, state: 'passed', problems: [] },
+    pulls: [],
+  } as never
+  const makeTicket = (num: number, path: string) => ({
+    repo: 'acme/widget',
+    number: num,
+    title: `Task ${num}`,
+    url: `https://example.com/acme/widget/issues/${num}`,
+    revision: `rev-${num}`,
+    group: 'Open' as const,
+    stage: 'Todo' as const,
+    workflow: 'ready' as const,
+    priority: 'P1' as const,
+    labels: ['bakery:ready'],
+    owners: [],
+    children: 0,
+    assign: null,
+    parentUrl: null,
+    scope: { paths: [path], devices: [], dependsOn: [] },
+  })
+  const rows = [makeTicket(101, 'src/a.ts'), makeTicket(102, 'src/b.ts')] as never
+  const activeClaimBase = {
+    number: 101,
+    owner: 'slot-1@11111111-1111-4111-8111-111111111111',
+    fence: '11111111-1111-4111-8111-111111111111',
+    revision: 'rev-101',
+    scope: { paths: ['src/a.ts'], devices: [], dependsOn: [] },
+    parentUrl: null,
+    assignment: null,
+    started: false,
+    expires: now + 600_000,
+    progress: { heartbeatAt: now - 5_000, step: 'tests' },
+  }
+  const activeClaim = activeClaimBase as never
+  const liveWriter = {
+    observable: true,
+    liveness: 'live' as const,
+    ageMs: 3_000,
+    staleAfterMs: 120_000,
+    heartbeat: {
+      repo: 'acme/widget',
+      state: 'running' as const,
+      lastSeenAt: now - 3_000,
+      buildId: 'a0511e32b037',
+      version: '0.1.4',
+      protocolVersion: 3,
+      watch: true,
+      directLanding: true,
+      trainPolicy: false,
+      trainExecution: false,
+      installationTrainEnabled: false,
+      trainCapable: false,
+      lastOutcome: 'idle',
+    },
+  }
+  const freshRuntime = {
+    version: '0.1.4',
+    protocolVersion: 3,
+    buildId: 'a0511e32b037',
+    installedBuildId: 'a0511e32b037',
+    staleSession: false,
+  }
+
+  // Case 1: External pause + cancelled read/wait call while active worker & writer are healthy.
+  const pausedBoard = dashboard('acme/widget', 'local-coordinator-only', delivery, rows, [activeClaim], 4, [], null, [], null, {
+    runtime: freshRuntime,
+    writerConfiguredHere: false,
+    writerHeartbeat: liveWriter,
+    pauseObserved: true,
+    callCancelled: true,
+  })
+  assert.equal(pausedBoard.recovery.writer.configuredHere, false)
+  assert.equal(pausedBoard.recovery.writer.liveness, 'live')
+  assert.equal(pausedBoard.recovery.writer.connected, true)
+  assert.equal(pausedBoard.recovery.diagnostics.pause.state, 'orchestrator_paused')
+  assert.equal(pausedBoard.recovery.diagnostics.pause.expected, true)
+  assert.equal(pausedBoard.recovery.diagnostics.pause.autoResumeAllowed, false)
+  assert.equal(pausedBoard.recovery.diagnostics.callCancellation.observed, true)
+  assert.equal(pausedBoard.recovery.diagnostics.callCancellation.invalidatesActiveWork, false)
+  assert.equal(pausedBoard.recovery.diagnostics.callCancellation.requiresReclaim, false)
+  assert.equal(pausedBoard.recovery.diagnostics.workerLiveness.state, 'alive')
+  assert.equal(pausedBoard.recovery.diagnostics.workerLiveness.activeWorkers, 1)
+  assert.equal(pausedBoard.recovery.diagnostics.workerLiveness.activeWithFreshHeartbeat, 1)
+  assert.equal(pausedBoard.recovery.diagnostics.workerLiveness.activeAwaitingHeartbeat, 0)
+  assert.equal(pausedBoard.recovery.diagnostics.workerLiveness.expiredOrStopRequired, 0)
+  assert.equal(pausedBoard.recovery.diagnostics.workerLiveness.writerLiveness, 'live')
+  assert.equal(pausedBoard.recovery.diagnostics.workerLiveness.canReclaimWithoutStopConfirmation, false)
+  assert.equal(pausedBoard.next, 'respect_pause')
+  assert.equal(pausedBoard.recovery.saturation.shouldDispatch, false)
+  assert.equal(pausedBoard.recovery.saturation.reason, 'orchestrator_paused')
+  assert.equal(pausedBoard.recovery.waiting.status, 'orchestrator_paused')
+  assert.ok(pausedBoard.recovery.nextPermittedActions.some((a) => a.action === 'respect_pause'))
+  assert.ok(!pausedBoard.recovery.nextPermittedActions.some((a) => a.action === 'claim_scoped_work'))
+  // frame() preserves pause boundary (zero auto-resume briefs, matching top-level next) while keeping diagnostics visible.
+  const pausedSwarm = frame(pausedBoard, 4)
+  assert.equal(pausedSwarm.next, 'respect_pause')
+  assert.deepEqual(pausedSwarm.briefs, [])
+
+  // Case 2: External pause MUST NOT hide an actually expired worker lease requiring stop confirmation.
+  const expiredClaim = { ...activeClaimBase, expires: now - 10_000 } as never
+  const pausedWithExpired = dashboard(
+    'acme/widget',
+    'local-coordinator-only',
+    delivery,
+    rows,
+    [expiredClaim],
+    4,
+    [],
+    null,
+    [],
+    null,
+    {
+      runtime: freshRuntime,
+      writerConfiguredHere: false,
+      writerHeartbeat: liveWriter,
+      pauseObserved: true,
+    },
+  )
+  assert.equal(pausedWithExpired.recovery.diagnostics.pause.state, 'orchestrator_paused')
+  assert.equal(pausedWithExpired.recovery.diagnostics.workerLiveness.state, 'stop_confirmation_required')
+  assert.equal(pausedWithExpired.recovery.diagnostics.workerLiveness.expiredOrStopRequired, 1)
+  assert.equal(pausedWithExpired.recovery.saturation.shouldDispatch, false)
+  assert.ok(pausedWithExpired.recovery.nextPermittedActions.some((a) => a.action === 'confirm_stop'))
+
+  // Case 3: Cancelled call WITHOUT pause does not misclassify active workers or block normal dispatch.
+  const cancelledOnly = dashboard(
+    'acme/widget',
+    'local-coordinator-only',
+    delivery,
+    rows,
+    [activeClaim],
+    4,
+    [],
+    null,
+    [],
+    null,
+    {
+      runtime: freshRuntime,
+      writerConfiguredHere: false,
+      writerHeartbeat: liveWriter,
+      callCancelled: true,
+    },
+  )
+  assert.equal(cancelledOnly.recovery.diagnostics.pause.state, 'not_paused')
+  assert.equal(cancelledOnly.recovery.diagnostics.callCancellation.observed, true)
+  assert.equal(cancelledOnly.recovery.diagnostics.callCancellation.invalidatesActiveWork, false)
+  assert.equal(cancelledOnly.recovery.diagnostics.workerLiveness.state, 'alive')
+  assert.equal(cancelledOnly.recovery.saturation.shouldDispatch, true)
+
+  // Case 4: Non-coordinator (unobservable) viewer reports workerLiveness='unknown' and writer='unknown'.
+  const remoteBoard = dashboard('acme/widget', 'recommendation-only', delivery, rows, [], 4, [], null, [], null, {
+    runtime: freshRuntime,
+  })
+  assert.equal(remoteBoard.recovery.diagnostics.workerLiveness.state, 'unknown')
+  assert.equal(remoteBoard.recovery.writer.liveness, 'unknown')
+  assert.equal(remoteBoard.recovery.writer.connected, 'unknown')
+
+  // Case 5: Aborting team.wait() returns callCancelled=true, workersAffected=false, autoResume=false without releasing active leases.
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const repo = 'acme/widget'
+  const jobs = reservations(db, repo)
+  const r = [makeTicket(101, 'src/a.ts')] as never
+  jobs.claim(r, 101, 'slot-1', '33333333-3333-4333-8333-333333333301', 'rev-101', {
+    paths: ['src/a.ts'],
+    devices: [],
+    dependsOn: [],
+  })
+  const members = team(db, repo)
+  const ac = new AbortController()
+  setTimeout(() => ac.abort(), 25)
+  const waitRes = await members.wait(members.cursor(), 10, ac.signal)
+  assert.equal(waitRes.callCancelled, true)
+  assert.equal(waitRes.workersAffected, false)
+  assert.equal(waitRes.autoResume, false)
+  assert.equal(jobs.list().length, 1)
+
+  // Case 6: Cancelled fleetRequest('work' / 'candidate_take') short-circuits without allocating a claim or check.
+  const { fleetRequest, fleetSlots } = await import('../fleet.ts')
+  const enrolled = fleetSlots(db, repo).enroll({
+    name: 'worker-1',
+    roles: ['build', 'review'],
+    withToken: true,
+  })
+  const aborted = new AbortController()
+  aborted.abort()
+  let dispatchedCalls = 0
+  const abortedWork = (await fleetRequest(
+    repo,
+    { token: enrolled.token! },
+    {
+      slot: enrolled.slot,
+      action: 'work',
+      args: { requestId: '44444444-4444-4444-8444-444444444401', waitSeconds: 5 },
+    },
+    {
+      db,
+      config: { repo, directory: '/tmp/unused', remote: 'https://example.invalid/repo.git', target: 'main' },
+      signal: aborted.signal,
+      run: async () => {
+        dispatchedCalls++
+        return { next: 'implement' }
+      },
+    },
+  )) as { next: string; aborted?: boolean; callCancelled?: boolean; workersAffected?: boolean; autoResume?: boolean }
+  assert.equal(dispatchedCalls, 0)
+  assert.equal(abortedWork.next, 'wait')
+  assert.equal(abortedWork.aborted, true)
+  assert.equal(abortedWork.callCancelled, true)
+  assert.equal(abortedWork.workersAffected, false)
+  assert.equal(abortedWork.autoResume, false)
+  assert.equal(jobs.list().length, 1)
+})
+
+test('status metrics prioritize main_ci_blocked, missing non-author approver/auditor, and disabled train execution over held non-runnable review waits; swarm separates boardTruncated vs briefsTruncated', async (t) => {
+  const { buildQueueMetricsContext, candidates } = await import('../candidates.ts')
+  const { readObservedBoardContext, recordObservedBoardContext } = await import('../fleet.ts')
+  const { reservations } = await import('../queue.ts')
+  const { dashboard } = await import('../coordinator.ts')
+  const { frame } = await import('../swarm.ts')
+  const { humanBottleneck } = await import('../src/fleetView.ts')
+
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const repo = 'acme/widget'
+  const mainSha = 'b35829b62991a9ea5b0d9acda9e69b65f6616369'
+  const queue = candidates(db, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+  const jobs = reservations(db, repo)
+
+  const makeRow = (num: number, path: string) =>
+    ({
+      repo,
+      number: num,
+      title: `Task ${num}`,
+      url: `https://example.com/${repo}/issues/${num}`,
+      revision: `rev-${num}`,
+      group: 'Open' as const,
+      stage: 'Todo' as const,
+      workflow: 'ready' as const,
+      priority: 'P1' as const,
+      labels: ['bakery:ready'],
+      owners: [],
+      children: 0,
+      assign: null,
+      parentUrl: null,
+      scope: { paths: [path], devices: [], dependsOn: [] },
+    }) as never
+
+  // Stage 3 chained checking batches on failing main that only still need `review` (non-runnable while main is red).
+  let parent = mainSha
+  for (let i = 1; i <= 3; i++) {
+    const head = String(i).repeat(40)
+    const row = makeRow(200 + i, `src/f${i}.ts`)
+    const claim = jobs.claim([row], 200 + i, `builder-${i}`, `55555555-5555-4555-8555-55555555550${i}`, `rev-${200 + i}`, {
+      paths: [`src/f${i}.ts`],
+      devices: [],
+      dependsOn: [],
+    })
+    const cid = queue.submit(claim, head, mainSha)
+    const batch = queue.stageBatch({
+      candidateIds: [cid],
+      parent,
+      head,
+      commits: { [cid]: head },
+      core: false,
+    })
+    for (const [idx, gate] of (['linux', 'macos', 'windows'] as const).entries()) {
+      const chk = queue.take(`verifier-${i}-${idx}`, `66666666-6666-4666-8666-666666666${i}0${idx}`, [gate])!
+      queue.report(`verifier-${i}-${idx}`, chk.fence, batch.head, 'pass', 1, 'ok')
+    }
+    parent = head
+  }
+
+  const slotCaps = Array.from({ length: 14 }, () => ['build', 'review', 'linux', 'macos', 'windows'])
+  const t0 = 1_798_670_000_000
+  const savedCtx = recordObservedBoardContext(db, repo, {
+    branch: 'main',
+    mainSha,
+    mainState: 'failed',
+    repairPulls: [{ number: 1673, author: 'author-1', fullCiPassed: true, hasAuditRepairLabel: false }],
+    now: t0,
+  })
+  assert.ok(savedCtx)
+  const freshObs = readObservedBoardContext(db, repo, { now: t0 + 5_000 })
+  assert.equal(freshObs.stale, false)
+  assert.equal(freshObs.context?.mainState, 'failed')
+
+  const policy = {
+    branch: 'main',
+    trainPolicy: true,
+    trainExecution: false,
+    trainAuthorizedActors: [] as string[],
+    repairAuditors: [] as string[],
+  }
+  const metricsCtx = buildQueueMetricsContext({
+    batches: queue.batches(),
+    records: queue.receipts(),
+    gates: ['review', 'linux', 'macos', 'windows'],
+    policy,
+    repairMode: 'pull_request',
+    main: { branch: freshObs.context!.branch, sha: freshObs.context!.mainSha, state: freshObs.context!.mainState },
+    repairPulls: freshObs.context!.repairPulls,
+    writer: { liveness: 'live', heartbeat: { trainExecution: false, trainCapable: false } },
+    contextSource: 'cached_board',
+    contextStale: freshObs.stale,
+    contextSyncedAt: freshObs.context!.observedAt,
+  })
+  const m = queue.metrics(slotCaps, metricsCtx)
+
+  // Real root blockers rank ahead of held review waits; held review waits are separated cleanly.
+  assert.deepEqual(
+    m.blockers.map((b) => b.code),
+    [
+      'main_ci_blocked',
+      'missing_independent_approver_or_auditor',
+      'train_execution_disabled',
+      'held_verification',
+    ],
+  )
+  assert.ok(m.bottleneck.startsWith('main_ci_blocked (main b35829b failed)'))
+  assert.ok(m.bottleneck.includes('missing_independent_approver_or_auditor'))
+  assert.ok(m.bottleneck.includes('train_execution_disabled'))
+  assert.equal(m.gates.review.waiting, 0)
+  assert.equal(m.gates.review.runnableWaiting, 0)
+  assert.equal(m.gates.review.heldWaiting, 3)
+  assert.deepEqual(m.heldVerifications, {
+    batches: 3,
+    totalChecks: 3,
+    byGate: { review: 3 },
+    reasons: ['main_ci_failed'],
+  })
+
+  // Factory UI humanBottleneck agrees with prioritized root blockers (never claims runnable review verification).
+  const uiBottleneck = humanBottleneck({
+    ...queue.status(),
+    metrics: m,
+    slots: [],
+  } as never)
+  assert.ok(uiBottleneck.startsWith('main_ci_blocked'))
+
+  // Stale observed board (>10 min) never asserts stale main_ci_blocked OR stale open-PR approver blockers,
+  // while static empty-policy / writer blockers still apply.
+  const staleObs = readObservedBoardContext(db, repo, { now: t0 + 15 * 60_000 })
+  assert.equal(staleObs.stale, true)
+  const staleMetrics = queue.metrics(
+    slotCaps,
+    buildQueueMetricsContext({
+      batches: queue.batches(),
+      records: queue.receipts(),
+      gates: ['review', 'linux', 'macos', 'windows'],
+      policy,
+      repairMode: 'pull_request',
+      main: { branch: staleObs.context!.branch, sha: staleObs.context!.mainSha, state: staleObs.context!.mainState },
+      repairPulls: staleObs.context!.repairPulls,
+      writer: { liveness: 'live', heartbeat: { trainExecution: false, trainCapable: false } },
+      contextSource: 'cached_board',
+      contextStale: staleObs.stale,
+      contextSyncedAt: staleObs.context!.observedAt,
+    }),
+  )
+  assert.equal(staleMetrics.contextStale, true)
+  assert.ok(!staleMetrics.blockers.some((b) => b.code === 'main_ci_blocked'))
+  assert.equal(staleMetrics.blockers[0].code, 'missing_independent_approver_or_auditor')
+
+  // With self-only actor configured, stale cached repairPulls MUST NOT trigger dynamic open-PR approver blocker.
+  const staleSelfOnlyMetrics = queue.metrics(
+    slotCaps,
+    buildQueueMetricsContext({
+      batches: queue.batches(),
+      records: queue.receipts(),
+      gates: ['review', 'linux', 'macos', 'windows'],
+      policy: { ...policy, trainAuthorizedActors: ['author-1'], repairAuditors: ['author-1'] },
+      repairMode: 'pull_request',
+      main: { branch: staleObs.context!.branch, sha: staleObs.context!.mainSha, state: staleObs.context!.mainState },
+      repairPulls: staleObs.context!.repairPulls,
+      writer: { liveness: 'live', heartbeat: { trainExecution: false, trainCapable: false } },
+      contextSource: 'cached_board',
+      contextStale: staleObs.stale,
+      contextSyncedAt: staleObs.context!.observedAt,
+    }),
+  )
+  assert.ok(!staleSelfOnlyMetrics.blockers.some((b) => b.code === 'missing_independent_approver_or_auditor'))
+
+  // trainExecution: true with stopped writer must emit single_writer_unavailable without falsely printing "trainExecution off".
+  const stoppedWriterMetrics = queue.metrics(
+    slotCaps,
+    buildQueueMetricsContext({
+      batches: queue.batches(),
+      records: queue.receipts(),
+      gates: ['review', 'linux', 'macos', 'windows'],
+      policy: {
+        branch: 'main',
+        trainPolicy: true,
+        trainExecution: true,
+        trainAuthorizedActors: ['reviewer-2'],
+        repairAuditors: ['auditor-2'],
+      },
+      repairMode: 'pull_request',
+      main: { branch: 'main', sha: mainSha, state: 'passed' },
+      writer: { liveness: 'stopped', heartbeat: { trainExecution: true, trainCapable: true } },
+      contextSource: 'live',
+    }),
+  )
+  assert.ok(stoppedWriterMetrics.blockers.some((b) => b.code === 'single_writer_unavailable'))
+  assert.ok(!stoppedWriterMetrics.blockers.some((b) => b.summary.includes('trainExecution off')))
+  assert.ok(!stoppedWriterMetrics.bottleneck.includes('trainExecution off'))
+
+  // trainExecution: true with live writer missing installation opt-in reports train_executor_inactive (not "trainExecution off").
+  const inactiveTrainMetrics = queue.metrics(
+    slotCaps,
+    buildQueueMetricsContext({
+      batches: queue.batches(),
+      records: queue.receipts(),
+      gates: ['review', 'linux', 'macos', 'windows'],
+      policy: {
+        branch: 'main',
+        trainPolicy: true,
+        trainExecution: true,
+        trainAuthorizedActors: ['reviewer-2'],
+        repairAuditors: ['auditor-2'],
+      },
+      repairMode: 'pull_request',
+      main: { branch: 'main', sha: mainSha, state: 'passed' },
+      writer: { liveness: 'live', heartbeat: { trainExecution: true, trainCapable: false } },
+      contextSource: 'live',
+    }),
+  )
+  assert.ok(inactiveTrainMetrics.blockers.some((b) => b.summary.includes('train_executor_inactive')))
+  assert.ok(!inactiveTrainMetrics.bottleneck.includes('trainExecution off'))
+
+  // isObservedTimestampStale rejects NaN and future-skewed timestamps; preserveRepairPullsOnSameSha never carries over on passed main or stale records.
+  const { isObservedTimestampStale } = await import('../fleet.ts')
+  assert.equal(isObservedTimestampStale(Number.NaN, t0), true)
+  assert.equal(isObservedTimestampStale(t0 + 120_000, t0), true)
+  const passedRefresh = recordObservedBoardContext(db, repo, {
+    branch: 'main',
+    mainSha,
+    mainState: 'passed',
+    preserveRepairPullsOnSameSha: true,
+    now: t0 + 10_000,
+  })
+  assert.equal(passedRefresh?.repairPulls, undefined)
+
+  // On green main without train blockers, the 3 review batches become runnable again.
+  const greenMetrics = queue.metrics(
+    slotCaps,
+    buildQueueMetricsContext({
+      batches: queue.batches(),
+      records: queue.receipts(),
+      gates: ['review', 'linux', 'macos', 'windows'],
+      policy: { branch: 'main', trainPolicy: false },
+      repairMode: 'direct',
+      main: { branch: 'main', sha: mainSha, state: 'passed' },
+      writer: { liveness: 'live', heartbeat: { trainExecution: false, trainCapable: false } },
+      contextSource: 'live',
+    }),
+  )
+  assert.equal(greenMetrics.gates.review.waiting, 3)
+  assert.equal(greenMetrics.gates.review.runnableWaiting, 3)
+  assert.equal(greenMetrics.gates.review.heldWaiting, 0)
+  assert.equal(greenMetrics.heldVerifications.totalChecks, 0)
+  assert.equal(greenMetrics.bottleneck, 'review verification (3 runnable batch(es) waiting)')
+
+  // 14-slot swarm on complete board with 19 ready issues: truncated=false, boardTruncated=false, briefsTruncated=true, totalBriefs=19.
+  const manyRows = Array.from({ length: 19 }, (_, idx) => makeRow(300 + idx, `src/item-${idx}.ts`))
+  const completeBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      truncated: false,
+      main: { sha: mainSha, state: 'passed', problems: [] },
+      pulls: [],
+    } as never,
+    manyRows,
+    [],
+    19,
+  )
+  assert.equal(completeBoard.truncated, false)
+  const framed14 = frame(completeBoard, 14)
+  assert.equal(framed14.truncated, false)
+  assert.equal(framed14.boardTruncated, false)
+  assert.equal(framed14.briefsTruncated, true)
+  assert.equal(framed14.totalBriefs, 19)
+  assert.equal(framed14.briefs.length, 14)
+})
+
+test('local_gh train writer, live App permission inspection, independent subagent attestation, future-only direct repair, and failing-main triage framing', async (t) => {
+  const { chmodSync, mkdirSync, writeFileSync } = await import('node:fs')
+  const { inspectInstallationPermissions, installationReviewerAttestor } = await import('../installation.ts')
+  const { inspectLocalGhTrainWriter, localGhTrainWriter } = await import('../trainWriter.ts')
+  const { diagnoseTrainExecutor } = await import('../train.ts')
+  const { evaluatePullAttestation, isEligibleRepairIssue, dashboard } = await import('../coordinator.ts')
+  const { classifyCompareLineage, effectiveRepairMode } = await import('../repoPolicy.ts')
+  const { verifyDirectRepairAfterShaLineage } = await import('../delivery.ts')
+  const { observedRepairAfterShaLineage, readObservedBoardContext, recordObservedBoardContext } = await import(
+    '../fleet.ts'
+  )
+  const { candidates } = await import('../candidates.ts')
+  const { reservations } = await import('../queue.ts')
+  const { integrate } = await import('../landing.ts')
+  const { frame } = await import('../swarm.ts')
+
+  // 1. Live GitHub App permission inspection catches missing pull_requests:write even when directLanding/contents:write exist.
+  const instDir = mkdtempSync(join(tmpdir(), 'bakery-inst-perm-'))
+  t.after(() => rmSync(instDir, { recursive: true, force: true }))
+  chmodSync(instDir, 0o700)
+  const writerCfg = join(instDir, 'writer.json')
+  const pemFile = join(instDir, 'app.pem')
+  writeFileSync(pemFile, 'dummy-pem', { mode: 0o600 })
+  writeFileSync(
+    writerCfg,
+    JSON.stringify({
+      appId: 123,
+      installationId: 456,
+      repositoryId: 789,
+      repo: 'acme/widget',
+      directLanding: true,
+      trainExecution: true,
+    }),
+    { mode: 0o600 },
+  )
+  const mockAppFetch = async (url: URL | RequestInfo) => {
+    const u = String(url)
+    if (u.endsWith('/app')) return new Response(JSON.stringify({ slug: 'bakery-writer' }), { status: 200 })
+    if (u.endsWith('/app/installations/456')) {
+      return new Response(
+        JSON.stringify({
+          permissions: { contents: 'write', metadata: 'read' },
+          repository_selection: 'selected',
+          suspended_at: null,
+        }),
+        { status: 200 },
+      )
+    }
+    return new Response('{}', { status: 404 })
+  }
+  const writerPerm = await inspectInstallationPermissions(writerCfg, 'acme/widget', mockAppFetch as never, {
+    appJwt: async () => 'jwt',
+  })
+  assert.equal(writerPerm.verified, true)
+  assert.equal(writerPerm.botLogin, 'bakery-writer[bot]')
+  assert.equal(writerPerm.capabilities.directLanding, true)
+  assert.equal(writerPerm.capabilities.trainExecution, false)
+  assert.deepEqual(writerPerm.missingForTrainExecution, ['pull_requests:write'])
+  assert.deepEqual(writerPerm.missingPermissions, ['pull_requests:write'])
+
+  // 2. Separate Reviewer/Auditor GitHub App with issues:write applies ONLY queue: approved / queue: repair.
+  const reviewerDir = mkdtempSync(join(tmpdir(), 'bakery-rev-perm-'))
+  t.after(() => rmSync(reviewerDir, { recursive: true, force: true }))
+  chmodSync(reviewerDir, 0o700)
+  const reviewerCfg = join(reviewerDir, 'reviewer.json')
+  writeFileSync(join(reviewerDir, 'app.pem'), 'dummy-pem', { mode: 0o600 })
+  writeFileSync(
+    reviewerCfg,
+    JSON.stringify({
+      appId: 321,
+      installationId: 654,
+      repositoryId: 789,
+      repo: 'acme/widget',
+      independentReview: true,
+      repairAudit: true,
+    }),
+    { mode: 0o600 },
+  )
+  const postedLabels: string[][] = []
+  const mockRevFetch = async (url: URL | RequestInfo, init?: RequestInit) => {
+    const u = String(url)
+    if (u.endsWith('/app')) return new Response(JSON.stringify({ slug: 'bakery-auditor' }), { status: 200 })
+    if (u.endsWith('/app/installations/654')) {
+      return new Response(
+        JSON.stringify({
+          permissions: { issues: 'write', pull_requests: 'read', metadata: 'read' },
+          repository_selection: 'selected',
+          suspended_at: null,
+        }),
+        { status: 200 },
+      )
+    }
+    if (u.endsWith('/repos/acme/widget/issues/1673/labels') && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as { labels: string[] }
+      postedLabels.push(body.labels)
+      return new Response(JSON.stringify([]), { status: 200 })
+    }
+    return new Response('{}', { status: 404 })
+  }
+  const reviewerPerm = await inspectInstallationPermissions(reviewerCfg, 'acme/widget', mockRevFetch as never, {
+    appJwt: async () => 'jwt',
+  })
+  assert.equal(reviewerPerm.verified, true)
+  assert.equal(reviewerPerm.botLogin, 'bakery-auditor[bot]')
+  assert.equal(reviewerPerm.capabilities.independentReview, true)
+  assert.equal(reviewerPerm.capabilities.repairAudit, true)
+  const attestor = installationReviewerAttestor(reviewerCfg, 'acme/widget', mockRevFetch as never, {
+    appJwt: async () => 'jwt',
+    installationToken: async () => 'inst-tok',
+  })
+  await attestor.applyLabels(1673, ['queue: repair', 'queue: approved'])
+  assert.deepEqual(postedLabels, [['queue: repair', 'queue: approved']])
+  await assert.rejects(
+    attestor.applyLabels(1673, ['bakery:manual' as never]),
+    /Disallowed attestation label/,
+  )
+
+  // 3. local_gh official train writer verifies account pin + repo push permission, refuses implicit switch, and merges squash through GitHub PR API.
+  const ghCalls: { args: readonly string[]; input?: string }[] = []
+  const makeGhMock = (login: string, push: boolean) => async (args: readonly string[], input?: string) => {
+    ghCalls.push({ args, input })
+    if (args[0] === 'api' && args[1] === 'user') return { stdout: JSON.stringify({ login }), stderr: '' }
+    if (args[0] === 'api' && args[1] === 'repos/acme/widget') {
+      return {
+        stdout: JSON.stringify({
+          full_name: 'acme/widget',
+          permissions: { push, maintain: false, admin: false },
+          allow_squash_merge: true,
+          allow_merge_commit: false,
+          allow_rebase_merge: false,
+        }),
+        stderr: '',
+      }
+    }
+    if (args[0] === 'api' && args[1] === 'repos/acme/widget/pulls') {
+      return { stdout: JSON.stringify({ number: 301, html_url: 'https://example.com/pr/301' }), stderr: '' }
+    }
+    if (args[0] === 'api' && args[1] === 'repos/acme/widget/pulls/301/merge') {
+      return { stdout: JSON.stringify({ merged: true, sha: '9'.repeat(40) }), stderr: '' }
+    }
+    return { stdout: '{}', stderr: '' }
+  }
+  const ghOk = await inspectLocalGhTrainWriter('acme/widget', {
+    expectedAccount: 'ops-writer',
+    runGh: makeGhMock('ops-writer', true),
+  })
+  assert.equal(ghOk.verified, true)
+  assert.equal(ghOk.capabilities.trainExecution, true)
+  assert.deepEqual(ghOk.allowedMergeMethods, ['squash'])
+
+  // Account mismatch refuses implicit switch.
+  const ghWrongAcct = await inspectLocalGhTrainWriter('acme/widget', {
+    expectedAccount: 'ops-writer',
+    runGh: makeGhMock('other-user', true),
+  })
+  assert.equal(ghWrongAcct.capabilities.trainExecution, false)
+  assert.ok(ghWrongAcct.missingPermissions.includes('local_gh_account_mismatch'))
+  const ghWrongWriter = localGhTrainWriter('acme/widget', {
+    expectedAccount: 'ops-writer',
+    runGh: makeGhMock('other-user', true),
+  })
+  await assert.rejects(
+    ghWrongWriter.createPull({ title: 't', body: 'b', head: 'train/1', base: 'main' }),
+    /refusing implicit account switch/i,
+  )
+
+  // Missing push permission refuses write.
+  const ghNoPush = await inspectLocalGhTrainWriter('acme/widget', {
+    expectedAccount: 'ops-writer',
+    runGh: makeGhMock('ops-writer', false),
+  })
+  assert.equal(ghNoPush.capabilities.trainExecution, false)
+  assert.ok(ghNoPush.missingPermissions.includes('repo_push_and_pr_write_required'))
+
+  // Valid local_gh writer creates and squash-merges pinned SHA cleanly (no GitHub App expansion needed).
+  const ghWriter = localGhTrainWriter('acme/widget', {
+    expectedAccount: 'ops-writer',
+    runGh: makeGhMock('ops-writer', true),
+  })
+  const createdPr = await ghWriter.createPull({ title: 'Train 1', body: 'body', head: 'train/1', base: 'main' })
+  assert.equal(createdPr.number, 301)
+  const merged = await ghWriter.mergePull(301, '1'.repeat(40), 'squash')
+  assert.equal(merged.merged, true)
+  const mergeCall = ghCalls.find((c) => c.args[1] === 'repos/acme/widget/pulls/301/merge')
+  assert.deepEqual(JSON.parse(mergeCall!.input!), { sha: '1'.repeat(40), merge_method: 'squash' })
+
+  // diagnoseTrainExecutor with trainWriterAuth='local_gh' activates WITHOUT installationTrainEnabled!
+  const diagLocalGh = diagnoseTrainExecutor({
+    policy: {
+      trainPolicy: true,
+      trainExecution: true,
+      trainWriterAuth: 'local_gh',
+      trainBranchPattern: '^train/[0-9]+$',
+      trainAuthorizedActors: ['bakery-auditor[bot]'],
+      repairAuditors: ['bakery-auditor[bot]'],
+      trainMergeMethod: 'squash',
+    },
+    writerConfiguredHere: false,
+    writerHeartbeat: {
+      observable: true,
+      liveness: 'live',
+      ageMs: 2000,
+      staleAfterMs: 120_000,
+      heartbeat: {
+        repo: 'acme/widget',
+        state: 'running',
+        lastSeenAt: Date.now() - 2000,
+        buildId: 'e941e6f4f841',
+        version: '0.1.4',
+        protocolVersion: 3,
+        watch: true,
+        directLanding: true,
+        trainPolicy: true,
+        trainExecution: true,
+        trainWriterAuth: 'local_gh',
+        trainWriterVerified: true,
+        installationTrainEnabled: false,
+        trainCapable: true,
+        lastOutcome: 'idle',
+      },
+    },
+    installationTrainEnabled: false,
+    allowedMergeMethods: ['squash'],
+    repairPullAuthors: [{ number: 1673, author: 'builder-1' }],
+  })
+  assert.equal(diagLocalGh.active, true)
+  assert.equal(diagLocalGh.trainWriterAuth, 'local_gh')
+  assert.deepEqual(diagLocalGh.missingPrerequisites, [])
+
+  // 4. evaluatePullAttestation enforces non-author, non-slot, non-device, recorded evidence, full CI, and exact head/base.
+  const failingSha = 'b35829b62991a9ea5b0d9acda9e69b65f6616369'
+  const prHead = 'f2cc82cd898a7817454a4437d89eaa7bc7cbddee'
+  const baseEvalInput = {
+    kind: 'repair_audit_and_approve' as const,
+    pr: {
+      number: 1673,
+      state: 'open',
+      draft: false,
+      head: prHead,
+      base: failingSha,
+      target: 'main',
+      author: 'builder-1',
+      labels: ['bakery:repair'],
+      mergeable: 'MERGEABLE',
+      train: { fast: 'passed', scope: 'full', previousFailure: null },
+    },
+    expected: { head: prHead, base: failingSha, target: 'main' },
+    main: { branch: 'main', sha: failingSha, state: 'failed' },
+    policy: {
+      trainAuthorizedActors: ['bakery-auditor[bot]'],
+      repairAuditors: ['bakery-auditor[bot]'],
+    },
+    reviewerSlot: 'air-macbook-1@11111111-1111-4111-8111-111111111111',
+    reviewerDevice: 'device-air',
+    hasRecordedEvidence: true,
+    authorIdentities: ['builder-1', 'macmini-1@22222222-2222-4222-8222-222222222222'],
+    authorDevices: ['device-macmini'],
+    reviewerApp: reviewerPerm,
+  }
+  const okAttest = evaluatePullAttestation(baseEvalInput)
+  assert.equal(okAttest.eligible, true)
+  assert.deepEqual(okAttest.labelsToApply, ['queue: repair', 'queue: approved'])
+  assert.equal(okAttest.botLogin, 'bakery-auditor[bot]')
+
+  // Same device / same slot / missing evidence / fast-only CI / self-authored App / unverified mergeable / CHANGES_REQUESTED / unenrolled slot / same writer App all fail closed!
+  assert.ok(
+    evaluatePullAttestation({ ...baseEvalInput, reviewerDevice: 'device-macmini' }).blockingReasons.includes(
+      'reviewer_matches_author_slot_or_device',
+    ),
+  )
+  assert.ok(
+    evaluatePullAttestation({ ...baseEvalInput, reviewerDevice: undefined }).blockingReasons.includes(
+      'reviewer_device_unverifiable_for_independence',
+    ),
+  )
+  assert.ok(
+    evaluatePullAttestation({ ...baseEvalInput, reviewerEnrolledOrRegistered: false }).blockingReasons.includes(
+      'reviewer_slot_not_enrolled_or_registered',
+    ),
+  )
+  assert.ok(
+    evaluatePullAttestation({
+      ...baseEvalInput,
+      pr: { ...baseEvalInput.pr, mergeable: 'UNKNOWN' },
+    }).blockingReasons.includes('pr_mergeability_unverified'),
+  )
+  assert.ok(
+    evaluatePullAttestation({
+      ...baseEvalInput,
+      pr: { ...baseEvalInput.pr, review: 'CHANGES_REQUESTED' },
+    }).blockingReasons.includes('pr_has_changes_requested'),
+  )
+  assert.ok(
+    evaluatePullAttestation({
+      ...baseEvalInput,
+      writerBotLogin: 'bakery-auditor[bot]',
+    }).blockingReasons.includes('reviewer_app_same_as_writer_app'),
+  )
+  assert.ok(
+    evaluatePullAttestation({ ...baseEvalInput, hasRecordedEvidence: false }).blockingReasons.includes(
+      'missing_recorded_independent_verification_evidence',
+    ),
+  )
+  assert.ok(
+    evaluatePullAttestation({
+      ...baseEvalInput,
+      pr: { ...baseEvalInput.pr, train: { fast: 'passed', scope: 'fast', previousFailure: null } },
+    }).blockingReasons.includes('repair_full_ci_required'),
+  )
+  assert.ok(
+    evaluatePullAttestation({
+      ...baseEvalInput,
+      pr: { ...baseEvalInput.pr, author: 'bakery-auditor[bot]' },
+    }).blockingReasons.includes('reviewer_app_matches_pr_author'),
+  )
+
+  // 5. Future-only direct repair transition requires verified strict-descendant lineage (fail-closed on same/ancestor/diverged/unknown/omitted) + mandatory {failingSha,repro,verify} + real mainPushQueue repair check.
+  const olderSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  const nextFailSha = 'cccccccccccccccccccccccccccccccccccccccc'
+  const divergedSha = 'dddddddddddddddddddddddddddddddddddddddd'
+  assert.equal(
+    classifyCompareLineage(failingSha, failingSha, null),
+    'same',
+  )
+  assert.equal(
+    classifyCompareLineage(failingSha, nextFailSha, {
+      status: 'ahead',
+      ahead_by: 3,
+      behind_by: 0,
+      merge_base_commit: { sha: failingSha },
+    }),
+    'descendant',
+  )
+  assert.equal(
+    classifyCompareLineage(failingSha, nextFailSha, {
+      status: 'ahead',
+      ahead_by: 3,
+      behind_by: 0,
+      merge_base_commit: { sha: olderSha },
+    }),
+    'unknown',
+    'ahead response with mismatched merge_base_commit must fail closed',
+  )
+  assert.equal(
+    classifyCompareLineage(failingSha, nextFailSha, {
+      status: 'ahead',
+      ahead_by: 3,
+      behind_by: 0,
+    }),
+    'unknown',
+    'ahead response missing merge_base_commit must fail closed',
+  )
+  assert.equal(
+    classifyCompareLineage(failingSha, olderSha, {
+      status: 'behind',
+      ahead_by: 0,
+      behind_by: 2,
+      merge_base_commit: { sha: olderSha },
+    }),
+    'ancestor',
+    'rollback to older tip must classify as ancestor',
+  )
+  assert.equal(
+    classifyCompareLineage(failingSha, divergedSha, {
+      status: 'diverged',
+      ahead_by: 2,
+      behind_by: 1,
+      merge_base_commit: { sha: olderSha },
+    }),
+    'diverged',
+  )
+
+  assert.equal(
+    effectiveRepairMode({ repairMode: 'direct', directRepairAfterSha: failingSha }, true, {
+      failingSha: undefined,
+      hasOpenRepairPull: false,
+    }),
+    'pull_request',
+  )
+  assert.equal(
+    effectiveRepairMode({ repairMode: 'direct', directRepairAfterSha: failingSha }, true, {
+      failingSha,
+      hasOpenRepairPull: false,
+      directRepairAfterShaLineage: 'same',
+    }),
+    'pull_request',
+  )
+  assert.equal(
+    effectiveRepairMode({ repairMode: 'direct', directRepairAfterSha: failingSha }, true, {
+      failingSha: nextFailSha,
+      hasOpenRepairPull: false,
+    }),
+    'pull_request',
+    'omitted lineage must fail closed to pull_request even when SHA differs',
+  )
+  assert.equal(
+    effectiveRepairMode({ repairMode: 'direct', directRepairAfterSha: failingSha }, true, {
+      failingSha: olderSha,
+      hasOpenRepairPull: false,
+      directRepairAfterShaLineage: 'ancestor',
+    }),
+    'pull_request',
+    'rollback to older ancestor tip must stay on pull_request',
+  )
+  assert.equal(
+    effectiveRepairMode({ repairMode: 'direct', directRepairAfterSha: failingSha }, true, {
+      failingSha: divergedSha,
+      hasOpenRepairPull: false,
+      directRepairAfterShaLineage: 'diverged',
+    }),
+    'pull_request',
+    'diverged/force-pushed tip must stay on pull_request',
+  )
+  assert.equal(
+    effectiveRepairMode({ repairMode: 'direct', directRepairAfterSha: failingSha }, true, {
+      failingSha: nextFailSha,
+      hasOpenRepairPull: false,
+      directRepairAfterShaLineage: 'unknown',
+    }),
+    'pull_request',
+  )
+  assert.equal(
+    effectiveRepairMode({ repairMode: 'direct', directRepairAfterSha: failingSha }, true, {
+      failingSha: nextFailSha,
+      hasOpenRepairPull: false,
+      directRepairAfterShaLineage: 'descendant',
+    }),
+    'direct',
+  )
+  assert.equal(
+    effectiveRepairMode({ repairMode: 'direct', directRepairAfterSha: failingSha }, true, {
+      failingSha: nextFailSha,
+      hasOpenRepairPull: true,
+      directRepairAfterShaLineage: 'descendant',
+    }),
+    'pull_request',
+  )
+  assert.equal(
+    effectiveRepairMode({ directRepairAfterSha: failingSha }, true, {
+      failingSha: olderSha,
+      hasOpenRepairPull: false,
+      directRepairAfterShaLineage: 'ancestor',
+    }),
+    'pull_request',
+    'directRepairAfterSha must still fail closed even when repairMode is omitted on a directLanding repo',
+  )
+  assert.equal(
+    effectiveRepairMode({ directRepairAfterSha: failingSha }, true, {
+      failingSha: nextFailSha,
+      hasOpenRepairPull: false,
+      directRepairAfterShaLineage: 'descendant',
+    }),
+    'direct',
+  )
+
+  // verifyDirectRepairAfterShaLineage: 0 API calls when unused or identical, caches immutable definitive outcomes per get,
+  // never caches transient errors, and maps explicit "No common ancestor" to diverged.
+  let compareCalls = 0
+  let failOnce = true
+  const lineageGet = async (path: string) => {
+    compareCalls++
+    if (path.includes(`${failingSha}...${nextFailSha}`)) {
+      if (failOnce) {
+        failOnce = false
+        throw Error('transient 502')
+      }
+      return {
+        status: 'ahead',
+        ahead_by: 1,
+        behind_by: 0,
+        merge_base_commit: { sha: failingSha },
+      }
+    }
+    if (path.includes(`${failingSha}...${olderSha}`)) {
+      return {
+        status: 'behind',
+        ahead_by: 0,
+        behind_by: 4,
+        merge_base_commit: { sha: olderSha },
+      }
+    }
+    if (path.includes(`${failingSha}...${divergedSha}`)) {
+      throw Error('No common ancestor between commits')
+    }
+    throw Error('404 Not Found')
+  }
+  const directAfterPolicy = { repairMode: 'direct' as const, directRepairAfterSha: failingSha }
+  assert.equal(
+    await verifyDirectRepairAfterShaLineage(lineageGet, 'repos/acme/widget', { repairMode: 'direct' }, nextFailSha),
+    undefined,
+  )
+  assert.equal(
+    await verifyDirectRepairAfterShaLineage(lineageGet, 'repos/acme/widget', directAfterPolicy, failingSha),
+    'same',
+  )
+  assert.equal(compareCalls, 0, 'identical SHA and unset directRepairAfterSha should make zero compare API calls')
+  assert.equal(
+    await verifyDirectRepairAfterShaLineage(lineageGet, 'repos/acme/widget', directAfterPolicy, nextFailSha),
+    'unknown',
+    'transient compare failure must fail closed to unknown',
+  )
+  assert.equal(
+    await verifyDirectRepairAfterShaLineage(lineageGet, 'repos/acme/widget', directAfterPolicy, nextFailSha),
+    'descendant',
+    'unknown must not be cached so subsequent retry verifies descendant',
+  )
+  const callsAfterDescendant = compareCalls
+  assert.equal(
+    await verifyDirectRepairAfterShaLineage(lineageGet, 'repos/acme/widget', directAfterPolicy, nextFailSha),
+    'descendant',
+  )
+  assert.equal(compareCalls, callsAfterDescendant, 'immutable descendant lineage should be cached per get instance')
+  assert.equal(
+    await verifyDirectRepairAfterShaLineage(lineageGet, 'repos/acme/widget', directAfterPolicy, olderSha),
+    'ancestor',
+  )
+  assert.equal(
+    await verifyDirectRepairAfterShaLineage(lineageGet, 'repos/acme/widget', directAfterPolicy, divergedSha),
+    'diverged',
+  )
+
+  // Offline/cache observed board context persists & validates directRepairAfterSha lineage fail-closed.
+  const lineageDb = new DatabaseSync(':memory:')
+  const tNow = 1_700_000_000_000
+  recordObservedBoardContext(lineageDb, 'acme/widget', {
+    branch: 'main',
+    mainSha: nextFailSha,
+    mainState: 'failed',
+    directRepairAfterSha: failingSha,
+    directRepairAfterShaLineage: 'descendant',
+    now: tNow,
+  })
+  const freshObs = readObservedBoardContext(lineageDb, 'acme/widget', { now: tNow + 1000 })
+  assert.equal(observedRepairAfterShaLineage(freshObs, directAfterPolicy, nextFailSha), 'descendant')
+  assert.equal(
+    observedRepairAfterShaLineage(freshObs, directAfterPolicy, olderSha),
+    'unknown',
+    'mismatched mainSha must fail closed in offline cache mode',
+  )
+  assert.equal(
+    observedRepairAfterShaLineage(
+      freshObs,
+      { repairMode: 'direct', directRepairAfterSha: olderSha },
+      nextFailSha,
+    ),
+    'unknown',
+    'changed policy directRepairAfterSha must fail closed in offline cache mode',
+  )
+  const staleObs = readObservedBoardContext(lineageDb, 'acme/widget', { now: tNow + 600_001 })
+  assert.equal(
+    observedRepairAfterShaLineage(staleObs, directAfterPolicy, nextFailSha),
+    'unknown',
+    'stale observed board context must fail closed in offline cache mode',
+  )
+  lineageDb.close()
+
+  // Real mainPushQueue on a failed tipSha: normal advance holds on target_ci, repair advance (allowFailedTip=true)
+  // proceeds when no queued run exists (no deadlock!) and STILL holds when concurrency queue is busy!
+  const { mainPushQueue } = await import('../delivery.ts')
+  const makePushQueueGet = (queuedExtra: boolean) => async (path: string) => {
+    if (path.includes('/actions/runs?')) {
+      return {
+        workflow_runs: [
+          {
+            id: 9001,
+            path: '.github/workflows/ci.yml',
+            head_sha: failingSha,
+            status: 'completed',
+            conclusion: 'failure',
+            event: 'push',
+            head_branch: 'main',
+          },
+          ...(queuedExtra
+            ? [
+                {
+                  id: 9002,
+                  path: '.github/workflows/ci.yml',
+                  head_sha: nextFailSha,
+                  status: 'queued',
+                  conclusion: null,
+                  event: 'push',
+                  head_branch: 'main',
+                },
+              ]
+            : []),
+        ],
+      }
+    }
+    if (path.includes('/contents/.github/workflows/ci.yml')) {
+      return {
+        content: Buffer.from('name: CI\nconcurrency:\n  group: ci-main\n  cancel-in-progress: false\n').toString(
+          'base64',
+        ),
+      }
+    }
+    return {}
+  }
+  const normalOnFailedTip = await mainPushQueue(
+    makePushQueueGet(false),
+    'repos/acme/widget',
+    failingSha,
+    'acme/widget',
+    'main',
+    [],
+    { requiredMainWorkflows: ['.github/workflows/ci.yml'], discoverProtection: false, allowFailedTip: false },
+  )
+  assert.equal(normalOnFailedTip.safeToAdvance, false)
+  assert.equal(normalOnFailedTip.reason, 'target_ci')
+  const repairOnFailedTip = await mainPushQueue(
+    makePushQueueGet(false),
+    'repos/acme/widget',
+    failingSha,
+    'acme/widget',
+    'main',
+    [],
+    { requiredMainWorkflows: ['.github/workflows/ci.yml'], discoverProtection: false, allowFailedTip: true },
+  )
+  assert.equal(repairOnFailedTip.safeToAdvance, true)
+  const repairOnBusyConcurrency = await mainPushQueue(
+    makePushQueueGet(true),
+    'repos/acme/widget',
+    failingSha,
+    'acme/widget',
+    'main',
+    [],
+    { requiredMainWorkflows: ['.github/workflows/ci.yml'], discoverProtection: false, allowFailedTip: true },
+  )
+  assert.equal(repairOnBusyConcurrency.safeToAdvance, false)
+  assert.equal(repairOnBusyConcurrency.reason, 'target_ci_concurrency_queue')
+
+  // Post-recovery wakeup fires on BOTH failed->pending AND pending->passed transitions.
+  const { readWakeToken } = await import('../telemetry.ts')
+  const wakeDb = new DatabaseSync(':memory:')
+  t.after(() => wakeDb.close())
+  const tBase = Date.now()
+  recordObservedBoardContext(wakeDb, 'acme/widget', {
+    branch: 'main',
+    mainSha: failingSha,
+    mainState: 'failed',
+    now: tBase,
+  })
+  const tokBeforePending = readWakeToken()
+  recordObservedBoardContext(wakeDb, 'acme/widget', {
+    branch: 'main',
+    mainSha: nextFailSha,
+    mainState: 'pending',
+    now: tBase + 1000,
+  })
+  const tokAfterPending = readWakeToken()
+  assert.notEqual(tokAfterPending, tokBeforePending)
+  recordObservedBoardContext(wakeDb, 'acme/widget', {
+    branch: 'main',
+    mainSha: nextFailSha,
+    mainState: 'passed',
+    now: tBase + 2000,
+  })
+  assert.notEqual(readWakeToken(), tokAfterPending)
+  // Even in direct mode, missing repair contract is rejected fail-closed.
+  assert.equal(
+    isEligibleRepairIssue(
+      { labels: ['bakery:ready', 'bakery:repair'], scope: { paths: ['src/a.ts'], devices: [], dependsOn: [] } },
+      nextFailSha,
+      'direct',
+    ),
+    false,
+  )
+  assert.equal(
+    isEligibleRepairIssue(
+      {
+        labels: ['bakery:ready', 'bakery:repair'],
+        scope: {
+          paths: ['src/a.ts'],
+          devices: [],
+          dependsOn: [],
+          repair: { failingSha: nextFailSha, repro: 'pnpm test', verify: 'CI' },
+        },
+      },
+      nextFailSha,
+      'direct',
+    ),
+    true,
+  )
+
+  // Direct repair landing in landing.ts honors pendingAdvanceCheck (CI concurrency guard).
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const q = candidates(db, 'acme/widget', { gates: ['review'] })
+  const jobs = reservations(db, 'acme/widget')
+  const rRow = {
+    repo: 'acme/widget',
+    number: 1700,
+    title: 'Direct repair',
+    url: 'https://example.com/1700',
+    revision: 'r1',
+    group: 'Open' as const,
+    stage: 'Todo' as const,
+    workflow: 'ready' as const,
+    priority: 'P0' as const,
+    labels: ['bakery:ready', 'bakery:repair'],
+    owners: [],
+    children: 0,
+    assign: null,
+    parentUrl: null,
+    scope: {
+      paths: ['src/fix.ts'],
+      devices: [],
+      dependsOn: [],
+      repair: { failingSha: nextFailSha, repro: 'pnpm test', verify: 'CI' },
+    },
+  } as never
+  const rcl = jobs.claim([rRow], 1700, 'slot-1', '77777777-7777-4777-8777-777777777701', 'r1', (rRow as { scope: never }).scope, undefined, {
+    repairBase: nextFailSha,
+  })
+  const repairHead = 'dddddddddddddddddddddddddddddddddddddddd'
+  const rc = q.submit(rcl, repairHead, nextFailSha, { repair: true, repairBase: nextFailSha })
+  const rb = q.stageBatch({
+    candidateIds: [rc],
+    parent: nextFailSha,
+    head: repairHead,
+    commits: { [rc]: repairHead },
+    core: true,
+    repair: true,
+    repairBase: nextFailSha,
+  })
+  const rchk = q.take('slot-2', '77777777-7777-4777-8777-777777777702', ['review'])!
+  q.report('slot-2', rchk.fence, rb.head, 'pass', 1, 'ok')
+  let advanced = 0
+  const mockGit = {
+    tip: () => nextFailSha,
+    tipAsync: async () => nextFailSha,
+    anchorTip: () => {},
+    anchorTipIfNewerAsync: async () => {},
+    cleanupStaleTmpPacks: () => [],
+    fetchCommit: () => {},
+    ensureLocalCommit: () => {},
+    ensureLocalCommitAsync: async () => {},
+    hasAncestor: (a: string, b: string) => a === b || a === nextFailSha,
+    isAncestor: () => true,
+    isAncestorAsync: async () => true,
+    inspect: () => ({ base: nextFailSha, files: ['src/fix.ts'] }),
+    inspectAsync: async () => ['src/fix.ts'],
+    stack: () => repairHead,
+    stage: () => {},
+    prune: () => true,
+    listCheckRefs: () => [],
+    listBranchNumbers: () => [],
+    advance: () => {
+      advanced++
+    },
+    assembleTrain: () => repairHead,
+    pushNewBranch: () => {},
+    deleteRemoteBranch: () => true,
+    exclusive: async <T>(fn: () => Promise<T>) => fn(),
+  }
+  const heldRepair = await integrate(q, mockGit as never, async () => {}, {
+    repairMode: 'direct',
+    targetChecks: async () => ({ sha: nextFailSha, state: 'failed' }),
+    pendingAdvanceCheck: async () => ({ safeToAdvance: false, reason: 'target_ci_concurrency_queue' }),
+  })
+  assert.equal(heldRepair.next, 'wait')
+  assert.equal((heldRepair as { reason?: string }).reason, 'target_ci_concurrency_queue')
+  assert.equal(advanced, 0)
+
+  // 6. Failing-main swarm prioritizes existing repair PR first (no duplicate repair), allows read-only triage, and blocks normal write builds.
+  const unscopedIssueBase = {
+    repo: 'acme/widget',
+    number: 1800,
+    title: 'Needs scope',
+    url: 'https://example.com/1800',
+    revision: 'r1',
+    group: 'Open' as const,
+    stage: 'Todo' as const,
+    workflow: 'ready' as const,
+    priority: 'P2' as const,
+    labels: ['bakery:ready'],
+    owners: [],
+    children: 0,
+    assign: null,
+    parentUrl: null,
+    scope: null,
+  }
+  const unscopedIssue = unscopedIssueBase as never
+  const readyIssue = {
+    ...unscopedIssueBase,
+    number: 1801,
+    scope: { paths: ['src/normal.ts'], devices: [], dependsOn: [] },
+  } as never
+  const redBoard = dashboard(
+    'acme/widget',
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      truncated: false,
+      main: { sha: failingSha, state: 'failed', problems: [{ name: 'CI', result: 'failure', url: 'https://example.com/ci' }] },
+      pulls: [
+        {
+          number: 1500,
+          title: 'Other PR',
+          url: 'https://example.com/pr/1500',
+          author: 'dev-a',
+          draft: false,
+          head: '2'.repeat(40),
+          base: failingSha,
+          target: 'main',
+          source: 'feat/other',
+          labels: [],
+          files: ['src/x.ts'],
+          issues: [],
+          ci: 'FAILURE',
+          failedChecks: ['CI'],
+          review: 'REVIEW_REQUIRED',
+          mergeable: 'MERGEABLE',
+          overlaps: [],
+          waitingHours: 1,
+          dependsOn: [],
+          nextAction: 'Review changes',
+        },
+        {
+          number: 1673,
+          title: 'Repair PR',
+          url: 'https://example.com/pr/1673',
+          author: 'builder-1',
+          draft: false,
+          head: prHead,
+          base: failingSha,
+          target: 'main',
+          source: 'fix/repair',
+          labels: ['bakery:repair'],
+          files: ['src/fix.ts'],
+          issues: [1668],
+          ci: 'FAILURE',
+          failedChecks: ['CI gate'],
+          review: 'REVIEW_REQUIRED',
+          mergeable: 'MERGEABLE',
+          overlaps: [],
+          waitingHours: 1,
+          dependsOn: [],
+          nextAction: 'Request independent queue approval',
+        },
+      ],
+    } as never,
+    [unscopedIssue, readyIssue],
+    [],
+    10,
+  )
+  const redSwarm = frame(redBoard, 10)
+  // No write candidate or duplicate repair brief emitted on red main when #1673 is open.
+  assert.ok(!redSwarm.briefs.some((b) => b.kind === 'candidate' || b.kind === 'repair' || b.kind === 'repair_pr'))
+  // Existing repair PR #1673 comes ahead of other PR #1500 with repairPriority=true.
+  const pullBriefs = redSwarm.briefs.filter((b) => b.kind === 'inspect_pull')
+  assert.equal(pullBriefs[0].number, 1673)
+  assert.equal((pullBriefs[0] as { repairPriority?: boolean }).repairPriority, true)
+  // Non-conflicting read-only triage brief IS emitted for unscoped #1800 while main is held.
+  const triageBrief = redSwarm.briefs.find((b) => b.kind === 'triage' && b.number === 1800)
+  assert.ok(triageBrief)
+  assert.equal((triageBrief as { readOnly?: boolean; nonMutatingDuringMainHold?: boolean }).readOnly, true)
+  assert.equal((triageBrief as { nonMutatingDuringMainHold?: boolean }).nonMutatingDuringMainHold, true)
+
+  // 7. Swarm/orchestrate honors directRepairAfterShaLineage identically to dashboard/claim/integrate:
+  // verified 'descendant' emits kind='repair' delivery='direct'; 'same'|'ancestor'|'diverged'|'unknown'|undefined
+  // all fail closed to kind='repair_pr' delivery='pull_request'.
+  const prevPolicyEnv = process.env.BAKERY_REPO_POLICY_FILE
+  const lineagePolicyFile = join(instDir, 'lineage-policy.json')
+  writeFileSync(
+    lineagePolicyFile,
+    JSON.stringify({
+      repo: 'acme/widget',
+      repairMode: 'direct',
+      directRepairAfterSha: failingSha,
+    }),
+  )
+  process.env.BAKERY_REPO_POLICY_FILE = lineagePolicyFile
+  const { clearRepoPolicyCache } = await import('../repoPolicy.ts')
+  clearRepoPolicyCache()
+  try {
+    const repairIssueForSwarm = {
+      ...unscopedIssueBase,
+      number: 1850,
+      labels: ['bakery:ready', 'bakery:repair'],
+      scope: {
+        paths: ['src/fix.ts'],
+        devices: [],
+        dependsOn: [],
+        repair: { failingSha: nextFailSha, repro: 'pnpm test', verify: 'pnpm test' },
+      },
+    } as never
+    const minimalDirectSnapshot = {
+      candidates: [],
+      batches: [],
+      checks: [],
+      staleChecks: [],
+      slots: [{ slot: 'mini-1', device: 'macmini', roles: ['build', 'review'], revoked: false }],
+      metrics: {
+        queuedCandidates: 0,
+        blockedCandidates: 0,
+        gates: {},
+        bottleneck: 'main_ci_blocked',
+      },
+    } as never
+    const makeLineageBoard = (
+      lineage: 'descendant' | 'same' | 'ancestor' | 'diverged' | 'unknown' | undefined,
+    ) =>
+      dashboard(
+        'acme/widget',
+        'local-coordinator-only',
+        {
+          branch: 'main',
+          truncated: false,
+          main: {
+            sha: nextFailSha,
+            state: 'failed',
+            problems: [{ name: 'CI', result: 'failure', url: 'https://example.com/ci' }],
+          },
+          pulls: [],
+        } as never,
+        [repairIssueForSwarm],
+        [],
+        10,
+        [],
+        null,
+        [],
+        minimalDirectSnapshot,
+        lineage ? { directRepairAfterShaLineage: lineage } : {},
+      )
+    const descendantSwarm = frame(makeLineageBoard('descendant'), 10)
+    const descendantBrief = descendantSwarm.briefs.find((b) => 'number' in b && b.number === 1850) as
+      | { kind: string; delivery?: string }
+      | undefined
+    assert.equal(descendantBrief?.kind, 'repair')
+    assert.equal(descendantBrief?.delivery, 'direct')
+
+    for (const nonDescendant of ['same', 'ancestor', 'diverged', 'unknown', undefined] as const) {
+      const s = frame(makeLineageBoard(nonDescendant), 10)
+      const b = s.briefs.find((br) => 'number' in br && br.number === 1850) as
+        | { kind: string; delivery?: string }
+        | undefined
+      assert.equal(
+        b?.kind,
+        'repair_pr',
+        `swarm must fail closed to repair_pr when lineage=${String(nonDescendant)}`,
+      )
+      assert.equal(b?.delivery, 'pull_request')
+    }
+  } finally {
+    if (prevPolicyEnv === undefined) delete process.env.BAKERY_REPO_POLICY_FILE
+    else process.env.BAKERY_REPO_POLICY_FILE = prevPolicyEnv
+    clearRepoPolicyCache()
+  }
+
+  // 8. Non-destructive retry safety on transient lineage error vs definitive ancestor retirement in integrate():
+  // a transient validate error (non-CandidateInvalidError) aborts landing without blocking/pruning the repair batch,
+  // while definitive repairMode='pull_request' (e.g. ancestor/diverged rollback) retires it with repair_pr_required.
+  const { candidates: makeCandidates } = await import('../candidates.ts')
+  const { integrate: runIntegrate } = await import('../landing.ts')
+  const retryDb = new DatabaseSync(':memory:')
+  t.after(() => retryDb.close())
+  const retryQueue = makeCandidates(retryDb, 'acme/widget', { gates: ['review'] })
+  const retryJobs = reservations(retryDb, 'acme/widget')
+  const retryRow = {
+    repo: 'acme/widget',
+    number: 1860,
+    title: 'Direct repair retry',
+    url: 'https://example.com/1860',
+    revision: 'rev-1860',
+    group: 'Open' as const,
+    stage: 'Todo' as const,
+    workflow: 'ready' as const,
+    priority: 'P0' as const,
+    labels: ['bakery:ready', 'bakery:repair'],
+    owners: [],
+    parentUrl: null,
+    assignment: null,
+    scope: {
+      paths: ['src/fix.ts'],
+      devices: [],
+      dependsOn: [],
+      repair: { failingSha: nextFailSha, repro: 'pnpm test', verify: 'pnpm test' },
+    },
+  }
+  const repairClaim = retryJobs.claim(
+    [retryRow as never],
+    1860,
+    'mini-1',
+    '33333333-3333-4333-8333-333333333301',
+    'rev-1860',
+    retryRow.scope,
+    undefined,
+    { repairBase: nextFailSha, delivery: 'direct' },
+  )
+  const candHead = 'e'.repeat(40)
+  const batchHead = 'f'.repeat(40)
+  const rcRetry = retryQueue.submit(repairClaim, candHead, nextFailSha, {
+    core: true,
+    repair: true,
+    repairBase: nextFailSha,
+  })
+  const rbRetry = retryQueue.stageBatch({
+    candidateIds: [rcRetry],
+    parent: nextFailSha,
+    head: batchHead,
+    commits: { [rcRetry]: batchHead },
+    core: true,
+    repair: true,
+    repairBase: nextFailSha,
+  })
+  const taken = retryQueue.take('air-1', '44444444-4444-4444-8444-444444444401', ['review'])
+  assert.ok(taken)
+  retryQueue.report('air-1', taken.fence, rbRetry.head, 'pass', 1, 'ok')
+  const prunedHeads: string[] = []
+  const fakeGit = {
+    ...mockGit,
+    advance: () => {
+      throw Error('advance should not run when lineage verification fails transiently')
+    },
+    prune: (h: string) => {
+      prunedHeads.push(h)
+      return true
+    },
+  }
+  // Transient validate error (e.g. compare API 502 -> regular Error, NOT CandidateInvalidError) preserves batch/candidate.
+  await assert.rejects(
+    runIntegrate(
+      retryQueue,
+      fakeGit as never,
+      async () => {
+        throw Error('Unable to verify directRepairAfterSha lineage; retry before landing.')
+      },
+      {
+        repairMode: 'direct',
+        targetChecks: async () => ({ sha: nextFailSha, state: 'failed', count: 1, problems: [] }),
+      },
+    ),
+    /Unable to verify directRepairAfterSha lineage/,
+  )
+  assert.equal(prunedHeads.length, 0, 'transient lineage error must NOT prune the repair batch')
+  assert.equal(retryQueue.batches()[0].state, 'checking', 'repair batch must stay intact for safe retry')
+  assert.equal(retryQueue.list()[0].state, 'batched', 'repair candidate must NOT be blocked on transient error')
+  // Definitive non-descendant (e.g. rollback to ancestor -> repairMode='pull_request') retires it cleanly.
+  const retired = await runIntegrate(retryQueue, fakeGit as never, async () => {}, {
+    repairMode: 'pull_request',
+    targetChecks: async () => ({ sha: nextFailSha, state: 'failed', count: 1, problems: [] }),
+  })
+  assert.notEqual(retired.next, 'landed')
+  assert.equal(retryQueue.list()[0].state, 'blocked')
+  assert.equal(retryQueue.list()[0].blockReason, 'repair_pr_required')
+})
+
+test('event-driven wake bridge emits durable main_recovered, slot_released, and approval/repair-audit events and diagnostics cleanly separate disconnected bridge, cleared goal, pause, worker absence, and active linked states', async (t) => {
+  const {
+    readLocalOrchestratorConsumerHeartbeat,
+    readOrchestratorConsumerHeartbeat,
+    readWakeEvents,
+    recordObservedAuthorityEvents,
+    recordOrchestratorConsumerHeartbeat,
+    recordWakeEvent,
+    WAKE_CONSUMER_STALE_MS,
+  } = await import('../telemetry.ts')
+  const { fleetSlots, recordObservedBoardContext } = await import('../fleet.ts')
+  const { candidates } = await import('../candidates.ts')
+  const { reservations } = await import('../queue.ts')
+  const { team } = await import('../team.ts')
+  const { dashboard } = await import('../coordinator.ts')
+  const { frame } = await import('../swarm.ts')
+
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const repo = 'acme/widget'
+  const sha1 = '1'.repeat(40)
+  const sha2 = '2'.repeat(40)
+  const prHead1 = 'a'.repeat(40)
+  const prHead2 = 'b'.repeat(40)
+
+  // 1. main_recovered emitted durably on failed -> passed transition.
+  const t0 = 1_700_000_000_000
+  recordObservedBoardContext(db, repo, { branch: 'main', mainSha: sha1, mainState: 'failed', now: t0 })
+  assert.equal(readWakeEvents(db, repo).events.length, 0)
+  recordObservedBoardContext(db, repo, { branch: 'main', mainSha: sha2, mainState: 'passed', now: t0 + 1000 })
+  const afterRecovery = readWakeEvents(db, repo)
+  assert.equal(afterRecovery.events.length, 1)
+  assert.equal(afterRecovery.events[0].kind, 'main_recovered')
+  assert.equal(afterRecovery.events[0].detail.fromState, 'failed')
+  assert.equal(afterRecovery.events[0].detail.toState, 'passed')
+
+  // 2. approval_arrived & repair_audit_arrived emit ONCE per unique verified (number, head),
+  // preserve GitHub App `[bot]` logins, and never duplicate on repeat polls.
+  const firstAuth = recordObservedAuthorityEvents(db, repo, {
+    approvals: [{ number: 42, head: prHead1, actor: 'reviewer-bot[bot]' }],
+    repairAudits: [{ number: 42, head: prHead1, actor: 'auditor-bot[bot]' }],
+  })
+  assert.deepEqual(
+    firstAuth.map((e) => e.kind),
+    ['approval_arrived', 'repair_audit_arrived'],
+  )
+  assert.equal(firstAuth[0].detail.actor, 'reviewer-bot[bot]', 'GitHub App [bot] login must be preserved')
+  assert.equal(firstAuth[1].detail.actor, 'auditor-bot[bot]', 'GitHub App [bot] login must be preserved')
+  const repeatAuth = recordObservedAuthorityEvents(db, repo, {
+    approvals: [{ number: 42, head: prHead1, actor: 'reviewer-bot[bot]' }],
+    repairAudits: [{ number: 42, head: prHead1, actor: 'auditor-bot[bot]' }],
+  })
+  assert.equal(repeatAuth.length, 0, 'duplicate poll for identical (number, head) must not re-emit')
+  const newHeadAuth = recordObservedAuthorityEvents(db, repo, {
+    approvals: [{ number: 42, head: prHead2, actor: 'reviewer-bot[bot]' }],
+  })
+  assert.deepEqual(
+    newHeadAuth.map((e) => e.kind),
+    ['approval_arrived'],
+  )
+
+  // 3. team.wait() wakes immediately via waitForWake (zero 500ms polling delay) and records non-secret consumer heartbeat.
+  const wakeDir = mkdtempSync(join(tmpdir(), 'bakery-wake-bridge-'))
+  t.after(() => rmSync(wakeDir, { recursive: true, force: true }))
+  const wakeFile = join(wakeDir, 'signal')
+  const members = team(db, repo)
+  const startCursor = members.cursor()
+  const startEventId = readWakeEvents(db, repo).lastEventId
+  const startedAt = Date.now()
+  setTimeout(() => {
+    recordWakeEvent(
+      db,
+      repo,
+      'slot_released',
+      {
+        slot: 'mini-1',
+        reason: 'release',
+        unsafe: 'secret=ghp_12345\nnewline',
+        macPath: '/Users/alice/secret',
+        homePath: '~/private/key',
+        winPath: 'C:\\Users\\alice\\key',
+        traversal: '../etc/passwd',
+      },
+      { wakeFile },
+    )
+  }, 25)
+  const waitRes = await members.wait(startCursor, 5, undefined, {
+    afterEventId: startEventId,
+    consumerId: 'ext-orchestrator-1',
+    wakeFile,
+  })
+  const elapsedMs = Date.now() - startedAt
+  assert.equal(waitRes.changed, true)
+  assert.ok(elapsedMs < 1500, `expected event-driven wakeup well under 5s timeout, got ${elapsedMs}ms`)
+  assert.deepEqual(waitRes.triggers, ['slot_released'])
+  assert.equal(waitRes.events.length, 1)
+  assert.equal(waitRes.events[0].detail.unsafe, undefined, 'unsafe/secret-like detail values must be stripped')
+  assert.equal(waitRes.events[0].detail.macPath, undefined, 'leading-slash private path must be stripped')
+  assert.equal(waitRes.events[0].detail.homePath, undefined, 'home-dir private path must be stripped')
+  assert.equal(waitRes.events[0].detail.winPath, undefined, 'Windows private path must be stripped')
+  assert.equal(waitRes.events[0].detail.traversal, undefined, 'traversal path must be stripped')
+  const liveConsumer = readOrchestratorConsumerHeartbeat(db, repo)
+  assert.equal(liveConsumer.connected, true)
+  assert.equal(liveConsumer.liveness, 'live')
+  assert.equal(liveConsumer.consumer?.consumerId, 'ext-orchestrator-1')
+  assert.equal(liveConsumer.consumer?.lastEventId, waitRes.lastEventId)
+
+  // Aborted-before-entry wait must NOT overwrite consumer heartbeat.
+  const preAborted = new AbortController()
+  preAborted.abort()
+  const abortedRes = await members.wait(members.cursor(), 5, preAborted.signal, {
+    afterEventId: waitRes.lastEventId,
+    consumerId: 'should-not-overwrite',
+    wakeFile,
+  })
+  assert.equal(abortedRes.callCancelled, true)
+  assert.equal(readOrchestratorConsumerHeartbeat(db, repo).consumer?.consumerId, 'ext-orchestrator-1')
+
+  // Lossless pagination: when more events exist than `limit`, advancing by `lastEventId` never skips events.
+  const pageBase = readWakeEvents(db, repo).latestEventId
+  const pEv1 = recordWakeEvent(db, repo, 'slot_released', { slot: 'mini-1', reason: 'p1' }, { wakeFile })!
+  const pEv2 = recordWakeEvent(db, repo, 'slot_released', { slot: 'mini-2', reason: 'p2' }, { wakeFile })!
+  const pEv3 = recordWakeEvent(db, repo, 'slot_released', { slot: 'mini-3', reason: 'p3' }, { wakeFile })!
+  const page1 = readWakeEvents(db, repo, { afterId: pageBase, limit: 2 })
+  assert.deepEqual(
+    page1.events.map((e) => e.id),
+    [pEv1.id, pEv2.id],
+  )
+  assert.equal(page1.lastEventId, pEv2.id, 'page cursor must stop at last returned event ID, not MAX(id)')
+  assert.equal(page1.latestEventId, pEv3.id)
+  assert.equal(page1.hasMore, true)
+  const page2 = readWakeEvents(db, repo, { afterId: page1.lastEventId, limit: 2 })
+  assert.deepEqual(
+    page2.events.map((e) => e.id),
+    [pEv3.id],
+  )
+  assert.equal(page2.lastEventId, pEv3.id)
+  assert.equal(page2.hasMore, false)
+
+  // Happy-path slot_released completeness: candidate_submit emits slot_released, candidate_recover emits ONCE,
+  // reapStaleChecks emits slot_released, and releaseStopped on an idle slot emits 0 spurious wakes.
+  const flowDb = new DatabaseSync(':memory:')
+  t.after(() => flowDb.close())
+  const flowQ = candidates(flowDb, repo, { gates: ['review'] })
+  const flowJobs = reservations(flowDb, repo)
+  const flowRow = {
+    repo,
+    number: 2100,
+    title: 'Flow task',
+    url: 'https://example.com/2100',
+    revision: 'rev-2100',
+    group: 'Open' as const,
+    stage: 'Todo' as const,
+    workflow: 'ready' as const,
+    priority: 'P1' as const,
+    labels: ['bakery:ready'],
+    owners: [],
+    parentUrl: null,
+    assignment: null,
+    scope: { paths: ['src/flow.ts'], devices: [], dependsOn: [] },
+  } as never
+  const flowClaim = flowJobs.claim(
+    [flowRow],
+    2100,
+    'mini-1',
+    '55555555-5555-4555-8555-555555555501',
+    'rev-2100',
+    (flowRow as { scope: never }).scope,
+  )
+  const cid = flowQ.submit(flowClaim, 'c'.repeat(40), sha2)
+  const afterSubmitEvents = readWakeEvents(flowDb, repo)
+  assert.equal(afterSubmitEvents.events.length, 1)
+  assert.equal(afterSubmitEvents.events[0].kind, 'slot_released')
+  assert.equal(afterSubmitEvents.events[0].detail.reason, 'candidate_submit')
+  const flowBatch = flowQ.stageBatch({
+    candidateIds: [cid],
+    parent: sha2,
+    head: 'd'.repeat(40),
+    commits: { [cid]: 'd'.repeat(40) },
+    core: false,
+  })
+  const takenCheck = flowQ.take('air-1', '55555555-5555-4555-8555-555555555502', ['review'])!
+  assert.ok(takenCheck)
+  const beforeRecoverId = readWakeEvents(flowDb, repo).latestEventId
+  flowQ.recover('air-1', '55555555-5555-4555-8555-555555555502')
+  const afterRecover = readWakeEvents(flowDb, repo, { afterId: beforeRecoverId })
+  assert.equal(afterRecover.events.length, 1, 'recover must emit exactly one slot_released wake event')
+  assert.equal(afterRecover.events[0].kind, 'slot_released')
+  const takenForReap = flowQ.take('air-2', '55555555-5555-4555-8555-555555555503', ['review'])!
+  assert.ok(takenForReap)
+  const beforeReapId = readWakeEvents(flowDb, repo).latestEventId
+  const reaped = flowQ.reapStaleChecks(Date.now() + 60 * 60_000, 0)
+  assert.equal(reaped.length, 1)
+  assert.equal(flowBatch.head, 'd'.repeat(40))
+  const afterReap = readWakeEvents(flowDb, repo, { afterId: beforeReapId })
+  assert.equal(afterReap.events.length, 1)
+  assert.equal(afterReap.events[0].detail.reason, 'check_auto_reaped')
+  const beforeNoopRelease = readWakeEvents(flowDb, repo).latestEventId
+  fleetSlots(flowDb, repo).releaseStopped('idle-slot-9@55555555-5555-4555-8555-555555555509')
+  assert.equal(
+    readWakeEvents(flowDb, repo, { afterId: beforeNoopRelease }).events.length,
+    0,
+    'releaseStopped on an idle slot with 0 active items must not emit spurious slot_released',
+  )
+
+  // File-backed read-only observer respects busy_timeout=5000 alongside an open WAL writer DB.
+  const walFile = join(wakeDir, 'coordination.sqlite')
+  const writerDb = new DatabaseSync(walFile)
+  t.after(() => writerDb.close())
+  writerDb.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;')
+  recordOrchestratorConsumerHeartbeat(writerDb, repo, 'wal-consumer-1', { lastEventId: 7 })
+  const roObs = readLocalOrchestratorConsumerHeartbeat(repo, { dbPath: walFile })
+  assert.equal(roObs.connected, true)
+  assert.equal(roObs.consumer?.consumerId, 'wal-consumer-1')
+  assert.equal(roObs.consumer?.lastEventId, 7)
+
+  // Consumer staleness, future skew, and invalid consumerId fail closed.
+  assert.throws(() => recordOrchestratorConsumerHeartbeat(db, repo, '../bad/id'))
+  const staleConsumer = readOrchestratorConsumerHeartbeat(db, repo, {
+    now: liveConsumer.consumer!.lastSeenAt + WAKE_CONSUMER_STALE_MS + 1,
+  })
+  assert.equal(staleConsumer.connected, false)
+  assert.equal(staleConsumer.liveness, 'stale')
+  const skewedConsumer = readOrchestratorConsumerHeartbeat(db, repo, {
+    now: liveConsumer.consumer!.lastSeenAt - 60_000,
+  })
+  assert.equal(skewedConsumer.connected, false)
+  assert.equal(skewedConsumer.liveness, 'unknown')
+
+  // 4. Diagnostics cleanly distinguish: disconnected wake bridge, cleared goal, paused, worker absence, and active linked.
+  const readyIssue = {
+    repo,
+    number: 2001,
+    title: 'Scoped task',
+    url: 'https://example.com/2001',
+    revision: 'rev-2001',
+    group: 'Open' as const,
+    stage: 'Todo' as const,
+    workflow: 'ready' as const,
+    priority: 'P1' as const,
+    labels: ['bakery:ready'],
+    owners: [],
+    parentUrl: null,
+    assignment: 'build',
+    scope: { paths: ['src/app.ts'], devices: [], dependsOn: [] },
+    githubStatus: 'Todo',
+    stateReason: '',
+    assign: 'build',
+    parent: null,
+    children: 0,
+  } as never
+  const makeDirect = (enrolled: number) =>
+    ({
+      candidates: [],
+      batches: [],
+      checks: [],
+      staleChecks: [],
+      slots: Array.from({ length: enrolled }, (_, i) => ({
+        slot: `mini-${i + 1}`,
+        device: 'macmini',
+        roles: ['build', 'review'],
+        revoked: false,
+      })),
+      metrics: {
+        queuedCandidates: 0,
+        blockedCandidates: 0,
+        gates: {},
+        bottleneck: 'none',
+      },
+    }) as never
+  const greenDelivery = {
+    branch: 'main',
+    truncated: false,
+    main: { sha: sha2, state: 'passed', problems: [] },
+    pulls: [],
+  } as never
+
+  // Case A: Disconnected external orchestrator wake bridge (internal wake ready, no external consumer).
+  const disconnectedBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    greenDelivery,
+    [readyIssue],
+    [],
+    8,
+    [],
+    null,
+    [],
+    makeDirect(2),
+    { orchestratorConsumer: { observable: true, connected: false, liveness: 'none', staleAfterMs: WAKE_CONSUMER_STALE_MS } },
+  )
+  assert.equal(disconnectedBoard.recovery.diagnostics.orchestratorLink.state, 'external_orchestrator_disconnected')
+  assert.equal(disconnectedBoard.recovery.diagnostics.orchestratorLink.internalWakeReady, true)
+  assert.equal(disconnectedBoard.recovery.diagnostics.orchestratorLink.internalWakeRestartsExternalOrchestrator, false)
+  assert.equal(disconnectedBoard.recovery.diagnostics.orchestratorLink.externalWakeConnected, false)
+  assert.equal(disconnectedBoard.recovery.diagnostics.orchestratorLink.eligibleForImmediateRedispatch, false)
+  assert.equal(disconnectedBoard.recovery.diagnostics.workerLiveness.state, 'idle')
+  assert.equal(disconnectedBoard.recovery.diagnostics.workerLiveness.enrolledWorkers, 2)
+
+  // Case B: Goal cleared / deleted — never bypasses or auto-recreates goal/schedule/thread even if consumer is live.
+  const clearedBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    greenDelivery,
+    [readyIssue],
+    [],
+    8,
+    [],
+    null,
+    [],
+    makeDirect(2),
+    { orchestratorConsumer: liveConsumer, orchestratorState: 'cleared' },
+  )
+  assert.equal(clearedBoard.next, 'respect_cleared_goal')
+  assert.equal(clearedBoard.recovery.diagnostics.pause.state, 'orchestrator_goal_cleared')
+  assert.equal(clearedBoard.recovery.diagnostics.orchestratorLink.state, 'orchestrator_goal_cleared')
+  assert.equal(clearedBoard.recovery.diagnostics.orchestratorLink.eligibleForImmediateRedispatch, false)
+  assert.equal(clearedBoard.recovery.diagnostics.orchestratorLink.autoRecreateGoalOrThreadAllowed, false)
+  assert.equal(clearedBoard.recovery.diagnostics.orchestratorLink.autoCreateScheduleAllowed, false)
+  assert.equal(clearedBoard.recovery.saturation.shouldDispatch, false)
+  assert.equal(frame(clearedBoard, 8).briefs.length, 0, 'cleared goal must emit zero dispatch briefs')
+
+  // Case C: Paused orchestrator — never auto-resumes even with live consumer.
+  const pausedBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    greenDelivery,
+    [readyIssue],
+    [],
+    8,
+    [],
+    null,
+    [],
+    makeDirect(2),
+    { orchestratorConsumer: liveConsumer, orchestratorState: 'paused' },
+  )
+  assert.equal(pausedBoard.next, 'respect_pause')
+  assert.equal(pausedBoard.recovery.diagnostics.pause.state, 'orchestrator_paused')
+  assert.equal(pausedBoard.recovery.diagnostics.orchestratorLink.state, 'orchestrator_paused')
+  assert.equal(pausedBoard.recovery.diagnostics.orchestratorLink.autoResumeAllowed, false)
+  assert.equal(pausedBoard.recovery.diagnostics.orchestratorLink.eligibleForImmediateRedispatch, false)
+  assert.equal(frame(pausedBoard, 8).briefs.length, 0)
+
+  // Case D: Zero enrolled/available workers — separated cleanly from disconnected bridge and pause.
+  const noWorkersBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    greenDelivery,
+    [readyIssue],
+    [],
+    8,
+    [],
+    null,
+    [],
+    makeDirect(0),
+    { orchestratorConsumer: liveConsumer, orchestratorState: 'active' },
+  )
+  assert.equal(noWorkersBoard.recovery.diagnostics.workerLiveness.state, 'no_workers_enrolled')
+  assert.equal(noWorkersBoard.recovery.diagnostics.workerLiveness.enrolledWorkers, 0)
+  assert.equal(noWorkersBoard.recovery.diagnostics.orchestratorLink.state, 'no_available_workers')
+  assert.equal(noWorkersBoard.recovery.diagnostics.orchestratorLink.eligibleForImmediateRedispatch, false)
+  assert.equal(noWorkersBoard.recovery.diagnostics.orchestratorLink.recoveryAction, 'enroll_or_reconnect_workers')
+
+  // Case E: Active linked orchestrator with live consumer and enrolled workers -> eligible for immediate redispatch.
+  const activeLinkedBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    greenDelivery,
+    [readyIssue],
+    [],
+    8,
+    [],
+    null,
+    [],
+    makeDirect(2),
+    { orchestratorConsumer: liveConsumer, orchestratorState: 'active' },
+  )
+  assert.equal(activeLinkedBoard.recovery.diagnostics.orchestratorLink.state, 'active_linked')
+  assert.equal(activeLinkedBoard.recovery.diagnostics.orchestratorLink.externalWakeConnected, true)
+  assert.equal(activeLinkedBoard.recovery.diagnostics.orchestratorLink.eligibleForImmediateRedispatch, true)
+  assert.equal(activeLinkedBoard.recovery.diagnostics.orchestratorLink.recoveryAction, 'redispatch_on_wake_event')
+  assert.equal(activeLinkedBoard.recovery.diagnostics.workerLiveness.state, 'idle')
+})
+
+test('opt-in independent_subagent approval & designated repair audit: traces released #1668->#1673 provenance, blocks self/same-host/unknown-origin/bare-text/reuse/rotation, invalidates on PR change, and drives preflight/train/stepTrain without spoofing GitHub labels', async (t) => {
+  const {
+    collectPullImplementerProvenance,
+    evaluateBakeryPullAuthority,
+    pullVerdictInputSchema,
+    readEffectiveTrainAuthority,
+    recordPullVerdict,
+    summarizeIndependentSlotAuthority,
+  } = await import('../pullAuthority.ts')
+  const { diagnoseTrainExecutor, planTrains } = await import('../train.ts')
+  const { stepTrain } = await import('../trainWriter.ts')
+  const { reservations } = await import('../queue.ts')
+  const { fleetRequest, fleetSlots } = await import('../fleet.ts')
+  const { readWakeEvents } = await import('../telemetry.ts')
+
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const repo = 'acme/widget'
+  const failingMainSha = 'b35829b62991a9ea5b0d9acda9e69b65f6616369'
+  const repairHead = 'f2cc82cd898a7817454a4437d89eaa7bc7cbddee'
+  const newerHead = '9999999999999999999999999999999999999999'
+
+  const slotsStore = fleetSlots(db, repo)
+  const slotMini1 = slotsStore.enroll({ name: 'macmini-1', roles: ['build', 'macos', 'review'], withToken: true }).slot
+  const slotMini2 = slotsStore.enroll({ name: 'macmini-2', roles: ['build', 'macos', 'review'], withToken: true }).slot
+  const slotAir1 = slotsStore.enroll({ name: 'air-macbook-1', roles: ['build', 'macos', 'review'], device: 'dev-air' }).slot
+  const slotAir2 = slotsStore.enroll({ name: 'air-macbook-2', roles: ['build', 'macos', 'review'], device: 'dev-air' }).slot
+  const slotWin1 = slotsStore.enroll({ name: 'win-sgkang-1', roles: ['build', 'windows', 'review'], device: 'dev-win' }).slot
+  const slotWin2 = slotsStore.enroll({ name: 'win-sgkang-2', roles: ['build', 'windows', 'review'], device: 'dev-win' }).slot
+  const allSlots = slotsStore.list()
+
+  // Simulate #1668 reserved by macmini-1 and then RELEASED (0 reports, 0 inspections — exact #1668/#1673 scenario).
+  const jobs = reservations(db, repo)
+  const issue1668Row = {
+    repo,
+    number: 1668,
+    title: 'Fix starter regression',
+    url: 'https://example.com/1668',
+    revision: 'rev-1668',
+    group: 'Open' as const,
+    stage: 'Todo' as const,
+    workflow: 'ready' as const,
+    priority: 'P0' as const,
+    labels: ['bakery:ready', 'bakery:repair'],
+    owners: [],
+    parentUrl: null,
+    assignment: null,
+    scope: {
+      paths: ['starters/react/App.tsx', '.changeset/fix.md'],
+      devices: [],
+      dependsOn: [],
+      repair: { failingSha: failingMainSha, repro: 'pnpm test', verify: 'pnpm test' },
+    },
+  } as never
+  const cl1668 = jobs.claim(
+    [issue1668Row],
+    1668,
+    slotMini1,
+    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    'rev-1668',
+    (issue1668Row as { scope: never }).scope,
+    undefined,
+    { repairBase: failingMainSha, delivery: 'pull_request' },
+  )
+  jobs.finish(1668, cl1668.fence, true) // released = 1!
+
+  const pr1673Base = {
+    number: 1673,
+    title: 'fix(starters): remove disallowed SVG transform',
+    url: 'https://example.com/pr/1673',
+    author: 'owner-login',
+    draft: false,
+    head: repairHead,
+    headAt: '2026-12-30T10:00:00Z',
+    headPushedAt: '2026-12-30T10:01:00Z',
+    base: failingMainSha,
+    target: 'main',
+    source: 'fix/1668-svg-starter',
+    labels: ['bakery:repair'], // NO queue: approved, NO queue: repair!
+    files: ['starters/react/App.tsx', '.changeset/fix.md'],
+    issues: [1668],
+    ci: 'FAILURE',
+    failedChecks: ['CI gate'],
+    review: 'REVIEW_REQUIRED',
+    mergeable: 'MERGEABLE',
+    overlaps: [],
+    waitingHours: 1,
+    dependsOn: [],
+    nextAction: 'Request independent queue approval',
+    train: { fast: 'passed' as const, scope: 'full' as const, previousFailure: null },
+  }
+  const pr1673 = pr1673Base as never
+
+  const policy = {
+    trainPolicy: true,
+    trainExecution: true,
+    trainApprovalMode: 'independent_subagent' as const,
+    trainWriterAuth: 'local_gh' as const,
+    trainWriterAccount: 'owner-login',
+    trainMergeMethod: 'squash' as const,
+    repairAuditorSlots: ['air-macbook-1', 'air-macbook-2'],
+  }
+  const main = { branch: 'main', sha: failingMainSha, state: 'failed' }
+  const tReview = Date.parse('2026-12-30T10:10:00Z')
+
+  // 1. Provenance traces released #1668 -> macmini-1 and blocks the ENTIRE macmini host.
+  const prov1673 = collectPullImplementerProvenance(db, repo, pr1673, allSlots)
+  assert.equal(prov1673.provenanceVerified, true)
+  assert.ok(prov1673.hosts.has('macmini'))
+  const slotSummary = summarizeIndependentSlotAuthority(db, repo, policy, allSlots, [pr1673])
+  assert.deepEqual(slotSummary.blockedImplementerHosts, ['macmini'])
+  assert.deepEqual(slotSummary.unknownProvenanceRepairPulls, [])
+  assert.ok(!slotSummary.reviewerSlots.some((s) => s.startsWith('macmini')))
+  assert.ok(!slotSummary.repairAuditorSlots.some((s) => s.startsWith('macmini')))
+  assert.equal(slotSummary.hasEligibleReviewerSlot, true)
+  assert.equal(slotSummary.hasEligibleRepairAuditorSlot, true)
+  assert.equal(slotSummary.hasDistinctReviewerAndAuditorPair, true)
+
+  // 2. Unknown implementer provenance fails closed (auto-approval held).
+  const mysteryPr = { ...pr1673Base, number: 1999, issues: [] } as never
+  const mysterySummary = summarizeIndependentSlotAuthority(db, repo, policy, allSlots, [mysteryPr])
+  assert.deepEqual(mysterySummary.unknownProvenanceRepairPulls, [1999])
+  assert.equal(mysterySummary.hasEligibleReviewerSlot, false)
+  assert.equal(mysterySummary.hasEligibleRepairAuditorSlot, false)
+
+  // 3. Opt-in gate: default github_labels mode rejects pull_verdict.
+  const validAuditArgs = {
+    requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01',
+    number: 1673,
+    kind: 'repair_audit' as const,
+    verdict: 'pass' as const,
+    head: repairHead,
+    base: failingMainSha,
+    target: 'main',
+    summary: 'Verified root cause in starter SVG transform and confirmed full CI green on exact head.',
+    verifiedFiles: ['starters/react/App.tsx', '.changeset/fix.md'],
+    checksObserved: ['CI / js-and-rules', 'Scaffold / react-blank'],
+    failingSha: failingMainSha,
+    rootCauseVerified: true,
+    scopeBounded: true,
+    fullCiVerified: true,
+    stopped: true as const,
+  }
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: allSlots.find((s) => s.slot === slotAir1)!,
+        allSlots,
+        policy: { ...policy, trainApprovalMode: 'github_labels' },
+        main,
+        pr: pr1673,
+        args: validAuditArgs,
+        now: tReview,
+      }),
+    /has not opted into trainApprovalMode="independent_subagent"/,
+  )
+
+  // 4. Bare-text PASS (including multi-phrase), fabricated files, and unauthenticated impersonation are rejected;
+  // substantive Korean technical review summaries are accepted.
+  assert.throws(() => pullVerdictInputSchema.parse({ ...validAuditArgs, summary: 'PASS' }))
+  assert.throws(() => pullVerdictInputSchema.parse({ ...validAuditArgs, summary: 'LGTM looks good to me approved ok' }))
+  assert.throws(() => pullVerdictInputSchema.parse({ ...validAuditArgs, checksObserved: ['pass'] }))
+  assert.doesNotThrow(() =>
+    pullVerdictInputSchema.parse({
+      ...validAuditArgs,
+      summary: '리액트 스타터 파일에서 허용되지 않는 SVG 속성을 제거하고 전체 CI 통과를 확인했습니다.',
+    }),
+  )
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: allSlots.find((s) => s.slot === slotAir1)!,
+        allSlots,
+        policy,
+        main,
+        pr: pr1673,
+        args: { ...validAuditArgs, verifiedFiles: ['unrelated/file.ts'] },
+        now: tReview,
+      }),
+    /not changed in PR #1673/,
+  )
+  await assert.rejects(
+    fleetRequest(
+      repo,
+      { node: 'wrong-device' },
+      { slot: slotAir1, action: 'pull_verdict', args: validAuditArgs },
+      { db, config: { repo, target: 'main', remote: 'https://github.com/acme/widget.git' } as never },
+    ),
+    /Unknown|device|token|authenticate/i,
+  )
+
+  // 5. Self-approval (macmini-1), same-host sibling (macmini-2), and unknown-origin PR (#1999) are blocked.
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: allSlots.find((s) => s.slot === slotMini1)!,
+        allSlots,
+        policy: { ...policy, repairAuditorSlots: ['macmini-1', 'air-macbook-1'] },
+        main,
+        pr: pr1673,
+        args: validAuditArgs,
+        now: tReview,
+      }),
+    /reviewer_matches_author_or_implementer_slot/,
+  )
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: allSlots.find((s) => s.slot === slotMini2)!,
+        allSlots,
+        policy: { ...policy, repairAuditorSlots: ['macmini-2', 'air-macbook-1'] },
+        main,
+        pr: pr1673,
+        args: validAuditArgs,
+        now: tReview,
+      }),
+    /reviewer_shares_implementer_host/,
+  )
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: allSlots.find((s) => s.slot === slotAir1)!,
+        allSlots,
+        policy,
+        main,
+        pr: mysteryPr,
+        args: { ...validAuditArgs, number: 1999 },
+        now: tReview,
+      }),
+    /pull_implementer_provenance_unknown/,
+  )
+
+  // 6. Ordinary review slot (win-sgkang-1) CANNOT perform repair_audit; only designated auditor (air-macbook-1) can.
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: allSlots.find((s) => s.slot === slotWin1)!,
+        allSlots,
+        policy,
+        main,
+        pr: pr1673,
+        args: validAuditArgs,
+        now: tReview,
+      }),
+    /not a designated independent repair auditor/,
+  )
+
+  // 7. air-macbook-1 records designated repair_audit PASS (never modifies GitHub labels).
+  const auditRec = recordPullVerdict({
+    db,
+    repo,
+    authenticatedSlot: allSlots.find((s) => s.slot === slotAir1)!,
+    allSlots,
+    policy,
+    main,
+    pr: pr1673,
+    args: validAuditArgs,
+    now: tReview,
+  })
+  assert.equal(auditRec.recorded, true)
+  assert.equal(auditRec.idempotent, false)
+  assert.equal(auditRec.githubLabelsModified, false)
+  assert.equal(auditRec.source, 'bakery_independent_review')
+
+  // Idempotent replay succeeds; reusing requestId for different kind/head/slot throws.
+  const auditReplay = recordPullVerdict({
+    db,
+    repo,
+    authenticatedSlot: allSlots.find((s) => s.slot === slotAir1)!,
+    allSlots,
+    policy,
+    main,
+    pr: pr1673,
+    args: validAuditArgs,
+    now: tReview + 100,
+  })
+  assert.equal(auditReplay.idempotent, true)
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: allSlots.find((s) => s.slot === slotWin1)!,
+        allSlots,
+        policy,
+        main,
+        pr: pr1673,
+        args: { ...validAuditArgs, kind: 'approve' },
+        now: tReview + 200,
+      }),
+    /Spent pull_verdict requestId cannot be reused/,
+  )
+
+  // 8. Same-host slot rotation BLOCKED: air-macbook-2 (same host/device as air-macbook-1) CANNOT approve #1673!
+  const approveArgs = {
+    requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02',
+    number: 1673,
+    kind: 'approve' as const,
+    verdict: 'pass' as const,
+    head: repairHead,
+    base: failingMainSha,
+    target: 'main',
+    summary: 'Independently reviewed starter App.tsx diff and confirmed Windows/full CI checks pass cleanly.',
+    verifiedFiles: ['starters/react/App.tsx'],
+    checksObserved: ['CI / js-and-rules', 'Scaffold / react-blank'],
+    stopped: true as const,
+  }
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: allSlots.find((s) => s.slot === slotAir2)!,
+        allSlots,
+        policy,
+        main,
+        pr: pr1673,
+        args: approveArgs,
+        now: tReview + 500,
+      }),
+    /Dual-control violation.*same-host slot rotation is blocked/,
+  )
+
+  // 9. Distinct host/device reviewer (win-sgkang-1) records approve PASS -> emits wake events, unlocks train & stepTrain!
+  const approveRec = recordPullVerdict({
+    db,
+    repo,
+    authenticatedSlot: allSlots.find((s) => s.slot === slotWin1)!,
+    allSlots,
+    policy,
+    main,
+    pr: pr1673,
+    args: approveArgs,
+    now: tReview + 1000,
+  })
+  assert.equal(approveRec.recorded, true)
+  assert.equal(approveRec.githubLabelsModified, false)
+  const wakeEvs = readWakeEvents(db, repo)
+  assert.ok(wakeEvs.events.some((e) => e.kind === 'repair_audit_arrived'))
+  assert.ok(wakeEvs.events.some((e) => e.kind === 'approval_arrived'))
+
+  // 10. Parity across diagnoseTrainExecutor, planTrains, AND final stepTrain writer (NO GitHub labels needed!).
+  const diag = diagnoseTrainExecutor({
+    policy,
+    writerConfiguredHere: true,
+    writerHeartbeat: {
+      observable: true,
+      liveness: 'live',
+      ageMs: 500,
+      staleAfterMs: 120_000,
+      heartbeat: {
+        repo,
+        state: 'running',
+        lastSeenAt: Date.now(),
+        buildId: 'test-build',
+        version: '0.1.4',
+        protocolVersion: 3,
+        watch: true,
+        directLanding: true,
+        trainPolicy: true,
+        trainExecution: true,
+        trainWriterAuth: 'local_gh',
+        trainWriterVerified: true,
+        installationTrainEnabled: false,
+        trainCapable: true,
+      },
+    },
+    allowedMergeMethods: ['squash'],
+    independentSlotAuthority: slotSummary,
+  })
+  assert.equal(diag.active, true)
+  assert.equal(diag.hasEligibleNonAuthorApprover, true)
+  assert.equal(diag.hasEligibleNonAuthorRepairAuditor, true)
+  assert.deepEqual(diag.missingPrerequisites, [])
+
+  const effAuth = await readEffectiveTrainAuthority(
+    db,
+    async () => [],
+    'repos/acme/widget',
+    repo,
+    [pr1673],
+    policy,
+    allSlots,
+  )
+  const planned = planTrains([pr1673], main, effAuth.approvals, [], {
+    repairAudits: effAuth.repairAudits,
+    trainApprovalMode: 'independent_subagent',
+  })
+  assert.equal(planned.trains.length, 1)
+  assert.equal(planned.trains[0][0].number, 1673)
+  assert.equal(planned.verifiedApprovals[0].source, 'bakery_independent_review')
+  assert.equal(planned.verifiedRepairAudits[0].source, 'bakery_independent_review')
+
+  // Ordinary approve WITHOUT repair_audit MUST still block on repair_audit_required!
+  const approveOnlyPlan = planTrains([pr1673], main, effAuth.approvals, [], {
+    repairAudits: [],
+    trainApprovalMode: 'independent_subagent',
+  })
+  assert.equal(approveOnlyPlan.trains.length, 0)
+  assert.equal(approveOnlyPlan.out[0].reason, 'repair_audit_required')
+
+  // Final writer stepTrain stages official train/1 with honest Bakery attribution (never spoofs GitHub approval).
+  let createdTrainBody = ''
+  const trainHeadSha = '7'.repeat(40)
+  const stageRes = await stepTrain(db, repo, {
+    get: async () => [],
+    root: 'repos/acme/widget',
+    policy,
+    git: {
+      exclusive: async (fn) => fn(),
+      tip: () => failingMainSha,
+      listBranchNumbers: () => [],
+      assembleTrain: () => trainHeadSha,
+      pushNewBranch: () => {},
+      deleteRemoteBranch: () => true,
+    },
+    writer: {
+      gitEnv: async () => ({}),
+      createPull: async ({ body }) => {
+        createdTrainBody = body
+        return { number: 2001, html_url: 'https://example.com/pr/2001' }
+      },
+      closePull: async () => {},
+      mergePull: async () => ({ merged: true, sha: '8'.repeat(40) }),
+    },
+    readOverview: async () => ({
+      branch: 'main',
+      main: { sha: failingMainSha, state: 'failed', problems: [{ name: 'CI', result: 'failure' }] },
+      truncated: false,
+      pulls: [pr1673],
+    }),
+    readHeadChecks: async () => ({ sha: trainHeadSha, state: 'passed', count: 1, problems: [] }),
+    readAuthority: (pulls) =>
+      readEffectiveTrainAuthority(db, async () => [], 'repos/acme/widget', repo, pulls, policy, allSlots),
+  })
+  assert.equal(stageRes.action, 'staged_train')
+  assert.match(createdTrainBody, /approved via Bakery independent review/)
+  assert.match(createdTrainBody, /repair audited via Bakery independent audit/)
+
+  // 11. Changing PR head, base, or target OR revoking reviewer slot OR recording reject immediately invalidates verdicts!
+  const changedHeadAuth = evaluateBakeryPullAuthority(
+    db,
+    repo,
+    [{ ...pr1673Base, head: newerHead } as never],
+    policy,
+    allSlots,
+  )
+  assert.equal(changedHeadAuth.approvals.length, 0)
+  assert.equal(changedHeadAuth.repairAudits.length, 0)
+
+  const changedBaseAuth = evaluateBakeryPullAuthority(
+    db,
+    repo,
+    [{ ...pr1673Base, base: newerHead } as never],
+    policy,
+    allSlots,
+  )
+  assert.equal(changedBaseAuth.approvals.length, 0)
+  assert.equal(changedBaseAuth.repairAudits.length, 0)
+
+  // Later reject verdict revokes earlier pass on the exact same head.
+  recordPullVerdict({
+    db,
+    repo,
+    authenticatedSlot: allSlots.find((s) => s.slot === slotWin2)!,
+    allSlots,
+    policy,
+    main,
+    pr: pr1673,
+    args: {
+      ...approveArgs,
+      requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb03',
+      verdict: 'reject',
+      summary: 'Found edge case in starter template during recheck; revoking prior pass verdict.',
+    },
+    now: tReview + 2000,
+  })
+  const afterReject = evaluateBakeryPullAuthority(db, repo, [pr1673], policy, allSlots)
+  const afterRejectPlan = planTrains([pr1673], main, afterReject.approvals, [], {
+    repairAudits: afterReject.repairAudits,
+    trainApprovalMode: 'independent_subagent',
+  })
+  assert.equal(afterRejectPlan.trains.length, 0)
+  assert.equal(afterRejectPlan.out[0].reason, 'independent_approval_required')
+
+  // Slot revocation invalidates its repair_audit verdict immediately.
+  slotsStore.revoke(slotAir1)
+  const afterRevoke = evaluateBakeryPullAuthority(db, repo, [pr1673], policy, slotsStore.list())
+  assert.equal(afterRevoke.repairAudits.length, 0)
+
+  // 12. Revoking the REJECTING slot (win-sgkang-2) MUST NEVER resurrect the earlier revoked pass from win-sgkang-1!
+  slotsStore.revoke(slotWin2)
+  const afterRevokingRejector = evaluateBakeryPullAuthority(db, repo, [pr1673], policy, slotsStore.list())
+  const { approval: checkApproval } = await import('../train.ts')
+  assert.equal(
+    checkApproval(pr1673, afterRevokingRejector.approvals),
+    null,
+    'revoking a rejecting slot must NEVER resurrect an earlier superseded pass verdict',
+  )
+  const planAfterRevokingRejector = planTrains([pr1673], main, afterRevokingRejector.approvals, [], {
+    repairAudits: afterRevokingRejector.repairAudits,
+    trainApprovalMode: 'independent_subagent',
+  })
+  assert.equal(planAfterRevokingRejector.trains.length, 0)
+
+  // 13. Exact UUID pin in repairAuditorSlots rejects a re-enrolled slot with same stem & different UUID.
+  const reEnrolledAir1 = slotsStore.enroll({
+    name: 'air-macbook-1',
+    roles: ['build', 'macos', 'review'],
+    device: 'dev-air',
+  }).slot
+  assert.notEqual(reEnrolledAir1, slotAir1)
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: slotsStore.list().find((s) => s.slot === reEnrolledAir1)!,
+        allSlots: slotsStore.list(),
+        policy: { ...policy, repairAuditorSlots: [slotAir1] }, // pinned to OLD exact UUID!
+        main,
+        pr: pr1673,
+        args: { ...validAuditArgs, requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb09' },
+        now: tReview + 3000,
+      }),
+    /not a designated independent repair auditor/,
+  )
+
+  // 14. Transitive host<->device provenance closure: token-only macmini-1 implemented #1668,
+  // sibling macmini-3 carries physical device 'dev-macmini', and different-stem 'audit-box-1' shares 'dev-macmini'
+  // -> 'audit-box-1' MUST ALSO be excluded! Also author matching a slot stem never fakes worker provenance.
+  const slotMini3Dev = slotsStore.enroll({
+    name: 'macmini-3',
+    roles: ['build', 'review'],
+    device: 'dev-macmini',
+  }).slot
+  const slotAliased = slotsStore.enroll({
+    name: 'audit-box-1',
+    roles: ['review', 'audit'],
+    device: 'dev-macmini',
+  }).slot
+  assert.ok(slotMini3Dev && slotAliased)
+  const transitiveProv = collectPullImplementerProvenance(db, repo, pr1673, slotsStore.list())
+  assert.ok(transitiveProv.devices.has('dev-macmini'))
+  assert.ok(transitiveProv.hosts.has('audit-box'))
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: slotsStore.list().find((s) => s.slot === slotAliased)!,
+        allSlots: slotsStore.list(),
+        policy,
+        main,
+        pr: pr1673,
+        args: { ...validAuditArgs, requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb10' },
+        now: tReview + 4000,
+      }),
+    /reviewer_shares_implementer_device|reviewer_shares_implementer_host/,
+  )
+  const authorMatchesStemPr = { ...pr1673Base, number: 2050, author: 'audit-box-1', issues: [] } as never
+  const authorOnlyProv = collectPullImplementerProvenance(db, repo, authorMatchesStemPr, slotsStore.list())
+  assert.equal(authorOnlyProv.provenanceVerified, false, 'pr.author matching a slot stem must NOT fake worker provenance')
+})

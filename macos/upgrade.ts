@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { dataDir } from '../paths.ts'
@@ -274,6 +274,188 @@ function listGuiPids(appPath: string) {
   }
 }
 
+export type OfficialPoolSummary = {
+  poolFile: string
+  slotCount: number
+  activeSlots: number
+  slotLabels: string[]
+}
+
+export type WorkerConnectionAudit = {
+  pid: number
+  mode: 'pool' | 'standalone'
+  poolFile?: string
+  slot?: string
+  outdatedBinary: boolean
+  revokedOrUnregistered: boolean
+  standaloneMatchesPool?: string
+  stalePoolFile: boolean
+  recommendation: string
+}
+
+export type WorkerConnectionsReport = {
+  runningWorkers: WorkerConnectionAudit[]
+  staleOrStandaloneWorkers: WorkerConnectionAudit[]
+  officialPools: OfficialPoolSummary[]
+}
+
+// Read-only pre/post-upgrade audit of running Bakery worker processes against enrolled SQLite slots
+// and official pool files. Never logs tokens or full private home paths; never kills active workers.
+export function inspectWorkerConnections(options: {
+  psOutput: string
+  appPath: string
+  dbPath?: string
+  poolsDir?: string
+}): WorkerConnectionsReport {
+  const dbPath = options.dbPath ?? join(dataDir, 'coordination.sqlite')
+  const poolsDir = options.poolsDir ?? join(dataDir, 'fleet', 'pools')
+  const activeSlots = new Set<string>()
+  const revokedSlots = new Set<string>()
+  let hasSlotTable = false
+  if (existsSync(dbPath)) {
+    const db = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      db.exec('PRAGMA busy_timeout=5000')
+      const tbl = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='fleet_slots'")
+        .get()
+      if (tbl) {
+        hasSlotTable = true
+        const rows = db.prepare('SELECT slot, revoked FROM fleet_slots').all() as {
+          slot: string
+          revoked: number
+        }[]
+        for (const r of rows) {
+          if (Number(r.revoked)) revokedSlots.add(r.slot)
+          else activeSlots.add(r.slot)
+        }
+      }
+    } finally {
+      db.close()
+    }
+  }
+
+  const readPoolSlotIds = (filePath: string): string[] | null => {
+    try {
+      const raw = JSON.parse(readFileSync(filePath, 'utf8'))
+      const list: { slot?: unknown }[] = Array.isArray(raw)
+        ? raw
+        : raw && typeof raw === 'object' && Array.isArray(raw.slots)
+          ? raw.slots
+          : raw && typeof raw === 'object' && typeof raw.slot === 'string'
+            ? [raw]
+            : []
+      const slotIds = list
+        .map((item) => (typeof item?.slot === 'string' ? item.slot.trim() : ''))
+        .filter(Boolean)
+      return slotIds.length ? slotIds : null
+    } catch {
+      return null
+    }
+  }
+
+  const officialPools: OfficialPoolSummary[] = []
+  const slotToPoolFile = new Map<string, string>()
+  if (existsSync(poolsDir)) {
+    for (const entry of readdirSync(poolsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      const slotIds = readPoolSlotIds(join(poolsDir, entry.name))
+      if (!slotIds) continue
+      const activeCount = hasSlotTable ? slotIds.filter((s) => activeSlots.has(s)).length : slotIds.length
+      const labels = [...new Set(slotIds.map((s) => s.split('@', 1)[0]))]
+      officialPools.push({
+        poolFile: entry.name,
+        slotCount: slotIds.length,
+        activeSlots: activeCount,
+        slotLabels: labels,
+      })
+      for (const s of slotIds) {
+        if (!hasSlotTable || activeSlots.has(s)) slotToPoolFile.set(s, entry.name)
+      }
+    }
+  }
+
+  const runningWorkers: WorkerConnectionAudit[] = []
+  const installedHelperPrefix = join(options.appPath, 'Contents/Helpers/bakery')
+  const installedCompanionPrefix = join(options.appPath, 'Contents/Resources/Companion/cli/main.ts')
+  for (const rawLine of options.psOutput.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const space = line.search(/\s/)
+    if (space < 0) continue
+    const pid = Number(line.slice(0, space))
+    if (!Number.isInteger(pid) || pid <= 0) continue
+    const cmd = line.slice(space).trim()
+    if (!/(?:^|\/)(?:bakery|cli\/main\.ts)\s+worker(?:\s|$)/.test(cmd)) continue
+
+    // ps strips shell quotes, so unquoted macOS paths like `.../Application Support/Bakery Preview/...` contain spaces.
+    const poolMatch = /--slot-pool(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(.+?)(?=\s+--|$))/.exec(cmd)
+    const slotMatch = /--slot(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(cmd)
+    const rawPool = poolMatch ? (poolMatch[1] ?? poolMatch[2] ?? poolMatch[3] ?? '').trim() : ''
+    const rawSlot = slotMatch ? (slotMatch[1] ?? slotMatch[2] ?? slotMatch[3] ?? '').trim() : ''
+    const mode: 'pool' | 'standalone' = rawPool ? 'pool' : 'standalone'
+    const poolFile = rawPool ? basename(rawPool) : undefined
+    const outdatedBinary =
+      !cmd.includes(installedHelperPrefix) &&
+      !cmd.includes(installedCompanionPrefix) &&
+      !cmd.includes('/.local/bin/bakery ')
+    const revokedOrUnregistered =
+      mode === 'standalone' &&
+      Boolean(rawSlot) &&
+      hasSlotTable &&
+      (revokedSlots.has(rawSlot) || !activeSlots.has(rawSlot))
+    const standaloneMatchesPool =
+      mode === 'standalone' && rawSlot
+        ? slotToPoolFile.get(rawSlot) ??
+          officialPools.find((p) => p.activeSlots > 0 && p.slotLabels.includes(rawSlot.split('@', 1)[0]))?.poolFile
+        : undefined
+    let stalePoolFile = false
+    if (mode === 'pool' && rawPool) {
+      if (!existsSync(rawPool)) {
+        stalePoolFile = true
+      } else if (hasSlotTable) {
+        const poolSlotIds = readPoolSlotIds(rawPool)
+        if (!poolSlotIds || poolSlotIds.filter((s) => activeSlots.has(s)).length === 0) {
+          stalePoolFile = true
+        }
+      }
+    }
+
+    let recommendation =
+      mode === 'pool'
+        ? `Reconnect after draining active work to load the upgraded binary via --slot-pool ${poolFile}.`
+        : 'Reconnect after draining active work.'
+    if (revokedOrUnregistered) {
+      recommendation = standaloneMatchesPool
+        ? `Standalone --slot is unauthorized/revoked (HTTP 403 risk); reconnect using the official pool --slot-pool ${standaloneMatchesPool}.`
+        : 'Standalone --slot is revoked or not enrolled in fleet_slots (HTTP 403 risk); enroll or switch to an official --slot-pool file.'
+    } else if (standaloneMatchesPool) {
+      recommendation = `Standalone --slot matches official pool ${standaloneMatchesPool}; prefer --slot-pool ${standaloneMatchesPool} to avoid token/UUID drift.`
+    } else if (stalePoolFile) {
+      recommendation = `Pool file ${poolFile} is missing or has 0 active enrolled slots; refresh the official --slot-pool file.`
+    } else if (outdatedBinary) {
+      recommendation = `Worker runs a non-installed binary path; reconnect via the installed bakery CLI${poolFile ? ' --slot-pool ' + poolFile : ''}.`
+    }
+
+    runningWorkers.push({
+      pid,
+      mode,
+      ...(poolFile ? { poolFile } : {}),
+      ...(rawSlot ? { slot: rawSlot.split('@', 1)[0] } : {}),
+      outdatedBinary,
+      revokedOrUnregistered,
+      ...(standaloneMatchesPool ? { standaloneMatchesPool } : {}),
+      stalePoolFile,
+      recommendation,
+    })
+  }
+
+  const staleOrStandaloneWorkers = runningWorkers.filter(
+    (w) => w.revokedOrUnregistered || Boolean(w.standaloneMatchesPool) || w.stalePoolFile || w.outdatedBinary,
+  )
+  return { runningWorkers, staleOrStandaloneWorkers, officialPools }
+}
+
 function listLegacyMcpPids(appPath: string) {
   try {
     const out = runSync('ps', ['-axo', 'pid=,command='])
@@ -492,18 +674,51 @@ async function runCli() {
   })
 
   const legacyMcpPids = listLegacyMcpPids(opts.appPath)
+  let workerAudit: WorkerConnectionsReport = {
+    runningWorkers: [],
+    staleOrStandaloneWorkers: [],
+    officialPools: [],
+  }
+  try {
+    workerAudit = inspectWorkerConnections({
+      psOutput: runSync('ps', ['-axo', 'pid=,command=']),
+      appPath: opts.appPath,
+    })
+  } catch {
+    // Best-effort read-only worker connection audit.
+  }
   console.log(
     JSON.stringify(
       {
         ...outcome,
         version,
         restartedAgents: agents,
-        ...(legacyMcpPids.length
+        ...(workerAudit.officialPools.length ? { officialPools: workerAudit.officialPools } : {}),
+        ...(workerAudit.runningWorkers.length ? { runningWorkers: workerAudit.runningWorkers } : {}),
+        ...(workerAudit.staleOrStandaloneWorkers.length
+          ? { staleOrStandaloneWorkers: workerAudit.staleOrStandaloneWorkers }
+          : {}),
+        ...(legacyMcpPids.length || workerAudit.runningWorkers.length
           ? {
               note:
-                'Existing stdio MCP sessions (' +
-                legacyMcpPids.join(', ') +
-                ') keep running undisturbed; new sessions automatically use the upgraded app.',
+                [
+                  legacyMcpPids.length
+                    ? 'Existing stdio MCP sessions (' +
+                      legacyMcpPids.join(', ') +
+                      ') keep running undisturbed; new sessions automatically use the upgraded app.'
+                    : '',
+                  workerAudit.staleOrStandaloneWorkers.length
+                    ? 'Detected ' +
+                      workerAudit.staleOrStandaloneWorkers.length +
+                      ' stale/standalone worker connection(s); reconnect using the official --slot-pool file after draining active work.'
+                    : workerAudit.runningWorkers.length
+                      ? 'Existing worker sessions (' +
+                        workerAudit.runningWorkers.map((w) => w.pid).join(', ') +
+                        ') keep running undisturbed; reconnect after draining to pick up the upgraded worker tools.'
+                      : '',
+                ]
+                  .filter(Boolean)
+                  .join(' '),
             }
           : {}),
       },

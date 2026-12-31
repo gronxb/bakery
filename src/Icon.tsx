@@ -37,12 +37,14 @@ const icons = {
   Done: ['#218968', ring + ' M8 12l2.7 2.7 5.5-5.5'],
   search: ['#777884', 'M10 3a7 7 0 1 1 0 14a7 7 0 1 1 0-14 M15 15l6 6'],
   sync: ['#70727d', 'M20 10a8 8 0 0 0-14-3L4 10 M4 5v5h5 M4 14a8 8 0 0 0 14 3l2-3 M20 19v-5h-5'],
+  qr: ['#535763', 'M3 3h7v7H3Z M14 3h7v7h-7Z M3 14h7v7H3Z M14 14h3v3h-3Z M18 18h3v3h-3Z M14 20h2 M20 14v2'],
+  phone: ['#535763', 'M7 3h10a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z M11 18h2'],
 }
 export function Icon({ name, tone = undefined }) {
   const [color, path, fill] = icons[name]
   return (
     <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none">
-      {path && <path d={path} stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />}
+      {path && <path d={path} stroke={tone || color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />}
       {fill && <path d={fill} fill={tone || color} />}
     </svg>
   )

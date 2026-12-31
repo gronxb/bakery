@@ -9,10 +9,17 @@ registerHooks({
   },
 })
 
-export const auth = async () => ({ id: 'fixture' })
+export const auth = async () => {
+  const repairPrPath = join(process.env.HOME, 'repair-pr.json')
+  if (existsSync(repairPrPath)) {
+    const state = JSON.parse(readFileSync(repairPrPath, 'utf8'))
+    if (state.authOverride) return state.authOverride
+  }
+  return { id: 'fixture' }
+}
 export function closeAuth() {}
 const repo = process.env.BAKERY_COORDINATOR
-const native = repo === 'gronxb/bake-native'
+const lifecycle = repo === 'acme/widget'
 const file = join(process.env.HOME, 'issue')
 const base = 'a'.repeat(40),
   head = 'b'.repeat(40),
@@ -21,7 +28,7 @@ function read() {
   return JSON.parse(readFileSync(file, 'utf8'))
 }
 function mutate(path: string, change: (item: any) => void) {
-  if (!native || !['repos/' + repo + '/issues/1', 'repos/' + repo + '/issues/1/labels'].includes(path))
+  if (!lifecycle || !['repos/' + repo + '/issues/1', 'repos/' + repo + '/issues/1/labels'].includes(path))
     throw Error('Unexpected mutation')
   const item = read()
   change(item)
@@ -54,7 +61,7 @@ const issue = {
   sub_issues_summary: { total: 0 },
   body: '```bakery\n{"paths":["docs"]}\n```',
 }
-if (native && !existsSync(file))
+if (lifecycle && !existsSync(file))
   writeFileSync(
     file,
     JSON.stringify({
@@ -68,8 +75,8 @@ if (native && !existsSync(file))
   )
 const pull = {
   number: 2,
-  headRefOid: native ? head : 'head',
-  baseRef: { target: { oid: native ? base : 'base' } },
+  headRefOid: lifecycle ? head : 'head',
+  baseRef: { target: { oid: lifecycle ? base : 'base' } },
   baseRefOid: 'base',
   headRefName: 'docs',
   baseRefName: 'main',
@@ -86,7 +93,7 @@ const pull = {
 }
 export async function api(_, path: string, query = '') {
   const merged = existsSync(join(process.env.HOME, 'merged'))
-  if (native) {
+  if (lifecycle) {
     if (path.includes('/issues?')) return read().state === 'open' ? [read()] : []
     if (path.endsWith('/issues/1')) return read()
     if (path === 'repos/' + repo) {
@@ -110,7 +117,7 @@ export async function api(_, path: string, query = '') {
     if (path.includes('/actions/runs?'))
       return {
         total_count: 2,
-        workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+        workflow_runs: ['.github/workflows/ci.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
           id: idx + 1,
           path: wf,
           event: 'push',
@@ -124,11 +131,10 @@ export async function api(_, path: string, query = '') {
     if (path.includes('/check-runs?'))
       return {
         total_count: 3,
-        check_runs: [
-          'CI gate',
-          'Apple Host & iOS Simulator (macOS)',
-          'Signal Engine, Hermes Conformance & Rust Workspace (macOS)',
-        ].map((name) => ({ name, conclusion: 'success' })),
+        check_runs: ['CI gate', 'macOS Host Suite', 'Core Engine Suite'].map((name) => ({
+          name,
+          conclusion: 'success',
+        })),
       }
     if (query.includes('closedByPullRequestsReferences'))
       return {
@@ -159,6 +165,115 @@ export async function api(_, path: string, query = '') {
       }
   }
   if (existsSync(join(process.env.HOME, 'offline'))) throw Error('Offline')
+  const repairPrPath = join(process.env.HOME, 'repair-pr.json')
+  if (existsSync(repairPrPath)) {
+    const state = JSON.parse(readFileSync(repairPrPath, 'utf8'))
+    const mutateToctouFile = join(process.env.HOME, 'repair-toctou-armed')
+    if (path === 'repos/' + repo) return { default_branch: 'main' }
+    if (path.endsWith('/branches/main')) {
+      if (state.toctouMovedMain && existsSync(mutateToctouFile)) {
+        return { commit: { sha: state.toctouMovedMain } }
+      }
+      return { commit: { sha: state.mainSha } }
+    }
+    if (path.includes('/check-runs?'))
+      return {
+        total_count: 1,
+        check_runs: [{ name: 'CI gate', conclusion: state.mainConclusion ?? 'failure', html_url: 'https://ci/1' }],
+      }
+    if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+    if (path.includes('/pulls?state=open')) return state.openPulls ?? []
+    const prFilesMatch = path.match(/\/pulls\/(\d+)\/files/)
+    if (prFilesMatch) {
+      if (state.toctouAfterFiles) writeFileSync(mutateToctouFile, '1')
+      const num = Number(prFilesMatch[1])
+      if (state.pullFiles?.[num]) return state.pullFiles[num]
+      return []
+    }
+    const prDetailMatch = path.match(/\/pulls\/(\d+)$/)
+    if (prDetailMatch) {
+      const num = Number(prDetailMatch[1])
+      if (state.toctouPrAfter && existsSync(mutateToctouFile)) {
+        return state.toctouPrAfter
+      }
+      const found = state.pullDetails?.[num] ?? (state.openPulls ?? []).find((p: any) => p.number === num)
+      if (found) return found
+    }
+    if (path.startsWith('repos/' + repo + '/compare/')) {
+      const rawRange = path.slice(('repos/' + repo + '/compare/').length).split('?')[0]
+      const range = decodeURIComponent(rawRange)
+      if (state.compares?.[range]) return state.compares[range]
+    }
+    if (path === 'graphql') {
+      if (query.includes('pullRequest(number:')) {
+        return {
+          data: {
+            repository: {
+              pullRequest: {
+                closingIssuesReferences: {
+                  nodes: state.gqlLinkedIssues ?? [],
+                },
+              },
+            },
+          },
+        }
+      }
+      return {
+        data: {
+          repository: {
+            pullRequests: {
+              pageInfo: { hasNextPage: false },
+              nodes: (state.openPulls ?? []).map((p: any) => ({
+                number: p.number,
+                headRefOid: p.head?.sha ?? 'd'.repeat(40),
+                baseRefOid: p.base?.sha ?? state.mainSha,
+                baseRefName: 'main',
+                baseRef: { target: { oid: state.mainSha } },
+                changedFiles: 0,
+                files: { nodes: [], pageInfo: { hasNextPage: false } },
+                closingIssuesReferences: { pageInfo: { hasNextPage: false }, nodes: [] },
+              })),
+            },
+          },
+        },
+      }
+    }
+    if (path.includes('/labels?')) return [{ name: 'bakery:coordinator:' + 'a'.repeat(24) }]
+    if (path.includes('/timeline?') || path.includes('/blocked_by?')) return []
+    if (path.includes('/issues?')) return state.issues ?? []
+    const m = path.match(/\/issues\/(\d+)$/)
+    if (m) {
+      const found = (state.issues ?? []).find((i: any) => i.number === Number(m[1]))
+      if (found) return found
+    }
+  }
+  const pullEditPath = join(process.env.HOME, 'pull-edit.json')
+  if (existsSync(pullEditPath)) {
+    const state = JSON.parse(readFileSync(pullEditPath, 'utf8'))
+    if (path.startsWith('repos/' + repo + '/pulls/') && path.includes('/reviews')) {
+      return state.reviews ?? []
+    }
+    if (path.startsWith('repos/' + repo + '/pulls/')) {
+      const num = Number(path.split('/').pop())
+      if (state.pulls?.[num]) return state.pulls[num]
+    }
+    if (path.startsWith('repos/' + repo + '/compare/')) {
+      const range = decodeURIComponent(path.slice(('repos/' + repo + '/compare/').length).split('?')[0])
+      if (state.compares?.[range]) return state.compares[range]
+    }
+    if (path.includes('/check-runs?') && state.checksBySha) {
+      const m = path.match(/\/commits\/([^/]+)\/check-runs/)
+      const sha = m ? decodeURIComponent(m[1]) : ''
+      if (sha && state.checksBySha[sha]) {
+        const list = state.checksBySha[sha]
+        return { total_count: list.length, check_runs: list }
+      }
+    }
+    if (path.includes('/actions/runs?')) {
+      return { total_count: 0, workflow_runs: [] }
+    }
+    if (path.endsWith('/branches/main') && state.mainSha) return { commit: { sha: state.mainSha } }
+  }
   if (path === 'graphql') {
     const nodes = !merged && existsSync(join(process.env.HOME, 'linked')) ? [pull] : []
     return { data: { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes } } } }

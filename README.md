@@ -19,9 +19,9 @@ Coordinate heterogeneous workers (macOS, Windows, and ephemeral cloud Linux VMs)
 
 Bakery helps a fleet of independent agents decide **what can start, what must wait, what needs verification, and what has actually landed**. Open any repository on macOS, Windows or iOS. GitHub Issues and native sub-issues own identity, scope and shared state. The native desktop UI, CLI, and portable stdio MCP server share the exact same TypeScript domain.
 
-Imagine three issues touching `src/editor`, `src/editor/menu.ts` and `docs`. The editor and docs run in parallel while the menu waits for the editor. Completed changes batch into linear commit stacks (up to 3 normal changes, or 1 isolated `core` change), verify across `review`, `linux`, `macos` and `windows` on the exact candidate SHA, automatically bisect on failure, and advance `main` through a single `--force-with-lease` writer with zero merge commits.
+Imagine three issues touching `src/editor`, `src/editor/menu.ts` and `docs`. The editor and docs run in parallel while the menu waits for the editor. Completed changes batch into linear commit stacks (up to 3 normal changes, or 1 isolated `core` change), verify across the repository's configured gates (for example `review`, `linux`, `macos`, `windows`, or a single-platform `["review", "web"]`) on the exact candidate SHA, automatically bisect on failure, and advance the target branch through a single `--force-with-lease` writer with zero merge commits.
 
-> **Safety boundary** · Browsing and planning work with read-only GitHub access. Issue editor drafts stay in local SQLite. Paid dispatch, label mutations, and direct-to-main publishing are strictly opt-in and require explicit coordinator authority (`BAKERY_COORDINATOR`, `BAKERY_FLEET_FILE`, `BAKERY_WRITER_REPO`). Remote workers never hold merge authority or GitHub App keys.
+> **Safety boundary** · Browsing and planning work with read-only GitHub access. Issue editor drafts stay in local SQLite. Paid dispatch, label mutations, per-repository policies (`gates`, `requiredMainWorkflows`, `workflowLifecycle`, `statusWrite`, `priorityWrite`), and direct-to-main publishing are strictly opt-in and require explicit coordinator/policy configuration (`BAKERY_COORDINATOR`, `BAKERY_FLEET_FILE`, `BAKERY_REPO_POLICY_FILE` or `<dataDir>/policies/<owner>__<repo>.json`, `BAKERY_WRITER_REPO`). Remote workers never hold merge authority or GitHub App keys.
 
 ## The workspace
 
@@ -30,7 +30,7 @@ Imagine three issues touching `src/editor`, `src/editor/menu.ts` and `docs`. The
 | Open | Backlog and Todo |
 | Active | In Progress, Blocked and Review |
 | Closed | Done, regardless of labels |
-| Agent queue → Next / Fleet | Default-branch CI, speculative direct-to-main batches, 4-gate status, throughput bottlenecks, enrolled compute slots, and open PRs |
+| Agent queue → Next / Fleet | Default-branch CI, speculative direct-to-main batches, configured verification gate status, throughput bottlenecks, enrolled compute slots, and open PRs |
 
 Each top-level issue appears once. Search includes children and matches issue numbers, titles, labels and assignees. Open an issue to read Markdown, checklists, code, tables, recent comments and up to 100 direct children.
 
@@ -232,11 +232,11 @@ On Windows use `node cli/main.ts` in place of `bakery`.
 Open **Agent queue → Next** for default-branch CI, direct merge queue overview, active team workers, open PRs, and prioritized issue tracks.
 
 Open **Agent queue → Fleet** on the coordinator to inspect:
-- **Direct-to-main throughput & bottleneck**: landed commits, landed batches, average batch size, bisections, queued/blocked counts, per-gate (`review`, `linux`, `macos`, `windows`) waiting/active/slot counts, and the current bottleneck recommendation.
-- **Speculative batches**: ordered chain from `main` with `Front` / `Spec #N` / `Bisect` / `Ready to land` / `Landing` / `Stale · restage` labels, `core` badges, 4-gate status pills (`✓`, `•`, `✕`, expired `!` + `Confirm stop`), and failure evidence.
+- **Direct-to-main throughput & bottleneck**: landed commits, landed batches, average batch size, bisections, queued/blocked counts, per-gate (every configured gate) waiting/active/slot counts, and the current bottleneck recommendation.
+- **Speculative batches**: ordered chain from `main` with `Front` / `Spec #N` / `Bisect` / `Ready to land` / `Landing` / `Stale · restage` labels, `core` badges, configured gate status pills (`✓`, `•`, `✕`, expired `!` + `Confirm stop`), and failure evidence.
 - **Direct candidates & compute fleet slots**: queued/blocked/landed candidates (clickable to open issue details) and all enrolled slots with capabilities, auth mode (`device`, `token`, `device+token`), active assignments, and `Confirm stop` warnings for stale or revoked busy slots.
 
-**Plan** previews the same scheduling logic as `bakery_swarm`. **Issues** supports dragging priority flags (P0–P4 / None) to publish confirmed priority updates on an opt-in repository (`data/priority-repo`).
+**Plan** previews the same scheduling logic as `bakery_swarm`. **Issues** supports dragging priority flags (P0–P4 / None) to publish confirmed priority updates on repositories with `priorityWrite: true` configured in per-repo policy (or `BAKERY_PRIORITY_REPOS`).
 
 | GitHub label | Meaning |
 | --- | --- |
@@ -245,6 +245,7 @@ Open **Agent queue → Fleet** on the coordinator to inspect:
 | `bakery:review` · `bakery:train` | Awaiting review or integration |
 | `bakery:verify` · `bakery:verified` | Awaiting or finished verification on the default branch |
 | `bakery:assign:verification` | Request a capability. The orchestrator chooses the worker. |
+| `bakery:manual` | Manual maintainer workflow; excludes a pull request (for example a release PR) from agent assignment |
 
 ### One coordinator per repository
 

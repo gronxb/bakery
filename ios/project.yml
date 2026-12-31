@@ -43,6 +43,15 @@ targets:
         # ProMotion: without it an iPhone caps the display link at 60 Hz.
         CADisableMinimumFrameDurationOnPhone: true
         CFBundleDisplayName: $(BAKENATIVE_DISPLAY_NAME)
+        NSCameraUsageDescription: Scan a Bakery host QR code to connect and view live workspace status.
+        NSLocalNetworkUsageDescription: Connect to your Bakery host over your local network or Tailscale.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.bakery.preview
+            CFBundleURLSchemes:
+              - bakery
         UIRequiresFullScreen: false
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

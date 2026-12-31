@@ -129,7 +129,8 @@ function send(request) {
 export const auth = (action, repo?: string) => send(repo ? { action, repo } : { action })
 export const api = (account: string, path: string, query?: string) => send({ account, path, query })
 export function createLabel(account: string, path: string, label: object) {
-  if (!/^repos\/[\w-]+\/[\w.-]+(?:\/issues\/[1-9][0-9]*)?\/labels$/.test(path)) throw Error('Invalid label path')
+  if (!/^repos\/[\w-]+\/[\w.-]+(?:\/issues\/[1-9][0-9]*)?\/labels$/.test(path) || /\/\.{1,2}\//.test(path))
+    throw Error('Invalid label path')
   return send({account, path, label: JSON.stringify(label)})
 }
 export function closeAuth() {
@@ -137,16 +138,18 @@ export function closeAuth() {
 }
 
 export function removePriority(account:string,path:string,name:string) {
-  if(!/^repos\/[\w-]+\/[\w.-]+\/issues\/[1-9][0-9]*\/labels$/.test(path) || !/^(priority[: -]+)?p[0-4]$/i.test(name)) throw Error('Invalid priority')
+  if(!/^repos\/[\w-]+\/[\w.-]+\/issues\/[1-9][0-9]*\/labels$/.test(path) || /\/\.{1,2}\//.test(path) || !/^(priority[: -]+)?p[0-4]$/i.test(name)) throw Error('Invalid priority')
   return send({account,path,removePriority:name})
 }
 
 export function patchStatus(account: string, path: string, issueStatus: string) {
+  if (!/^repos\/[\w-]+\/[\w.-]+\/issues\/[1-9][0-9]*$/.test(path) || /\/\.{1,2}\//.test(path))
+    throw Error('Invalid issue path')
   return send({ account, path, issueStatus })
 }
 
 export function removeStage(account:string,path:string,name:string) {
-  if(!/^repos\/gronxb\/bake-native\/issues\/[1-9][0-9]*\/labels$/.test(path) ||
+  if(!/^repos\/[\w-]+\/[\w.-]+\/issues\/[1-9][0-9]*\/labels$/.test(path) || /\/\.{1,2}\//.test(path) ||
     !/^bakery:(ready|running|review|blocked|verify|train)$/.test(name)) throw Error('Invalid Bakery stage')
   return send({account,path,removeStage:name})
 }

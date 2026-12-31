@@ -111,3 +111,212 @@ test('a lost claim followed by a new commit allows release only by the original 
   assert.ok(newClaim.fence)
   assert.throws(() => queue.finish(release))
 })
+
+test('scoped PR edit reservations serialize overlapping writes, enforce fast-forward newHead, and block self-review', async (t) => {
+  const { reservations, plan, pathWithinScope, normalizeEditPaths } = await import('../queue.ts')
+  const { candidates } = await import('../candidates.ts')
+  const { row } = await import('../src/mobileData.ts')
+
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const repo = 'acme/widget'
+  const ledger = inspections(db, repo)
+  const jobs = reservations(db, repo)
+  const directQueue = candidates(db, repo, { gates: ['review'] })
+
+  const head1 = '1'.repeat(40)
+  const head2 = '2'.repeat(40)
+  const base1 = 'a'.repeat(40)
+  const base2 = 'b'.repeat(40)
+
+  // Path normalization rejects unsafe / wildcard / empty / dot / duplicate-slash paths fail-closed.
+  assert.throws(() => normalizeEditPaths([]))
+  assert.throws(() => normalizeEditPaths(['../secret']))
+  assert.throws(() => normalizeEditPaths(['/etc/passwd']))
+  assert.throws(() => normalizeEditPaths(['tools/*']))
+  assert.throws(() => normalizeEditPaths(['tools/./a.ts']))
+  assert.throws(() => normalizeEditPaths(['tools//a.ts']))
+  assert.throws(() => normalizeEditPaths(['././']))
+  assert.deepEqual(normalizeEditPaths(['././tools/ci-exceptions.json/', 'src/b.ts']), [
+    'src/b.ts',
+    'tools/ci-exceptions.json',
+  ])
+  assert.equal(pathWithinScope('tools/ci-exceptions.json', ['tools/ci-exceptions.json']), true)
+  assert.equal(pathWithinScope('tools/sub/a.ts', ['tools']), true)
+  assert.equal(pathWithinScope('tools-other/a.ts', ['tools']), false)
+  assert.equal(pathWithinScope('tools', ['tools/ci-exceptions.json']), false)
+
+  // First: read-only inspection finds blocker -> finishes blocked.
+  const prLive = {
+    number: 1578,
+    head: head1,
+    base: base1,
+    target: 'main',
+    headRef: 'fix/markdown',
+    author: 'alice',
+  }
+  const insp = ledger.claim({ ...prLive, owner: 'reviewer-1@slot', requestId: 'insp-1' }, prLive)
+  assert.throws(
+    () =>
+      ledger.finish(
+        { number: 1578, fence: insp.fence, stopped: true, outcome: 'updated', newHead: head2, evidence: 'nope' },
+        { ...prLive, head: head2 },
+      ),
+    /Read-only PR inspection cannot record an update/,
+  )
+  ledger.finish(
+    { number: 1578, fence: insp.fence, stopped: true, outcome: 'blocked', evidence: 'Remove stale exception entry' },
+    prLive,
+  )
+
+  // Claim scoped edit reservation on PR #1578.
+  const editReq = {
+    ...prLive,
+    mode: 'edit' as const,
+    owner: 'editor-1@slot',
+    requestId: 'edit-1',
+    paths: ['tools/ci-exceptions.json'],
+  }
+  const editClaim = ledger.claim(editReq, prLive)
+  assert.equal(editClaim.mode, 'edit')
+  assert.deepEqual(editClaim.paths, ['tools/ci-exceptions.json'])
+  // Idempotent retry returns the same fence.
+  assert.deepEqual(ledger.claim(editReq, prLive), editClaim)
+  // Competing PR edit on overlapping path fails closed.
+  const prOther = { ...prLive, number: 1579, headRef: 'fix/other' }
+  assert.throws(
+    () =>
+      ledger.claim(
+        { ...prOther, mode: 'edit', owner: 'editor-2@slot', requestId: 'edit-2', paths: ['tools'] },
+        prOther,
+      ),
+    /overlaps active PR #1578 edit reservation/,
+  )
+
+  // Overlapping backlog issue is held by active PR edit in plan() AND rejected atomically in reservations.claim().
+  const issueRow = row({
+    number: 901,
+    title: 'Touch exceptions',
+    state: 'open',
+    status: { name: 'Todo' },
+    updated_at: 'r1',
+    repository_url: 'https://api.github.com/repos/' + repo,
+    labels: [{ name: 'bakery:ready' }],
+    assignees: [],
+    sub_issues_summary: { total: 0 },
+    body: '```bakery\n{"paths":["tools/ci-exceptions.json"]}\n```',
+  })
+  const planned = plan([issueRow], [], 4, new Map(), [{ number: 1578, paths: ['tools/ci-exceptions.json'] }])
+  assert.equal(planned.ready.length, 0)
+  assert.equal(planned.held[0].reason, 'pr_edit #1578')
+  assert.throws(
+    () => jobs.claim([issueRow], 901, 'builder-1@slot', 'issue-req-1', 'r1', issueRow.scope!),
+    /Work is stale or unavailable/,
+  )
+
+  // Edit reservation cannot record an inspection verdict, nor finish without a fresh 40-hex newHead.
+  assert.throws(
+    () =>
+      ledger.finish(
+        { number: 1578, fence: editClaim.fence, stopped: true, outcome: 'inspected', evidence: 'ok' },
+        prLive,
+      ),
+    /cannot record an inspection verdict/,
+  )
+  assert.throws(
+    () =>
+      ledger.finish(
+        { number: 1578, fence: editClaim.fence, stopped: true, outcome: 'updated', newHead: head1, evidence: 'unchanged' },
+        prLive,
+      ),
+    /Fresh fast-forward PR head/,
+  )
+
+  // Complete edit with fast-forward head2 (even if main moved base1 -> base2 during edit).
+  const updated = ledger.finish(
+    {
+      number: 1578,
+      fence: editClaim.fence,
+      stopped: true,
+      outcome: 'updated',
+      newHead: head2,
+      evidence: 'Removed stale exception entry; tests 6/6 pass',
+    },
+    { ...prLive, head: head2, base: base2 },
+  )
+  assert.equal(updated.outcome, 'updated')
+  assert.equal(updated.newHead, head2)
+  assert.equal(updated.updatedBase, base2)
+  // Idempotent finish retry returns the exact same record.
+  assert.deepEqual(
+    ledger.finish(
+      {
+        number: 1578,
+        fence: editClaim.fence,
+        stopped: true,
+        outcome: 'updated',
+        newHead: head2,
+        evidence: 'Removed stale exception entry; tests 6/6 pass',
+      },
+      { ...prLive, head: head2, base: base2 },
+    ),
+    updated,
+  )
+
+  // After edit finishes: editor CANNOT self-inspect head2 (including case variants), while independent reviewer CAN.
+  // Even after another reviewer claims and releases on head2, self-inspection by the editor stays blocked!
+  const prUpdatedLive = { ...prLive, head: head2, base: base2 }
+  assert.throws(
+    () => ledger.claim({ ...prUpdatedLive, owner: 'editor-1@other-session', requestId: 'self-insp' }, prUpdatedLive),
+    /Editor cannot self-inspect an updated PR revision/,
+  )
+  assert.throws(
+    () => ledger.claim({ ...prUpdatedLive, owner: 'EDITOR-1', requestId: 'self-insp-case' }, prUpdatedLive),
+    /Editor cannot self-inspect an updated PR revision/,
+  )
+  const indepInsp = ledger.claim(
+    { ...prUpdatedLive, owner: 'reviewer-2@slot', requestId: 'indep-insp' },
+    prUpdatedLive,
+  )
+  assert.equal(indepInsp.outcome, 'active')
+  ledger.finish({ number: 1578, fence: indepInsp.fence, stopped: true, outcome: 'released' })
+  // Self-inspection MUST still be blocked after reviewer-2's released inspection became latest(number)!
+  assert.throws(
+    () => ledger.claim({ ...prUpdatedLive, owner: 'editor-1@slot', requestId: 'self-insp-after-release' }, prUpdatedLive),
+    /Editor cannot self-inspect an updated PR revision/,
+  )
+  assert.deepEqual(ledger.updatedEditors(), [{ number: 1578, newHead: head2, owner: 'editor-1@slot' }])
+
+  // Reverse mutual exclusion: active issue reservation or candidate blocks overlapping PR edit claim.
+  const issueClaim = jobs.claim([issueRow], 901, 'builder-1@slot', 'issue-req-2', 'r1', issueRow.scope!)
+  assert.throws(
+    () =>
+      ledger.claim(
+        {
+          ...prUpdatedLive,
+          mode: 'edit',
+          owner: 'editor-2@slot',
+          requestId: 'edit-blocked-by-issue',
+          paths: ['tools/ci-exceptions.json'],
+        },
+        prUpdatedLive,
+      ),
+    /overlaps active issue #901 reservation/,
+  )
+  // Submit as candidate -> still blocks PR edit while candidate is queued!
+  directQueue.submit(issueClaim, '3'.repeat(40), base2)
+  assert.throws(
+    () =>
+      ledger.claim(
+        {
+          ...prUpdatedLive,
+          mode: 'edit',
+          owner: 'editor-2@slot',
+          requestId: 'edit-blocked-by-cand',
+          paths: ['tools/ci-exceptions.json'],
+        },
+        prUpdatedLive,
+      ),
+    /overlaps active candidate #901/,
+  )
+})

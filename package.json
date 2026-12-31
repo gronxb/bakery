@@ -16,7 +16,6 @@
     "release:cli": "node cli/release.ts",
     "build:cli": "mkdir -p dist && ln -sfn ../cli/main.ts dist/bakery",
     "mcp": "node cli/main.ts mcp",
-    "dry-run": "node migration/plan.ts",
     "build:ios": "bake package ios --standalone --simulator --viewport 393x852",
     "build:auth": "mkdir -p dist && swiftc shared/GitHubSession.swift macos/Auth.swift -o dist/BakeryAuth",
     "build:windows": "bake package desktop --target windows --viewport 1280x800 --no-sign",

@@ -11,6 +11,11 @@ export const definitions = [
     '287FAD',
     'Verification requested. An orchestrator selects the worker after claiming the task.',
   ],
+  [
+    'manual',
+    '6E7781',
+    'Manual maintainer workflow; exclude pull request from agent assignment',
+  ],
 ].map(([stage, color, description]) => ({ name: 'bakery:' + stage, color, description }))
 
 type Get = (path: string) => Promise<any>

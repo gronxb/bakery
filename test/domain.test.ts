@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { issueTree } from '../src/issues.ts'
 import { ticket, search } from '../domain.ts'
-import { plan, repo } from '../migration/bake-native.ts'
+
+const repo = 'acme/widget'
 
 function issue(number, labels = [], state = 'OPEN') {
   return {
@@ -33,35 +34,6 @@ test('closed wins over labels, active is counted once and children remain search
   assert.equal(rows[1].stage, 'Blocked')
   assert.equal(search(rows, 'P1')[0].number, 1)
   assert.equal(search(rows, 'Job 5')[0].parent.number, 3)
-})
-
-test('migration protects already linked, foreign, closed, ambiguous, duplicate and full destinations', () => {
-  const issues = [
-    351, 702, 738, 1158, 1159, 1160, 1161, 1162, 1163, 1164, 1165, 1166, 1167, 1168, 1170, 460, 532, 970,
-  ].map((n) => issue(n))
-  const find = (n) => issues.find((i) => i.number === n)
-  const rows = [
-    { id: 'F1', section: 'feed', n: 351, label: '**F1 · #1160** Job 702' },
-    { id: 'F1.1', section: 'steps' },
-    { id: 'F2', section: 'feed', n: 351, label: '**F2 · #1159 #1160** Other' },
-  ]
-  find(460).parent = find(1160)
-  find(532).parent = find(1161)
-  find(970).state = 'CLOSED'
-  const { mapping } = plan(rows, issues)
-  assert.deepEqual(
-    Object.values(mapping).map((m) => m.status),
-    ['already-linked', 'other-parent', 'closed', 'possible-duplicate', 'review-parent'],
-  )
-  assert.deepEqual(mapping.F1.conditions, ['F1.1'])
-  find(460).parent = null
-  find(1160).subIssues.totalCount = 100
-  find(532).repository.nameWithOwner = 'another/project'
-  const next = plan(rows, issues, mapping)
-  assert.equal(next.mapping['issue-460'].status, 'full')
-  assert.equal(next.mapping['issue-532'].status, 'missing-or-foreign')
-  rows[0].label = '**F1 · #1161** Moved'
-  assert.throws(() => plan(rows, issues, mapping), /Mapping changed/)
 })
 
 test('closed sub-issues retain their reason instead of counting every closure as done', () => {

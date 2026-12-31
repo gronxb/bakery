@@ -1,15 +1,24 @@
-import { changeStatus, statusRepo, type Choice } from './src/issueStatus.ts'
+import { changeStatus, type Choice } from './src/issueStatus.ts'
 import { row } from './src/mobileData.ts'
 import { matchesTask, type TaskIdentity, type Claim } from './queue.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { checks } from './delivery.ts'
+import { normalizeRepoSlug, repoPolicy } from './repoPolicy.ts'
 
 type Get = (path: string) => Promise<any>
 type Patch = (path: string, status: Choice) => Promise<unknown>
-const root = 'repos/' + statusRepo
 
-export function boundRead(get: Get, task: TaskIdentity): Get {
+export type DeliveryOptions = {
+  repo: string
+  branch?: string
+  requiredMainChecks?: readonly string[]
+  trainBranchPattern?: string
+}
+
+export function boundRead(repo: string, get: Get, task: TaskIdentity): Get {
   if (!task) throw Error('Missing task identity. Reconcile the handoff.')
+  const targetRepo = normalizeRepoSlug(repo)
+  const root = 'repos/' + targetRepo
   return async (path) => {
     const raw = await get(path)
     if (
@@ -22,14 +31,23 @@ export function boundRead(get: Get, task: TaskIdentity): Get {
     return raw
   }
 }
-export async function advance(claim: Claim, status: 'In progress' | 'In review', get: Get, patch: Patch) {
-  get = boundRead(get, claim)
+
+export async function advance(
+  repo: string,
+  claim: Claim,
+  status: 'In progress' | 'In review',
+  get: Get,
+  patch: Patch,
+) {
+  const targetRepo = normalizeRepoSlug(repo)
+  const root = 'repos/' + targetRepo
+  get = boundRead(targetRepo, get, claim)
   const issue = row(await get(root + '/issues/' + claim.number))
   if (!issue.parent) return null
   const prior = status === 'In progress' ? 'Todo' : 'In progress'
   if (issue.githubStatus === status && issue.group !== 'Closed') return null
   if (
-    issue.repo.toLowerCase() !== statusRepo ||
+    issue.repo.toLowerCase() !== targetRepo ||
     claim.expires <= Date.now() ||
     !isDeepStrictEqual(claim.scope, issue.scope) ||
     issue.workflow !== (status === 'In progress' ? 'ready' : 'running') ||
@@ -42,7 +60,7 @@ export async function advance(claim: Claim, status: 'In progress' | 'In review',
     throw Error('Reconcile the issue before updating GitHub.')
   return changeStatus(
     {
-      repo: statusRepo,
+      repo: targetRepo,
       number: claim.number,
       parent: issue.parent.url,
       revision: claim.revision,
@@ -51,6 +69,7 @@ export async function advance(claim: Claim, status: 'In progress' | 'In review',
     },
     get,
     patch,
+    { allowedRepos: [targetRepo] },
   )
 }
 
@@ -62,6 +81,7 @@ export function trainMembers(message: string) {
 }
 
 export type DeliveryProof = {
+  repo?: string
   issue: number
   number: number
   head: string
@@ -69,48 +89,62 @@ export type DeliveryProof = {
   main: string
   revision: string
 }
-export async function verifiedDelivery(proof: DeliveryProof, get: Get) {
+
+export async function verifiedDelivery(proof: DeliveryProof, get: Get, options?: DeliveryOptions) {
   const { main, head, number, issue, base } = proof
+  const targetRepo = normalizeRepoSlug(options?.repo ?? proof.repo ?? '')
+  const policy = repoPolicy(targetRepo)
+  const branchName = options?.branch ?? policy.branch ?? 'main'
+  const requiredChecks = options?.requiredMainChecks ?? policy.requiredMainChecks ?? []
+  const trainPattern = options?.trainBranchPattern ?? policy.trainBranchPattern
+  const root = 'repos/' + targetRepo
   const [pr, landing, branch, ci, events] = await Promise.all([
     get(root + '/pulls/' + number),
     get(root + '/commits/' + main),
-    get(root + '/branches/main'),
+    get(root + '/branches/' + encodeURIComponent(branchName)),
     checks(get, root, main),
     get(root + '/issues/' + issue + '/timeline?per_page=100'),
   ])
   if (
     pr.head.sha !== head ||
-    pr.base.ref !== 'main' ||
+    pr.base.ref !== branchName ||
     pr.state !== 'closed' ||
     branch.commit.sha !== main ||
     landing.sha !== main ||
     landing.parents[0]?.sha !== base ||
     ci.state !== 'passed' ||
-    !ci.passed.includes('CI gate') ||
-    !ci.passed.includes('Apple Host & iOS Simulator (macOS)') ||
-    !ci.passed.includes('Signal Engine, Hermes Conformance & Rust Workspace (macOS)') ||
+    requiredChecks.some((name) => !ci.passed.includes(name)) ||
     events.length >= 100 ||
     events.some((e) => ['reopened', 'unassigned', 'assigned'].includes(e.event))
   )
-    throw Error('Missing current base, Mac or delivery evidence.')
+    throw Error('Missing current base, required CI or delivery evidence.')
   if (pr.merged && pr.merge_commit_sha === main) return
+  if (!trainPattern) throw Error('A closed PR alone cannot prove delivery.')
+  let trainRe: RegExp
+  try {
+    trainRe = new RegExp(trainPattern)
+  } catch {
+    throw Error('Invalid train branch policy.')
+  }
   const members = trainMembers(landing.commit.message)
   const trains = await get(root + '/commits/' + main + '/pulls?per_page=100')
   if (
     trains.length !== 1 ||
     !trains[0].merged_at ||
     trains[0].merge_commit_sha !== main ||
-    trains[0].head.repo?.full_name !== statusRepo ||
-    !/^train\/\d+$/.test(trains[0].head.ref) ||
-    trains[0].base.ref !== 'main' ||
+    trains[0].head.repo?.full_name?.toLowerCase() !== targetRepo ||
+    !trainRe.test(trains[0].head.ref) ||
+    trains[0].base.ref !== branchName ||
     !members.some((m) => m.number === number && m.head === head) ||
     !isDeepStrictEqual(members, trainMembers(trains[0].body ?? ''))
   )
     throw Error('A closed PR alone cannot prove delivery.')
 }
 
-export async function completeDelivery(proof: DeliveryProof, get: Get, patch: Patch) {
+export async function completeDelivery(proof: DeliveryProof, get: Get, patch: Patch, options?: DeliveryOptions) {
   const { issue, revision } = proof
+  const targetRepo = normalizeRepoSlug(options?.repo ?? proof.repo ?? '')
+  const root = 'repos/' + targetRepo
   const raw = await get(root + '/issues/' + issue)
   const current = row(raw)
   const closed = current.group === 'Closed' && current.stateReason === 'COMPLETED' && current.stage === 'Done'
@@ -126,11 +160,11 @@ export async function completeDelivery(proof: DeliveryProof, get: Get, patch: Pa
         current.stage === 'Blocked'))
   )
     throw Error('Manual issue change. Reconcile before completion.')
-  await verifiedDelivery(proof, get)
+  await verifiedDelivery(proof, get, { ...options, repo: targetRepo })
   if (!current.parent) return raw
   return changeStatus(
     {
-      repo: statusRepo,
+      repo: targetRepo,
       number: issue,
       parent: current.parent.url,
       previous: 'In review',
@@ -143,5 +177,6 @@ export async function completeDelivery(proof: DeliveryProof, get: Get, patch: Pa
           throw Error('Issue reopened.')
         }
       : patch,
+    { allowedRepos: [targetRepo] },
   )
 }

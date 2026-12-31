@@ -1,19 +1,52 @@
 import { api } from './auth.ts'
+import {
+  GitHubRateLimitError,
+  GitHubTransientError,
+  isTransientHttpFetchError,
+  parseRetryAfterSeconds,
+} from './installation.ts'
 import { publicIssues } from './src/mobileData.ts'
+export { GitHubRateLimitError, GitHubTransientError } from './installation.ts'
 let retryAt = 0
 export async function publicGet(path:string) {
-  if(Date.now()<retryAt) throw Error('GitHub rate limit reached. Sign in to continue.')
-  const res = await fetch('https://api.github.com/' + path, {
-    headers: { 'User-Agent': 'Bakery' },
-    signal: AbortSignal.timeout(30000),
-  })
+  if(Date.now()<retryAt)
+    throw new GitHubRateLimitError(
+      'GitHub rate limit reached. Sign in to continue.',
+      Math.max(1, Math.ceil((retryAt - Date.now()) / 1000)),
+    )
+  let res: Response
+  try {
+    res = await fetch('https://api.github.com/' + path, {
+      headers: { 'User-Agent': 'Bakery' },
+      signal: AbortSignal.timeout(30000),
+    })
+  } catch (error) {
+    if (isTransientHttpFetchError(error)) {
+      throw new GitHubTransientError('GitHub API connection interrupted. Safe to retry.')
+    }
+    throw error
+  }
   if (res.status===429 || res.status===403 && res.headers.get('X-RateLimit-Remaining')==='0') {
+    const retrySec = parseRetryAfterSeconds(res.headers)
     retryAt = Math.max(Date.now()+60000, Number(res.headers.get('X-RateLimit-Reset'))*1000)
-    throw Error('GitHub rate limit reached. Sign in to continue.')
+    throw new GitHubRateLimitError('GitHub rate limit reached. Sign in to continue.', retrySec)
+  }
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    throw new GitHubTransientError(
+      'GitHub API temporarily unavailable (' + res.status + '). Safe to retry.',
+      parseRetryAfterSeconds(res.headers) ?? 2,
+    )
   }
   if (res.status===403) throw Error('Check repository access on GitHub.')
   if (!res.ok) throw Error('GitHub ' + res.status + ' · Check public access or rate limits')
-  return res.json()
+  try {
+    return await res.json()
+  } catch (error) {
+    if (isTransientHttpFetchError(error)) {
+      throw new GitHubTransientError('GitHub API response interrupted. Safe to retry.')
+    }
+    throw error
+  }
 }
 
 export function repository(repo: string, account?: string) {
@@ -29,6 +62,13 @@ export function repository(repo: string, account?: string) {
       fields.replace('$cursor', JSON.stringify(cursor)) +
       '}}'
     const data = await api(account, 'graphql', query)
+    if (Array.isArray(data.errors) && data.errors.length) {
+      const rateLimited = data.errors.find(
+        (e: { type?: string; message?: string }) =>
+          e?.type === 'RATE_LIMITED' || (typeof e?.message === 'string' && /rate limit/i.test(e.message)),
+      )
+      if (rateLimited) throw new GitHubRateLimitError('GitHub GraphQL rate limit reached. Retry shortly.')
+    }
     if (!data.data?.repository || data.errors) throw Error('Incomplete repository data')
     return data.data.repository
   }

@@ -1,21 +1,115 @@
-import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { execFile, execFileSync } from 'node:child_process'
+import { lstatSync, readdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { isAbsolute, join } from 'node:path'
+import { promisify } from 'node:util'
 import { z } from 'zod'
 import {
   CandidateInvalidError,
   MergeConflictError,
-  gates,
+  hasNonDefectBlockDiagnostic,
   slotLabel,
   type Batch,
   type Candidate,
   type candidates,
 } from './candidates.ts'
 import type { Claim } from './queue.ts'
+import { fleetRoleSchema, repoPolicyFields, resolveGates } from './repoPolicy.ts'
+
+const execFileAsync = promisify(execFile)
+
+function listTmpPacks(packDir: string): string[] {
+  try {
+    return readdirSync(packDir).filter((name) => /^tmp_(?:pack|idx)_/.test(name))
+  } catch {
+    return []
+  }
+}
+
+// Strictly age-based cleanup (mtime age >= timeout + 15s) so concurrent git fetches across
+// separate OS processes (bakery-host and bakery-integrate) can never unlink each other's live tmp_pack.
+function pruneTmpPacks(packDir: string, minAgeMs: number, nowMs = Date.now()): string[] {
+  const removed: string[] = []
+  for (const name of listTmpPacks(packDir)) {
+    const file = join(packDir, name)
+    try {
+      const info = lstatSync(file)
+      if (!info.isFile() || info.isSymbolicLink()) continue
+      if (nowMs - info.mtimeMs < minAgeMs) continue
+      unlinkSync(file)
+      removed.push(name)
+    } catch {
+      // Best-effort cleanup; ignore ENOENT or concurrent unlink.
+    }
+  }
+  return removed
+}
+
+export type GitStage =
+  | 'ls_remote'
+  | 'fetch_candidate'
+  | 'fetch_target'
+  | 'inspect_commit'
+  | 'push_stage'
+  | 'push_advance'
+  | 'writer_lock'
+
+export class GitTransientError extends Error {
+  readonly stage: GitStage
+  readonly code: 'git_timeout' | 'git_network' | 'writer_lock_busy'
+  readonly retryableSameRequest: boolean
+  readonly retryAfterSec: number
+  constructor(options: {
+    stage: GitStage
+    code: 'git_timeout' | 'git_network' | 'writer_lock_busy'
+    retryableSameRequest: boolean
+    retryAfterSec?: number
+    message: string
+  }) {
+    super(options.message)
+    this.name = 'GitTransientError'
+    this.stage = options.stage
+    this.code = options.code
+    this.retryableSameRequest = options.retryableSameRequest
+    this.retryAfterSec = options.retryAfterSec ?? 5
+  }
+}
+
+const transientGitNetRe =
+  /could not resolve host|connection reset|connection refused|couldn't connect to server|failed to connect|recv failure|empty reply from server|operation timed out|timed out|early eof|rpc failed|remote end hung up unexpectedly|http\/2 stream|ssl_connect|gnutls_handshake|the requested url returned error:\s*50[234]/i
+
+export function classifyGitError(stage: GitStage, error: unknown, retryableSameRequest: boolean): Error {
+  if (error instanceof GitTransientError) return error
+  const err = error as { code?: unknown; killed?: unknown; signal?: unknown; stderr?: unknown; message?: unknown }
+  const isTimeout = err?.code === 'ETIMEDOUT' || (err?.killed === true && err?.signal === 'SIGTERM')
+  if (isTimeout) {
+    return new GitTransientError({
+      stage,
+      code: 'git_timeout',
+      retryableSameRequest,
+      retryAfterSec: 5,
+      message: retryableSameRequest
+        ? `Coordinator git timed out during ${stage} before recording any change. Safe to retry the exact same request.`
+        : `Coordinator git timed out during ${stage}. Reconcile before retrying.`,
+    })
+  }
+  const diag = [typeof err?.stderr === 'string' ? err.stderr : '', typeof err?.message === 'string' ? err.message : ''].join('\n')
+  if (transientGitNetRe.test(diag)) {
+    return new GitTransientError({
+      stage,
+      code: 'git_network',
+      retryableSameRequest,
+      retryAfterSec: 5,
+      message: retryableSameRequest
+        ? `Coordinator git network error during ${stage} before recording any change. Safe to retry the exact same request.`
+        : `Coordinator git network error during ${stage}. Reconcile before retrying.`,
+    })
+  }
+  return error instanceof Error ? error : Error(String(error))
+}
 
 const sha = z.string().regex(/^[a-f0-9]{40}$/)
-export const fleetRole = z.enum(['build', ...gates])
+export const fleetRole = fleetRoleSchema
 export type FleetRole = z.infer<typeof fleetRole>
 
 const config = z.object({
@@ -30,7 +124,7 @@ const config = z.object({
   continuousLanding: z.boolean().optional(),
   autoReapExpiredChecks: z.boolean().optional(),
   maxAutoRework: z.number().int().min(0).max(3).optional(),
-  corePaths: z.array(z.string().min(1)).optional(),
+  ...repoPolicyFields,
   devices: z.record(z.string(), z.string().min(1)).optional(),
   tokens: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)).optional(),
   workers: z.record(z.string(), z.array(fleetRole).min(1)).optional(),
@@ -76,10 +170,11 @@ function preservesVerifiers(
   currentAuthors: ReadonlySet<string>,
   nextAuthor: string,
   activeSlots?: readonly { slot: string; roles: readonly FleetRole[] }[],
+  requiredGates: readonly string[] = resolveGates(),
 ) {
   if (!activeSlots?.length || currentAuthors.has(nextAuthor)) return true
   const nextAuthors = new Set([...currentAuthors, nextAuthor])
-  for (const gate of gates) {
+  for (const gate of requiredGates) {
     const hadVerifier = activeSlots.some((s) => s.roles.includes(gate) && !currentAuthors.has(slotLabel(s.slot)))
     if (!hadVerifier) continue
     const stillHasVerifier = activeSlots.some((s) => s.roles.includes(gate) && !nextAuthors.has(slotLabel(s.slot)))
@@ -91,26 +186,121 @@ function preservesVerifiers(
 export function landingGit(
   { directory, remote, target }: FleetConfig,
   extraEnv: Record<string, string> = {},
+  options?: { timeoutMs?: number },
 ) {
-  const git = (...args: string[]) =>
-    execFileSync('git', ['--no-replace-objects', ...args], {
+  const timeout = options?.timeoutMs ?? 45000
+  const env = { ...process.env, ...extraEnv, GIT_TERMINAL_PROMPT: '0' }
+  const gitWithTimeout = (timeoutMs: number, ...args: string[]) =>
+    execFileSync('git', ['--no-replace-objects', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], {
       cwd: directory,
       encoding: 'utf8',
       stdio: 'pipe',
-      timeout: 45000,
-      env: { ...process.env, ...extraEnv, GIT_TERMINAL_PROMPT: '0' },
+      timeout: Math.min(timeout, timeoutMs),
+      env,
     }).trimEnd()
+  const git = (...args: string[]) => gitWithTimeout(timeout, ...args)
+
+  const gitAsync = async (stage: GitStage, retryableSameRequest: boolean, ...args: string[]) => {
+    try {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['--no-replace-objects', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args],
+        {
+          cwd: directory,
+          encoding: 'utf8',
+          timeout,
+          env,
+          maxBuffer: 16 * 1024 * 1024,
+        },
+      )
+      return stdout.trimEnd()
+    } catch (error) {
+      throw classifyGitError(stage, error, retryableSameRequest)
+    }
+  }
 
   if (git('rev-parse', '--is-bare-repository') !== 'true') throw Error('Use a dedicated bare repository.')
   const ref = 'refs/heads/' + target
+  const cacheRef = 'refs/bakery/cache/' + target
   git('check-ref-format', ref)
+  git('check-ref-format', cacheRef)
+  const packDir = join(directory, 'objects', 'pack')
+  const orphanAgeMs = timeout + 15_000
+  const cleanupStaleTmpPacks = (minAgeMs = orphanAgeMs, nowMs = Date.now()) =>
+    pruneTmpPacks(packDir, minAgeMs, nowMs)
 
-  const tip = () => sha.parse(git('ls-remote', '--exit-code', remote, ref).split('\t')[0])
+  // Local-only negotiation anchor ref (`refs/bakery/cache/<target>`) so git fetch advertises
+  // `have <tip>` and transfers tiny delta packs instead of re-downloading full history.
+  // Never touches `refs/heads/<target>` or remote refs.
+  function anchorTip(commit: string) {
+    const targetSha = sha.parse(commit)
+    if (git('cat-file', '-t', targetSha) !== 'commit') throw Error('Expected a commit.')
+    try {
+      git('update-ref', cacheRef, targetSha)
+    } catch {
+      // Best-effort local negotiation anchor; never abort an integrate cycle on ref-lock contention.
+    }
+  }
 
-  function fetchCommit(head: string) {
+  async function anchorTipIfNewerAsync(commit: string) {
+    const targetSha = sha.parse(commit)
+    let current = '0'.repeat(40)
+    try {
+      const existing = await gitAsync('inspect_commit', true, 'rev-parse', '--verify', '-q', cacheRef)
+      if (sha.safeParse(existing).success) current = existing
+    } catch {
+      // Cache ref does not exist yet.
+    }
+    if (current === targetSha) return
+    if (current !== '0'.repeat(40) && !(await hasAncestorAsync(current, targetSha))) return
+    try {
+      // Atomic compare-and-swap update; benign CAS races with another updater are safely ignored.
+      await gitAsync('inspect_commit', true, 'update-ref', cacheRef, targetSha, current)
+    } catch {
+      // Best-effort local negotiation anchor.
+    }
+  }
+
+  const tip = () => {
+    try {
+      return sha.parse(git('ls-remote', '--exit-code', remote, ref).split('\t')[0])
+    } catch (error) {
+      throw classifyGitError('ls_remote', error, true)
+    }
+  }
+
+  const tipAsync = async () =>
+    sha.parse((await gitAsync('ls_remote', true, 'ls-remote', '--exit-code', remote, ref)).split('\t')[0])
+
+  function fetchCommit(head: string, stage: 'fetch_candidate' | 'fetch_target' = 'fetch_target') {
     sha.parse(head)
-    git('fetch', '--no-tags', '--no-write-fetch-head', remote, head)
+    try {
+      git('fetch', '--no-tags', '--no-write-fetch-head', remote, head)
+    } catch (error) {
+      pruneTmpPacks(packDir, orphanAgeMs)
+      throw classifyGitError(stage, error, true)
+    }
     if (git('cat-file', '-t', head) !== 'commit') throw Error('Expected a commit.')
+  }
+
+  async function ensureLocalCommitAsync(
+    commit: string,
+    stage: 'fetch_candidate' | 'fetch_target' = 'fetch_target',
+  ) {
+    const targetSha = sha.parse(commit)
+    try {
+      if ((await gitAsync('inspect_commit', true, 'cat-file', '-t', targetSha)) === 'commit') return
+    } catch {
+      // Missing locally; fetch immutable commit object without holding any SQLite write lock.
+    }
+    try {
+      await gitAsync(stage, true, 'fetch', '--no-tags', '--no-write-fetch-head', remote, targetSha)
+    } catch (error) {
+      pruneTmpPacks(packDir, orphanAgeMs)
+      throw error
+    }
+    if ((await gitAsync('inspect_commit', true, 'cat-file', '-t', targetSha)) !== 'commit')
+      throw Error('Expected a commit.')
   }
 
   function hasAncestor(ancestor: string, commit: string) {
@@ -125,8 +315,26 @@ export function landingGit(
     }
   }
 
+  async function hasAncestorAsync(ancestor: string, commit: string) {
+    sha.parse(ancestor)
+    sha.parse(commit)
+    if (ancestor === commit) return true
+    try {
+      await gitAsync('inspect_commit', true, 'merge-base', '--is-ancestor', ancestor, commit)
+      return true
+    } catch (error) {
+      if (error instanceof GitTransientError) throw error
+      return false
+    }
+  }
+
   function isAncestor(base: string, commit: string) {
     if (!hasAncestor(base, commit))
+      throw Error('Base is not on the target branch. Rebuild on the current tip.')
+  }
+
+  async function isAncestorAsync(base: string, commit: string) {
+    if (!(await hasAncestorAsync(base, commit)))
       throw Error('Base is not on the target branch. Rebuild on the current tip.')
   }
 
@@ -137,25 +345,36 @@ export function landingGit(
   }
 
   function inspect(source: string, claim: Claim, base: string) {
-    fetchCommit(source)
+    ensureLocalCommit(source, 'fetch_candidate')
     const parents = git('show', '-s', '--format=%P', source)
     if (parents !== sha.parse(base)) throw Error('Submit one linear commit on the declared base.')
     paths(base, source, claim)
   }
 
-  function ensureLocalCommit(commit: string) {
+  async function inspectAsync(source: string, claim: Claim, base: string) {
+    await ensureLocalCommitAsync(source, 'fetch_candidate')
+    const parents = await gitAsync('inspect_commit', true, 'show', '-s', '--format=%P', source)
+    if (parents !== sha.parse(base)) throw Error('Submit one linear commit on the declared base.')
+    const out = await gitAsync('inspect_commit', true, 'diff', '--no-renames', '--name-only', '-z', base, source, '--')
+    const files = out.split('\0').filter(Boolean)
+    if (!files.length || files.some((file) => !claim.scope.paths.some((p) => file === p || file.startsWith(p + '/'))))
+      throw new MergeConflictError('Empty or out-of-scope candidate.')
+    return files
+  }
+
+  function ensureLocalCommit(commit: string, stage: 'fetch_candidate' | 'fetch_target' = 'fetch_target') {
     const targetSha = sha.parse(commit)
     try {
       if (git('cat-file', '-t', targetSha) === 'commit') return
     } catch {
-      // Missing locally; fetch from remote (network/auth errors propagate as plain Error, never MergeConflictError).
+      // Missing locally; fetch from remote (network/auth errors propagate as plain/GitTransientError, never MergeConflictError).
     }
-    fetchCommit(targetSha)
+    fetchCommit(targetSha, stage)
   }
 
   function stack(c: Candidate, parent: string) {
     const source = sha.parse(c.source)
-    ensureLocalCommit(source)
+    ensureLocalCommit(source, 'fetch_candidate')
     const original = sha.parse(git('show', '-s', '--format=%P', source))
     if (original === parent) return source
     if (!hasAncestor(original, sha.parse(parent)))
@@ -171,15 +390,32 @@ export function landingGit(
   }
 
   function stage(head: string) {
-    git('push', remote, sha.parse(head) + ':refs/heads/bakery/check/' + head)
+    try {
+      git('push', remote, sha.parse(head) + ':refs/heads/bakery/check/' + head)
+    } catch (error) {
+      throw classifyGitError('push_stage', error, false)
+    }
   }
 
-  function prune(head: string) {
+  function prune(head: string): boolean {
     try {
-      git('push', remote, ':refs/heads/bakery/check/' + sha.parse(head))
+      gitWithTimeout(10_000, 'push', remote, ':refs/heads/bakery/check/' + sha.parse(head))
+      return true
     } catch {
       // Best-effort cleanup of stale verification refs.
+      return false
     }
+  }
+
+  function listCheckRefs(): string[] {
+    const out = gitWithTimeout(10_000, 'ls-remote', '--heads', remote, 'refs/heads/bakery/check/*')
+    if (!out) return []
+    const heads: string[] = []
+    for (const line of out.split(/\r?\n/)) {
+      const m = /^([a-f0-9]{40})\trefs\/heads\/bakery\/check\/([a-f0-9]{40})$/.exec(line.trim())
+      if (m && m[1] === m[2]) heads.push(m[2])
+    }
+    return [...new Set(heads)]
   }
 
   function advance(parent: string, head: string, expectedCommits = 1) {
@@ -190,26 +426,153 @@ export function landingGit(
       throw Error('Only a linear commit sequence can land.')
     if (git('rev-list', '--count', parent + '..' + head) !== String(expectedCommits))
       throw Error('Unexpected commit count in candidate batch.')
-    git('push', '--force-with-lease=' + ref + ':' + parent, remote, head + ':' + ref)
+    try {
+      git('push', '--force-with-lease=' + ref + ':' + parent, remote, head + ':' + ref)
+    } catch (error) {
+      throw classifyGitError('push_advance', error, false)
+    }
+  }
+
+  const safeBranchName = (branch: string) => {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9/_-]{0,127}$/.test(branch) || branch.includes('..') || branch.endsWith('/'))
+      throw Error('Invalid train branch name.')
+    return branch
+  }
+
+  function assembleTrain(baseSha: string, riders: readonly { number: number; head: string }[], trainId: number) {
+    sha.parse(baseSha)
+    if (!riders.length) throw Error('Train requires at least one rider.')
+    ensureLocalCommit(baseSha, 'fetch_target')
+    let cur = baseSha
+    for (const rider of riders) {
+      sha.parse(rider.head)
+      ensureLocalCommit(rider.head, 'fetch_candidate')
+      let tree: string
+      try {
+        tree = sha.parse(git('merge-tree', '--write-tree', cur, rider.head).split('\n')[0].trim())
+      } catch {
+        throw new MergeConflictError(`Merge conflict assembling PR #${rider.number} onto train #${trainId}.`)
+      }
+      cur = sha.parse(
+        git(
+          'commit-tree',
+          tree,
+          '-p',
+          cur,
+          '-p',
+          rider.head,
+          '-m',
+          `Train #${trainId}: merge PR #${rider.number} (${rider.head.slice(0, 7)})`,
+        ),
+      )
+    }
+    return cur
+  }
+
+  function listBranchNumbers(branchPrefix: string): number[] {
+    const cleanPrefix = branchPrefix.trim()
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9/_-]{0,63}\/$/.test(cleanPrefix) || cleanPrefix.includes('..'))
+      throw Error('Invalid train branch prefix.')
+    const fullPrefix = 'refs/heads/' + cleanPrefix
+    let out = ''
+    try {
+      out = gitWithTimeout(10000, 'ls-remote', '--heads', remote, fullPrefix + '*')
+    } catch (error) {
+      throw classifyGitError('ls_remote', error, true)
+    }
+    if (!out) return []
+    const nums: number[] = []
+    for (const line of out.split('\n')) {
+      const parts = line.trim().split(/\s+/)
+      if (parts.length < 2) continue
+      const refName = parts[1]
+      if (!refName.startsWith(fullPrefix)) continue
+      const suffix = refName.slice(fullPrefix.length)
+      if (/^[1-9][0-9]*$/.test(suffix)) {
+        const n = Number(suffix)
+        if (Number.isSafeInteger(n)) nums.push(n)
+      }
+    }
+    return nums.sort((a, b) => a - b)
+  }
+
+  function pushNewBranch(branch: string, head: string) {
+    const cleanBranch = safeBranchName(branch)
+    sha.parse(head)
+    const targetRef = 'refs/heads/' + cleanBranch
+    try {
+      git('push', '--force-with-lease=' + targetRef + ':', remote, head + ':' + targetRef)
+    } catch (error) {
+      throw classifyGitError('push_stage', error, false)
+    }
+  }
+
+  function deleteRemoteBranch(branch: string, expectedHead: string): boolean {
+    const cleanBranch = safeBranchName(branch)
+    sha.parse(expectedHead)
+    const targetRef = 'refs/heads/' + cleanBranch
+    try {
+      gitWithTimeout(10000, 'push', '--force-with-lease=' + targetRef + ':' + expectedHead, remote, ':' + targetRef)
+      return true
+    } catch {
+      return false
+    }
   }
 
   async function exclusive<T>(run: () => Promise<T>) {
     const lock = new DatabaseSync(join(directory, 'bakery-writer.sqlite'))
     try {
-      lock.exec('PRAGMA busy_timeout=5000')
-      lock.exec('BEGIN EXCLUSIVE')
+      lock.exec('PRAGMA busy_timeout=15000')
+      try {
+        lock.exec('BEGIN EXCLUSIVE')
+      } catch (error) {
+        if (error instanceof Error && /database is locked/i.test(error.message)) {
+          throw new GitTransientError({
+            stage: 'writer_lock',
+            code: 'writer_lock_busy',
+            retryableSameRequest: true,
+            retryAfterSec: 3,
+            message: 'Coordinator writer lock is temporarily busy. Safe to retry shortly.',
+          })
+        }
+        throw error
+      }
       return await run()
     } finally {
       lock.close()
     }
   }
 
-  return { tip, fetchCommit, hasAncestor, isAncestor, inspect, stack, stage, prune, advance, exclusive }
+  return {
+    tip,
+    tipAsync,
+    anchorTip,
+    anchorTipIfNewerAsync,
+    cleanupStaleTmpPacks,
+    fetchCommit,
+    ensureLocalCommit,
+    ensureLocalCommitAsync,
+    hasAncestor,
+    isAncestor,
+    isAncestorAsync,
+    inspect,
+    inspectAsync,
+    stack,
+    stage,
+    prune,
+    listCheckRefs,
+    listBranchNumbers,
+    advance,
+    assembleTrain,
+    pushNewBranch,
+    deleteRemoteBranch,
+    exclusive,
+  }
 }
 
 export type IntegrateOptions = {
   targetChecks?: (tip: string) => Promise<{ sha: string; state: string }>
-  pendingAdvanceCheck?: (tip: string) => Promise<{
+  pendingAdvanceCheck?: (tip: string, opts?: { repair?: boolean }) => Promise<{
     safeToAdvance: boolean
     reason?: string
     workflow?: string
@@ -218,15 +581,96 @@ export type IntegrateOptions = {
     runningRunId?: number | null
     runningHead?: string | null
   }>
+  activeTrainHold?: () => { reason: string } | null
   maxBatchSize?: number
   pipelineDepth?: number
   continuousLanding?: boolean
   autoReapExpiredChecks?: boolean
   maxAutoRework?: number
+  repairMode?: 'pull_request' | 'direct'
   activeSlots?: readonly { slot: string; roles: readonly FleetRole[] }[]
 }
 
 // Only a coordinator process can call this. A lost push response leaves a durable intent.
+export type CheckRefDiagnosis = {
+  active: string[]
+  retainedForActiveChecks: string[]
+  prunableOrphans: string[]
+  unknownRefs: string[]
+}
+
+export type CheckRefCleanupSummary = CheckRefDiagnosis & {
+  pruned: string[]
+  failed: string[]
+}
+
+// Classify remote refs/heads/bakery/check/<sha> refs fail-closed:
+// - active: checking or publishing batches (NEVER prune)
+// - retainedForActiveChecks: terminal batches still referenced by an active verification receipt (NEVER prune until stop confirmed)
+// - prunableOrphans: terminal (superseded/landed/bisected) batches with zero active receipts (safe for single integrate writer to prune)
+// - unknownRefs: remote check refs not matching any local batch (retained fail-closed for operator audit)
+export function diagnoseCheckRefs(
+  remoteCheckHeads: readonly string[],
+  batches: readonly Pick<Batch, 'head' | 'state'>[],
+  receipts: readonly { head: string; outcome: string }[],
+): CheckRefDiagnosis {
+  const activeHeads = new Set(
+    batches.filter((b) => b.state === 'checking' || b.state === 'publishing').map((b) => b.head),
+  )
+  const terminalHeads = new Set(
+    batches
+      .filter((b) => b.state === 'superseded' || b.state === 'landed' || b.state === 'bisected')
+      .map((b) => b.head),
+  )
+  const activeReceiptHeads = new Set(receipts.filter((r) => r.outcome === 'active').map((r) => r.head))
+  const active: string[] = []
+  const retainedForActiveChecks: string[] = []
+  const prunableOrphans: string[] = []
+  const unknownRefs: string[] = []
+  for (const head of [...new Set(remoteCheckHeads)]) {
+    if (!/^[a-f0-9]{40}$/.test(head)) continue
+    if (activeHeads.has(head)) active.push(head)
+    else if (activeReceiptHeads.has(head)) retainedForActiveChecks.push(head)
+    else if (terminalHeads.has(head)) prunableOrphans.push(head)
+    else unknownRefs.push(head)
+  }
+  return { active, retainedForActiveChecks, prunableOrphans, unknownRefs }
+}
+
+export function reapOrphanCheckRefs(
+  queue: Pick<ReturnType<typeof candidates>, 'batches' | 'receipts'>,
+  git: { listCheckRefs?: () => string[]; prune: (head: string) => boolean | void },
+  maxPrune = 5,
+): CheckRefCleanupSummary | null {
+  if (!git.listCheckRefs) return null
+  let remoteHeads: string[]
+  try {
+    remoteHeads = git.listCheckRefs()
+  } catch {
+    return null
+  }
+  const diagnosis = diagnoseCheckRefs(remoteHeads, queue.batches(), queue.receipts())
+  const pruned: string[] = []
+  const failed: string[] = []
+  for (const head of diagnosis.prunableOrphans.slice(0, Math.max(0, maxPrune))) {
+    const ok = git.prune(head)
+    if (ok === false) {
+      failed.push(head)
+      // Stop on the first transient remote failure instead of stacking sequential timeouts inside BEGIN EXCLUSIVE.
+      break
+    }
+    pruned.push(head)
+  }
+  if (
+    !diagnosis.prunableOrphans.length &&
+    !diagnosis.retainedForActiveChecks.length &&
+    !diagnosis.unknownRefs.length
+  ) {
+    return null
+  }
+  return { ...diagnosis, pruned, failed }
+}
+
 export async function integrate(
   queue: ReturnType<typeof candidates>,
   git: ReturnType<typeof landingGit>,
@@ -245,11 +689,57 @@ async function cycle(
   const maxBatchSize = options?.maxBatchSize ?? 3
   const pipelineDepth = options?.pipelineDepth ?? 3
   const activeSlots = options?.activeSlots
+  git.cleanupStaleTmpPacks()
   const tip = git.tip()
-  git.fetchCommit(tip)
+  git.ensureLocalCommit(tip, 'fetch_target')
+  git.anchorTip(tip)
 
   async function publicationHold(batch: Batch) {
-    if (!options?.targetChecks) return
+    const trainHold = options?.activeTrainHold?.()
+    if (trainHold) {
+      return {
+        next: 'wait' as const,
+        head: batch.head,
+        tip,
+        reason: trainHold.reason as `active_train_in_flight:${string}`,
+        state: 'pending' as const,
+      }
+    }
+    if (batch.repair && options?.repairMode === 'pull_request') {
+      return {
+        next: 'wait' as const,
+        head: batch.head,
+        tip,
+        reason: 'repair_pr_required' as const,
+        state: 'blocked' as const,
+      }
+    }
+    const checkPendingAdvance = async () => {
+      if (!options?.pendingAdvanceCheck) return
+      const guard = await options.pendingAdvanceCheck(tip, { repair: Boolean(batch.repair) })
+      if (!guard.safeToAdvance) {
+        return {
+          next: 'wait' as const,
+          head: batch.head,
+          tip,
+          reason: (guard.reason ?? 'target_ci_concurrency_queue') as
+            | 'target_ci_concurrency_queue'
+            | 'target_ci_inflight_cap'
+            | 'workflow_run_not_spawned'
+            | 'target_ci_concurrency_unknown'
+            | 'target_ci',
+          state: 'pending' as const,
+          ...(guard.workflow ? { workflow: guard.workflow } : {}),
+          ...(guard.queuedRunId != null ? { queuedRunId: guard.queuedRunId } : {}),
+          ...(guard.queuedHead ? { queuedHead: guard.queuedHead } : {}),
+          ...(guard.runningRunId != null ? { runningRunId: guard.runningRunId } : {}),
+          ...(guard.runningHead ? { runningHead: guard.runningHead } : {}),
+        }
+      }
+    }
+    if (!options?.targetChecks) {
+      return checkPendingAdvance()
+    }
     const result = await options.targetChecks(tip)
     if (result.sha === tip && result.state === 'passed') {
       if (batch.repair) {
@@ -261,7 +751,7 @@ async function cycle(
           state: result.state,
         }
       }
-      return
+      return checkPendingAdvance()
     }
     if (
       options?.continuousLanding &&
@@ -271,39 +761,18 @@ async function cycle(
       result.state === 'pending' &&
       queue.batches().some((b) => b.state === 'landed' && b.head === tip)
     ) {
-      if (options.pendingAdvanceCheck) {
-        const guard = await options.pendingAdvanceCheck(tip)
-        if (!guard.safeToAdvance) {
-          return {
-            next: 'wait' as const,
-            head: batch.head,
-            tip,
-            reason: (guard.reason ?? 'target_ci_concurrency_queue') as
-              | 'target_ci_concurrency_queue'
-              | 'target_ci_inflight_cap'
-              | 'workflow_run_not_spawned'
-              | 'target_ci_concurrency_unknown'
-              | 'target_ci',
-            state: 'pending',
-            ...(guard.workflow ? { workflow: guard.workflow } : {}),
-            ...(guard.queuedRunId != null ? { queuedRunId: guard.queuedRunId } : {}),
-            ...(guard.queuedHead ? { queuedHead: guard.queuedHead } : {}),
-            ...(guard.runningRunId != null ? { runningRunId: guard.runningRunId } : {}),
-            ...(guard.runningHead ? { runningHead: guard.runningHead } : {}),
-          }
-        }
-      }
-      return
+      return checkPendingAdvance()
     }
     if (
       batch.repair &&
+      options?.repairMode !== 'pull_request' &&
       batch.repairBase === tip &&
       batch.parent === tip &&
       batch.candidateIds.length === 1 &&
       result.sha === tip &&
       (result.state === 'failed' || result.state === 'cancelled')
     ) {
-      return
+      return checkPendingAdvance()
     }
     return {
       next: 'wait' as const,
@@ -339,18 +808,64 @@ async function cycle(
     }
   }
 
-  // 2. Bisect ONLY front batches (b.parent === tip) that received a blocked verdict.
-  // A speculative downstream batch (b.parent !== tip) may have inherited an upstream failure;
-  // supersede anything behind it to avoid wasted work, and wait for its predecessor to resolve.
+  // 2. Bisect front batches (b.parent === tip) AND speculative batches whose entire predecessor chain
+  // from tip to b.parent is already 100% gate-verified (e.g., front passed all gates and is only held
+  // on main CI concurrency). This prevents a failed speculative batch from head-of-line stalling
+  // independent queued candidates behind a healthy verified parent, while NEVER prematurely isolating
+  // a speculative batch whose predecessor is still unverified (missingFor(pred).length > 0).
+  // Never auto-bisect / auto-retry a multi-candidate batch blocked by a non-defect diagnostic
+  // (environment/upstream/undetermined): supersede downstream speculative batches to avoid wasted
+  // runs, and leave it paused with its diagnostic preserved for operator diagnosis.
+  const verifiedChainHeads = () => {
+    const heads = new Set<string>([tip])
+    const healthy = queue
+      .batches()
+      .filter(
+        (b) =>
+          (b.state === 'checking' || b.state === 'publishing') &&
+          !b.blockReason &&
+          !queue.missingFor(b).length,
+      )
+    let grew = true
+    while (grew) {
+      grew = false
+      for (const b of healthy) {
+        if (!heads.has(b.head) && heads.has(b.parent)) {
+          heads.add(b.head)
+          grew = true
+        }
+      }
+    }
+    return heads
+  }
+
   let bisected: ReturnType<typeof queue.bisect> | undefined
+  const pausedNonDefectIds = new Set<string>()
   while (true) {
-    const failedFront = queue.batches().find((b) => b.state === 'checking' && b.blockReason && b.parent === tip)
-    if (!failedFront) break
-    const res = queue.bisect(failedFront.id)
+    const verifiedHeads = verifiedChainHeads()
+    const failedReady = queue
+      .batches()
+      .find(
+        (b) =>
+          b.state === 'checking' &&
+          b.blockReason &&
+          verifiedHeads.has(b.parent) &&
+          !pausedNonDefectIds.has(b.id),
+      )
+    if (!failedReady) break
+    if (failedReady.candidateIds.length > 1 && hasNonDefectBlockDiagnostic(failedReady)) {
+      pausedNonDefectIds.add(failedReady.id)
+      for (const h of queue.supersedeDownstream(failedReady.head, 'upstream_blocked_non_defect')) git.prune(h)
+      continue
+    }
+    const res = queue.bisect(failedReady.id)
     for (const h of res.pruned) git.prune(h)
     bisected ??= res
   }
-  for (const failedSpec of queue.batches().filter((b) => b.state === 'checking' && b.blockReason && b.parent !== tip)) {
+  const verifiedHeadsAfterStep2 = verifiedChainHeads()
+  for (const failedSpec of queue
+    .batches()
+    .filter((b) => b.state === 'checking' && b.blockReason && !verifiedHeadsAfterStep2.has(b.parent))) {
     for (const h of queue.supersedeDownstream(failedSpec.head)) git.prune(h)
   }
 
@@ -396,11 +911,15 @@ async function cycle(
       const hold = await publicationHold(ready)
       if (hold) {
         queue.recordHold({ batchId: ready.id, head: ready.head, reason: hold.reason, state: hold.state })
-        if (hold.reason === 'repair_not_needed' && ready.repair) {
+        if ((hold.reason === 'repair_not_needed' || hold.reason === 'repair_pr_required') && ready.repair) {
           if (retry) {
-            for (const h of queue.abortPublishing(ready.id, 'repair_not_needed')) git.prune(h)
+            for (const h of queue.abortPublishing(ready.id, hold.reason)) git.prune(h)
           }
-          for (const h of queue.blockCandidate(ready.candidateIds[0], 'main_already_passed')) git.prune(h)
+          for (const h of queue.blockCandidate(
+            ready.candidateIds[0],
+            hold.reason === 'repair_pr_required' ? 'repair_pr_required' : 'main_already_passed',
+          ))
+            git.prune(h)
           return hold
         }
         // Never let a held (or interrupted publishing) normal batch on red main block staging/landing a repair on tip.
@@ -428,6 +947,7 @@ async function cycle(
             hold.reason === 'target_ci_inflight_cap' ||
             hold.reason === 'workflow_run_not_spawned' ||
             hold.reason === 'target_ci_concurrency_unknown' ||
+            hold.reason.startsWith('active_train_in_flight:') ||
             (hold.reason === 'target_ci' && hold.state === 'pending'))
         if (keepStagingBehindHold) {
           deferredHold = hold
@@ -438,6 +958,7 @@ async function cycle(
         if (!retry) queue.beginBatch(ready.id, tip)
         git.advance(tip, ready.head, ready.candidateIds.length)
         queue.landBatch(ready.id, ready.head)
+        git.anchorTip(ready.head)
         git.prune(ready.head)
         for (const h of queue.supersedeStale(git.tip(), ready.repair ? 'repair_landed' : 'batch_landed')) git.prune(h)
         return {
@@ -466,6 +987,7 @@ async function cycle(
     const chosen: Candidate[] = []
     const commits: Record<string, string> = {}
     let head = parent
+    let deferredConflict = false
     for (const cid of groupIds) {
       const c = allById.get(cid)
       if (!c || c.state !== 'queued') continue
@@ -484,14 +1006,19 @@ async function cycle(
         if (!(error instanceof MergeConflictError)) throw error
         if (parent === tip && !chosen.length) {
           queue.blockCandidate(c.id, error.message || 'merge_conflict')
+        } else if (parent !== tip) {
+          deferredConflict = true
         }
       }
     }
     if (!chosen.length) {
       if (opts.bisectGroupId) {
-        for (const cid of groupIds) {
-          const c = allById.get(cid)
-          if (c && c.state === 'queued') queue.blockCandidate(c.id, 'merge_conflict')
+        if (parent !== tip && deferredConflict) return null
+        if (parent === tip) {
+          for (const cid of groupIds) {
+            const c = allById.get(cid)
+            if (c && c.state === 'queued') queue.blockCandidate(c.id, 'merge_conflict')
+          }
         }
         queue.clearBisect(opts.bisectGroupId)
       }
@@ -512,18 +1039,25 @@ async function cycle(
     return batch
   }
 
-  // 5-pre. Retire obsolete/stale repairs (moved base or main already green) and stage an active repair alone at tip.
-  for (const staleRepair of queue.list().filter((c) => c.state === 'queued' && c.repair && c.repairBase !== tip)) {
-    queue.blockCandidate(staleRepair.id, 'repair_base_moved')
+  // 5-pre. Retire obsolete/stale repairs (moved base, repairMode="pull_request", or main already green) and stage an active repair alone at tip.
+  for (const staleRepair of queue.list().filter((c) => c.state === 'queued' && c.repair && (c.repairBase !== tip || options?.repairMode === 'pull_request'))) {
+    queue.blockCandidate(staleRepair.id, options?.repairMode === 'pull_request' ? 'repair_pr_required' : 'repair_base_moved')
   }
   const activeCheckingRepair = queue.batches().find((b) => b.state === 'checking' && b.repair && b.parent === tip)
-  if (activeCheckingRepair && options?.targetChecks) {
-    const tipResult = await options.targetChecks(tip)
-    if (tipResult.sha === tip && tipResult.state === 'passed') {
-      for (const h of queue.blockCandidate(activeCheckingRepair.candidateIds[0], 'main_already_passed')) git.prune(h)
+  if (activeCheckingRepair && (options?.repairMode === 'pull_request' || options?.targetChecks)) {
+    if (options?.repairMode === 'pull_request') {
+      for (const h of queue.blockCandidate(activeCheckingRepair.candidateIds[0], 'repair_pr_required')) git.prune(h)
+    } else if (options?.targetChecks) {
+      const tipResult = await options.targetChecks(tip)
+      if (tipResult.sha === tip && tipResult.state === 'passed') {
+        for (const h of queue.blockCandidate(activeCheckingRepair.candidateIds[0], 'main_already_passed')) git.prune(h)
+      }
     }
   }
-  const queuedRepair = queue.list().find((c) => c.state === 'queued' && c.repair && c.repairBase === tip)
+  const queuedRepair =
+    options?.repairMode === 'pull_request'
+      ? undefined
+      : queue.list().find((c) => c.state === 'queued' && c.repair && c.repairBase === tip)
   if (queuedRepair && !queue.batches().some((b) => (b.state === 'checking' || b.state === 'publishing') && b.repair)) {
     let stageRepair = true
     if (options?.targetChecks) {
@@ -541,10 +1075,12 @@ async function cycle(
   }
 
   // 5a. Stage parallel bisect groups first (both halves directly on tip for 1-wave isolation).
+  const verifiedHeadsForStage = verifiedChainHeads()
   for (const group of queue.bisects()) {
     const activeCount = queue.batches().filter((b) => b.state === 'checking').length
     if (activeCount >= pipelineDepth) break
-    await tryStageGroup(group.candidateIds, tip, {
+    const bisectParent = group.parent && verifiedHeadsForStage.has(group.parent) ? group.parent : tip
+    await tryStageGroup(group.candidateIds, bisectParent, {
       bisectOf: group.parentBatchId,
       bisectGroupId: group.id,
     })
@@ -609,7 +1145,7 @@ async function cycle(
         if (chosen.length >= maxBatchSize) break
         if (candidate.id === first.id || candidate.core) continue
         if (pathsOverlap(usedPaths, candidate.claim.scope.paths)) continue
-        if (!preservesVerifiers(authors, slotLabel(candidate.claim.owner), activeSlots)) continue
+        if (!preservesVerifiers(authors, slotLabel(candidate.claim.owner), activeSlots, queue.gates)) continue
         try {
           await validate(candidate)
         } catch (error) {
@@ -657,11 +1193,14 @@ async function cycle(
       ...healingMeta,
     }
   }
-  if (deferredHold) return { ...deferredHold, ...healingMeta }
+  const checkRefCleanup = reapOrphanCheckRefs(queue, git)
+  const cleanupMeta = checkRefCleanup ? { checkRefCleanup } : {}
+  if (deferredHold) return { ...deferredHold, ...(bisected ? { bisected } : {}), ...healingMeta, ...cleanupMeta }
   const active = queue.batches().filter((b) => b.state === 'checking')
-  if (active.length) return { next: 'wait' as const, head: active[0].head, batches: active.length, ...healingMeta }
+  if (active.length)
+    return { next: 'wait' as const, head: active[0].head, batches: active.length, ...healingMeta, ...cleanupMeta }
   if (autoReaped.length || autoRequeued.length) {
-    return { next: 'recovered_queue' as const, ...healingMeta, ...(bisected ? { bisected } : {}) }
+    return { next: 'recovered_queue' as const, ...healingMeta, ...(bisected ? { bisected } : {}), ...cleanupMeta }
   }
-  return { next: 'idle' as const, ...(bisected ? { bisected } : {}) }
+  return { next: 'idle' as const, ...(bisected ? { bisected } : {}), ...cleanupMeta }
 }

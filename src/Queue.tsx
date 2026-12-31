@@ -1,7 +1,7 @@
 import { AppState } from '@bake-native/core'
 import React, { useEffect, useState, useRef } from 'react'
 import { type ViewRef } from '@bake-native/react'
-import { desktopRequest, openLink } from './mobile'
+import { desktopRequest, HostUnauthorizedError, openLink } from './mobile'
 import { Action, Alert } from './Workspace'
 import { readTimeout } from './readTimeout'
 import { Icon } from './Icon'
@@ -9,6 +9,7 @@ import { frame } from '../swarm'
 import type { Dashboard } from '../coordinator.ts'
 import {
   factoryHealth,
+  formatOverlapSummary,
   formatSyncAge,
   hasDirectActivity,
   humanWaitReason,
@@ -31,9 +32,24 @@ type QueueProps = {
   account: { id?: string }
   select: (item: Ticket) => void
   onOverlay?: (overlay: LiveIssueOverlay) => void
+  request?: (path: string, body?: object) => Promise<any>
+  readOnly?: boolean
+  onUnauthorized?: (message: string) => void
 }
 
-export function Queue({ repo, account, select, tab, switchTab, visible, onOverlay }: QueueProps) {
+export function Queue({
+  repo,
+  account,
+  select,
+  tab,
+  switchTab,
+  visible,
+  onOverlay,
+  request,
+  readOnly = false,
+  onUnauthorized,
+}: QueueProps) {
+  const fetchQueue = request ?? desktopRequest
   const [slots, setSlots] = useState(4)
   const [width, measure] = useState(0)
   const narrow = width < 570
@@ -51,9 +67,11 @@ export function Queue({ repo, account, select, tab, switchTab, visible, onOverla
   const lastLiveAttemptRef = useRef(0)
   const wave = React.useMemo(() => (data && tab === 'Plan' ? frame(data, slots) : null), [data, tab, slots])
   const [error, report] = useState('')
+  const [offline, setOffline] = useState(false)
   const [version, refresh] = useState(0)
   const [syncing, setSyncing] = useState(true)
   const [clock, tick] = useState(() => Date.now())
+  const pollInFlightRef = useRef(false)
 
   useEffect(() => {
     dataRef.current = data
@@ -76,34 +94,55 @@ export function Queue({ repo, account, select, tab, switchTab, visible, onOverla
     choose(undefined)
     drag.current = null
     highlight(-1)
-    const baseQuery = 'next?repo=' + encodeURIComponent(repo) + '&account=' + (account.id || 'public')
+    const baseQuery = readOnly
+      ? 'next?repo=' + encodeURIComponent(repo)
+      : 'next?repo=' + encodeURIComponent(repo) + '&account=' + (account.id || 'public')
 
-    desktopRequest(baseQuery + '&mode=cache')
+    if (readOnly) {
+      fetchQueue(baseQuery + '&mode=local')
+        .then((localCached) => {
+          if (!closed && !liveDone && scopeRef.current === scope && gen === syncGenRef.current && localCached?.board) {
+            set({ ...localCached.board, cached: true })
+            tick(Date.now())
+            if (!localCached.board.stale) onOverlay?.(overlayFromLiveState(localCached.board))
+          }
+        })
+        .catch(() => {})
+    }
+
+    fetchQueue(baseQuery + '&mode=cache')
       .then((cached) => {
         if (!closed && !liveDone && scopeRef.current === scope && gen === syncGenRef.current && cached?.board) {
           set(cached.board)
+          setOffline(Boolean(cached.offline))
           tick(Date.now())
+          if (!cached.offline) onUnauthorized?.('')
           if (!cached.board.stale) onOverlay?.(overlayFromLiveState(cached.board))
         }
       })
-      .catch(() => {
+      .catch((e) => {
+        if (!closed && e instanceof HostUnauthorizedError) {
+          onUnauthorized?.(e.message)
+        }
         // Cache miss or unavailable; live request below handles the full load.
       })
 
-    readTimeout(desktopRequest(baseQuery))
+    readTimeout(fetchQueue(baseQuery))
       .then((result) => {
         liveDone = true
         if (!closed && scopeRef.current === scope) {
           syncGenRef.current++
           set(result.board)
+          setOffline(false)
           tick(Date.now())
           report('')
+          onUnauthorized?.('')
           if (result.board.stale) {
             report(result.board.error)
           } else {
             onOverlay?.(overlayFromLiveState(result.board))
           }
-          enable(result.editable && !result.board.stale)
+          enable(!readOnly && result.editable && !result.board.stale)
         }
       })
       .catch((e) => {
@@ -112,7 +151,15 @@ export function Queue({ repo, account, select, tab, switchTab, visible, onOverla
           syncGenRef.current++
           lastLiveAttemptRef.current = Date.now()
           enable(false)
-          if (!dataRef.current) set(undefined)
+          if (e instanceof HostUnauthorizedError) {
+            onUnauthorized?.(e.message)
+            return
+          }
+          if (readOnly && dataRef.current) {
+            setOffline(true)
+          } else if (!dataRef.current) {
+            set(undefined)
+          }
           report(e.message)
         }
       })
@@ -122,7 +169,7 @@ export function Queue({ repo, account, select, tab, switchTab, visible, onOverla
     return () => {
       closed = true
     }
-  }, [repo, account.id, version])
+  }, [repo, account.id, version, readOnly, fetchQueue])
 
   // Auto-fallback from Factory map when switching to a repo without coordinator/direct activity.
   useEffect(() => {
@@ -142,11 +189,14 @@ export function Queue({ repo, account, select, tab, switchTab, visible, onOverla
     if (!visible) return
     let closed = false
     const scope = repo + ':' + (account.id || 'public')
-    const baseQuery = 'next?repo=' + encodeURIComponent(repo) + '&account=' + (account.id || 'public')
+    const baseQuery = readOnly
+      ? 'next?repo=' + encodeURIComponent(repo)
+      : 'next?repo=' + encodeURIComponent(repo) + '&account=' + (account.id || 'public')
     const pollLocal = () => {
       tick(Date.now())
       const current = dataRef.current
-      if (AppState.currentState === 'background' || !current || current.stale || syncing) return
+      if (AppState.currentState === 'background' || !current || current.stale || syncing || pollInFlightRef.current)
+        return
       const lastFresh = Math.max(current.synced ?? 0, lastLiveAttemptRef.current)
       if (Date.now() - lastFresh >= 60000) {
         refresh((n) => n + 1)
@@ -154,14 +204,25 @@ export function Queue({ repo, account, select, tab, switchTab, visible, onOverla
       }
       if (current.authority === 'local-coordinator-only' || hasDirectActivity(current.direct)) {
         const gen = syncGenRef.current
-        desktopRequest(baseQuery + '&mode=cache')
+        pollInFlightRef.current = true
+        fetchQueue(baseQuery + '&mode=cache')
           .then((cached) => {
             if (!closed && scopeRef.current === scope && gen === syncGenRef.current && cached?.board) {
-              set({ ...cached.board, cached: Boolean(dataRef.current?.cached) })
+              set({ ...cached.board, cached: Boolean(cached.offline || dataRef.current?.cached) })
+              setOffline(Boolean(cached.offline))
+              if (!cached.offline) onUnauthorized?.('')
               if (!cached.board.stale) onOverlay?.(overlayFromLiveState(cached.board))
             }
           })
-          .catch(() => {})
+          .catch((e) => {
+            if (!closed) {
+              if (e instanceof HostUnauthorizedError) onUnauthorized?.(e.message)
+              else if (readOnly) setOffline(true)
+            }
+          })
+          .finally(() => {
+            pollInFlightRef.current = false
+          })
       }
     }
     const timer = setInterval(pollLocal, 5000)
@@ -178,7 +239,7 @@ export function Queue({ repo, account, select, tab, switchTab, visible, onOverla
       clearInterval(timer)
       subscription.remove()
     }
-  }, [visible, repo, account.id, syncing])
+  }, [visible, repo, account.id, syncing, readOnly, fetchQueue])
 
   async function apply(item: Ticket, index: number) {
     if (!item || !editable || syncing || index < 0 || index >= choices.length) return
@@ -359,10 +420,12 @@ export function Queue({ repo, account, select, tab, switchTab, visible, onOverla
       {/* === BUILD LOOP (tab === 'Next') & FACTORY MAP (tab === 'Fleet') === */}
       {data && data.stale === false && tab === 'Next' && (
         <>
-          {!syncing && data.cached && (
+          {!syncing && (offline || data.cached) && (
             <view className="factoryCacheBanner px-4 py-1.5 flex-row items-center gap-2 shrink-0">
               <text className="text-[11px] text-pending flex-1 min-w-0" numberOfLines={1}>
-                Showing cached GitHub snapshot with live local fleet · Click ↻ to refresh GitHub
+                {offline
+                  ? 'Host unreachable · Showing offline snapshot · Tap ↻ to retry'
+                  : 'Showing cached GitHub snapshot with live local fleet · Click ↻ to refresh GitHub'}
               </text>
             </view>
           )}
@@ -381,10 +444,12 @@ export function Queue({ repo, account, select, tab, switchTab, visible, onOverla
 
       {data && data.stale === false && tab === 'Fleet' && (
         <>
-          {!syncing && data.cached && (
+          {!syncing && (offline || data.cached) && (
             <view className="factoryCacheBanner px-4 py-1.5 flex-row items-center gap-2 shrink-0">
               <text className="text-[11px] text-pending flex-1 min-w-0" numberOfLines={1}>
-                Showing cached GitHub snapshot with live local fleet · Click ↻ to refresh GitHub
+                {offline
+                  ? 'Host unreachable · Showing offline snapshot · Tap ↻ to retry'
+                  : 'Showing cached GitHub snapshot with live local fleet · Click ↻ to refresh GitHub'}
               </text>
             </view>
           )}
@@ -619,6 +684,11 @@ export function Queue({ repo, account, select, tab, switchTab, visible, onOverla
                                   .filter(Boolean)
                                   .join(' · ')}
                               </text>
+                              {'overlaps' in item && Array.isArray(item.overlaps) && item.overlaps.length > 0 && (
+                                <text className="text-xs text-muted leading-[18px]" numberOfLines={2}>
+                                  {formatOverlapSummary(item.overlaps)}
+                                </text>
+                              )}
                             </view>
                           </pressable>
                         </view>

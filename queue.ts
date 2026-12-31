@@ -3,6 +3,104 @@ import type { Scope } from './src/workflow.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+
+const progressStepIdRe = /^[a-z0-9][a-z0-9_.:-]{0,63}$/i
+const progressSecretPrefixRe = /^(?:gh[pousr]_|github_pat_|sk-|akia[0-9a-z]{4,}|asia[0-9a-z]{4,}|xox[baprs]-|eyj[a-z0-9_-]{10,})/i
+const progressStepIdSchema = z
+  .string()
+  .regex(progressStepIdRe)
+  .refine((v) => !progressSecretPrefixRe.test(v), 'Step identifier must not resemble a credential or token.')
+
+// Strictly sanitized aggregate progress metadata reported on renew / candidate_renew heartbeats.
+// Disallows whitespace, paths, CLI flags, raw logs, argv, URLs, and credentials by schema.
+export const progressReportSchema = z
+  .strictObject({
+    step: progressStepIdSchema,
+    lastCompletedStep: progressStepIdSchema.optional(),
+    completedSteps: z.number().int().min(0).max(1_000_000).optional(),
+    totalSteps: z.number().int().min(1).max(1_000_000).optional(),
+    stepElapsedMs: z.number().int().min(0).max(86_400_000).optional(),
+    activeChildren: z.number().int().min(0).max(1024).optional(),
+  })
+  .refine(
+    (v) => v.totalSteps === undefined || v.completedSteps === undefined || v.completedSteps <= v.totalSteps,
+    'completedSteps must not exceed totalSteps.',
+  )
+
+export type ProgressInput = z.infer<typeof progressReportSchema>
+
+export type LeaseProgress = {
+  heartbeatAt: number
+  progressAt?: number
+  step?: string
+  stepStartedAt?: number
+  lastCompletedStep?: string
+  completedSteps?: number
+  totalSteps?: number
+  stepElapsedMs?: number
+  activeChildren?: number
+}
+
+export type LeaseLiveness = 'active_progress' | 'heartbeat_alive' | 'awaiting_heartbeat' | 'expired'
+
+export const LEASE_HEARTBEAT_FRESH_MS = 5 * 60_000
+
+export function mergeLeaseProgress(
+  prev: LeaseProgress | undefined,
+  input: ProgressInput | undefined,
+  now = Date.now(),
+): LeaseProgress {
+  if (!input) {
+    if (!prev) return { heartbeatAt: now }
+    // Heartbeat-only renew refreshes heartbeatAt and preserves durable step context,
+    // while dropping volatile instantaneous readings so stale counts are never shown as live.
+    const { activeChildren: _ac, stepElapsedMs: _se, ...durable } = prev
+    return {
+      ...durable,
+      heartbeatAt: now,
+    }
+  }
+  const parsed = progressReportSchema.parse(input)
+  const stepChanged = parsed.step !== prev?.step
+  const stepStartedAt = stepChanged ? now : (prev?.stepStartedAt ?? now)
+  const lastCompletedStep = parsed.lastCompletedStep ?? prev?.lastCompletedStep
+  const advanced =
+    !prev ||
+    prev.progressAt === undefined ||
+    stepChanged ||
+    (parsed.lastCompletedStep !== undefined && parsed.lastCompletedStep !== prev.lastCompletedStep) ||
+    (parsed.completedSteps !== undefined && parsed.completedSteps !== prev.completedSteps)
+  const progressAt = advanced ? now : prev.progressAt
+  return {
+    heartbeatAt: now,
+    progressAt,
+    step: parsed.step,
+    stepStartedAt,
+    ...(lastCompletedStep ? { lastCompletedStep } : {}),
+    ...(parsed.completedSteps !== undefined ? { completedSteps: parsed.completedSteps } : {}),
+    ...(parsed.totalSteps !== undefined ? { totalSteps: parsed.totalSteps } : {}),
+    ...(parsed.stepElapsedMs !== undefined ? { stepElapsedMs: parsed.stepElapsedMs } : {}),
+    ...(parsed.activeChildren !== undefined ? { activeChildren: parsed.activeChildren } : {}),
+  }
+}
+
+export function classifyLeaseLiveness(
+  lease: { expires: number; progress?: LeaseProgress },
+  now = Date.now(),
+): LeaseLiveness {
+  if (lease.expires <= now) return 'expired'
+  const progress = lease.progress
+  if (!progress || now - progress.heartbeatAt > LEASE_HEARTBEAT_FRESH_MS) return 'awaiting_heartbeat'
+  const hasFreshStepProgress =
+    progress.progressAt !== undefined &&
+    now - progress.progressAt <= LEASE_HEARTBEAT_FRESH_MS &&
+    Boolean(progress.step || progress.lastCompletedStep || progress.completedSteps !== undefined)
+  if (hasFreshStepProgress || (progress.activeChildren ?? 0) > 0) {
+    return 'active_progress'
+  }
+  return 'heartbeat_alive'
+}
 
 export type TaskIdentity = {
   number: number
@@ -26,23 +124,157 @@ export type Claim = TaskIdentity & {
   candidate?: string
   starting?: boolean
   started?: boolean
+  repairBase?: string
+  delivery?: 'pull_request' | 'direct'
   generation: number
   owner: string
   fence: string
   expires: number
   revision: string
+  progress?: LeaseProgress
 }
 const normalize = (s: string) => s.normalize().toLowerCase()
+export function pathMatches(a: string, b: string) {
+  const x = normalize(a).replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '')
+  const y = normalize(b).replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '')
+  return x === y || x.startsWith(y + '/') || y.startsWith(x + '/')
+}
+export function normalizeEditPaths(raw: readonly string[] | undefined): string[] {
+  if (!Array.isArray(raw) || !raw.length) throw Error('PR edit reservation requires non-empty allowed paths.')
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const entry of raw) {
+    if (typeof entry !== 'string') throw Error('Invalid path in PR edit reservation.')
+    const clean = entry.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '')
+    const segments = clean.split('/')
+    if (
+      !clean ||
+      clean.startsWith('/') ||
+      segments.some((seg) => seg === '' || seg === '.' || seg === '..') ||
+      clean.includes('\0') ||
+      clean.includes('*') ||
+      clean.includes('?')
+    )
+      throw Error('Invalid or unsafe path in PR edit reservation: ' + entry)
+    const key = normalize(clean)
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(clean)
+    }
+  }
+  return out.sort()
+}
+export function pathWithinScope(filePath: string, allowedPaths: readonly string[]): boolean {
+  const f = normalize(filePath).replaceAll('\\', '/').replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '')
+  const segs = f.split('/')
+  if (!f || segs.some((seg) => seg === '' || seg === '.' || seg === '..')) return false
+  return allowedPaths.some((p) => {
+    const s = normalize(p).replaceAll('\\', '/').replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '')
+    return Boolean(s) && (f === s || f.startsWith(s + '/'))
+  })
+}
+export type PullEditLock = { number: number; paths: string[] }
 function overlaps(a: Scope, b: Scope) {
   if (!a || !b) return true
-  const paths = b.paths.map(normalize)
   const devices = b.devices.map(normalize)
   return (
     a.devices.some((d) => devices.includes(normalize(d))) ||
-    a.paths
-      .map(normalize)
-      .some((x) => paths.some((y) => x === y || x.startsWith(y + '/') || y.startsWith(x + '/')))
+    a.paths.some((x) => b.paths.some((y) => pathMatches(x, y)))
   )
+}
+
+export function overlappingPaths(scope: Scope | null | undefined, files: readonly string[] | undefined): string[] {
+  if (!scope?.paths?.length || !files?.length) return []
+  const matched: string[] = []
+  const seen = new Set<string>()
+  for (const file of files) {
+    if (scope.paths.some((p) => pathMatches(p, file))) {
+      const key = normalize(file)
+      if (!seen.has(key)) {
+        seen.add(key)
+        matched.push(file)
+      }
+    }
+  }
+  return matched
+}
+
+export type PullOverlapDetail = {
+  pull: number
+  kind: 'direct' | 'overlap'
+  files: string[]
+  registryFiles: string[]
+  centralRegistryOnly: boolean
+  conflicting: boolean
+  mergeable: string
+  draft: boolean
+  owner: string | null
+  nextAction: string
+  resolutionOrder: number
+  integrationMode: 'serial_registry' | 'resolve_conflict_first' | 'standard_overlap'
+}
+
+export function describePullOverlaps(
+  issue: Ticket | undefined,
+  link: { direct: number[]; possible: number[] } | undefined,
+  pulls: readonly {
+    number: number
+    files?: string[]
+    mergeable?: string
+    draft?: boolean
+    author?: string
+    nextAction?: string
+    inspection?: { outcome?: string; owner?: string } | null
+  }[],
+  serialRegistryPaths: readonly string[] = [],
+): PullOverlapDetail[] {
+  if (!issue || !link) return []
+  const byNumber = new Map(pulls.map((p) => [p.number, p]))
+  const entries: { pull: number; kind: 'direct' | 'overlap' }[] = [
+    ...link.direct.map((pull) => ({ pull, kind: 'direct' as const })),
+    ...link.possible
+      .filter((pull) => !link.direct.includes(pull))
+      .map((pull) => ({ pull, kind: 'overlap' as const })),
+  ]
+  const details = entries.map(({ pull, kind }) => {
+    const pr = byNumber.get(pull)
+    const files = overlappingPaths(issue.scope, pr?.files)
+    const registryFiles = serialRegistryPaths.length
+      ? files.filter((f) => serialRegistryPaths.some((reg) => pathMatches(f, reg)))
+      : []
+    const centralRegistryOnly = files.length > 0 && registryFiles.length === files.length
+    const mergeable = pr?.mergeable ?? 'UNKNOWN'
+    const conflicting = mergeable === 'CONFLICTING'
+    const draft = Boolean(pr?.draft)
+    const owner = pr?.inspection?.outcome === 'active' && pr.inspection.owner ? pr.inspection.owner : pr?.author || null
+    const integrationMode: PullOverlapDetail['integrationMode'] = conflicting
+      ? 'resolve_conflict_first'
+      : centralRegistryOnly
+        ? 'serial_registry'
+        : 'standard_overlap'
+    return {
+      pull,
+      kind,
+      files,
+      registryFiles,
+      centralRegistryOnly,
+      conflicting,
+      mergeable,
+      draft,
+      owner,
+      nextAction: pr?.nextAction ?? 'Review changes',
+      resolutionOrder: 0,
+      integrationMode,
+    }
+  })
+  details.sort(
+    (a, b) =>
+      Number(a.kind !== 'direct') - Number(b.kind !== 'direct') ||
+      Number(a.draft) - Number(b.draft) ||
+      Number(a.conflicting) - Number(b.conflicting) ||
+      a.pull - b.pull,
+  )
+  return details.map((d, idx) => ({ ...d, resolutionOrder: idx + 1 }))
 }
 
 type Links = Map<number, { direct: number[]; possible: number[] }>
@@ -65,7 +297,13 @@ export function pullLinks(pulls: { number: number; issues: number[]; files?: str
   return linked
 }
 
-export function plan(rows: Ticket[], claims: Claim[], limit: number, linked: Links = new Map()) {
+export function plan(
+  rows: Ticket[],
+  claims: Claim[],
+  limit: number,
+  linked: Links = new Map(),
+  pullEdits: readonly PullEditLock[] = [],
+) {
   const issues = new Map(rows.map((row) => [row.number, row]))
   if (issues.size !== rows.length) throw Error('Duplicate issues. Refresh the snapshot.')
   const busy = rows.filter(
@@ -109,8 +347,12 @@ export function plan(rows: Ticket[], claims: Claim[], limit: number, linked: Lin
           ['Not planned', 'Duplicate'].includes(issues.get(n)?.stage),
       )
       const conflict = locks.find((lock) => overlaps(scope, lock.scope))
+      const editConflict = pullEdits.find((pe) =>
+        overlaps(scope, { paths: pe.paths, devices: [], dependsOn: [] }),
+      )
       if (dep) wait('dependency #' + dep)
       else if (conflict) wait('scope #' + conflict.number)
+      else if (editConflict) wait('pr_edit #' + editConflict.number)
       else if (ready.length >= limit) wait('capacity')
       else {
         ready.push(row)
@@ -121,7 +363,15 @@ export function plan(rows: Ticket[], claims: Claim[], limit: number, linked: Lin
   return { ready, held }
 }
 
-export function validClaim(rows: Ticket[], own: Claim, claims: Claim[], linked: Links) {
+export type ReservationConflictReason = 'actual_conflict' | 'board_truncated' | 'stale_mcp_session'
+
+export function diagnoseInvalidClaim(
+  rows: Ticket[],
+  own: Claim,
+  claims: Claim[],
+  linked: Links,
+  pullEdits: readonly PullEditLock[] = [],
+): string | null {
   const other = claims.filter((c) => c.fence !== own.fence)
   const candidates = own.started
     ? rows.map((r) =>
@@ -130,8 +380,29 @@ export function validClaim(rows: Ticket[], own: Claim, claims: Claim[], linked: 
           : r,
       )
     : rows
-  const row = plan(candidates, other, rows.length, linked).ready.find((r) => r.number === own.number)
-  return !!row && row.revision === own.revision && matchesTask(row, own)
+  const planned = plan(candidates, other, rows.length, linked, pullEdits)
+  const row = planned.ready.find((r) => r.number === own.number)
+  if (!row) {
+    const held = planned.held.find((h) => h.number === own.number)
+    if (held) return held.reason
+    const raw = rows.find((r) => r.number === own.number)
+    if (!raw) return 'issue_missing'
+    if (raw.group === 'Closed') return 'issue_closed'
+    return 'not_ready'
+  }
+  if (row.revision !== own.revision) return 'revision_changed'
+  if (!matchesTask(row, own)) return 'task_identity_changed'
+  return null
+}
+
+export function validClaim(
+  rows: Ticket[],
+  own: Claim,
+  claims: Claim[],
+  linked: Links,
+  pullEdits: readonly PullEditLock[] = [],
+) {
+  return diagnoseInvalidClaim(rows, own, claims, linked, pullEdits) === null
 }
 
 // One coordinator database. Expiration requires reconciliation, never silent reassignment.
@@ -157,8 +428,26 @@ export function reservations(db: DatabaseSync, repository: string) {
       WHERE repo=? AND json_extract(payload,'$.state')='landed' AND json_extract(payload,'$.claim.number')=?`)
     for (const row of rows) if (row.group === 'Closed') release.run(repo, row.number)
   }
+  const activePullEdits = (): PullEditLock[] => {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inspections'").get()) return []
+    return db
+      .prepare(
+        'SELECT payload FROM inspections WHERE id IN (SELECT max(id) FROM inspections WHERE repo=? GROUP BY number)',
+      )
+      .all(repo)
+      .map((r) => JSON.parse(String(r.payload)) as { number?: number; mode?: string; outcome?: string; paths?: string[] })
+      .filter(
+        (item) =>
+          item.outcome === 'active' &&
+          item.mode === 'edit' &&
+          typeof item.number === 'number' &&
+          Array.isArray(item.paths) &&
+          item.paths.length > 0,
+      )
+      .map((item) => ({ number: item.number!, paths: item.paths! }))
+  }
   function validate(rows: Ticket[], own: Claim, linked: Links) {
-    if (!validClaim(rows, own, list(), linked))
+    if (!validClaim(rows, own, list(), linked, activePullEdits()))
       throw Error('Reservation conflicted. Stop the worker and reconcile.')
   }
   function claim(
@@ -169,6 +458,12 @@ export function reservations(db: DatabaseSync, repository: string) {
     revision: string,
     scope: Scope,
     linked: Links = new Map(),
+    options?: {
+      onCreated?: (claim: Claim) => void
+      allowRenewed?: boolean
+      repairBase?: string
+      delivery?: 'pull_request' | 'direct'
+    },
   ) {
     db.exec('BEGIN IMMEDIATE')
     try {
@@ -178,19 +473,42 @@ export function reservations(db: DatabaseSync, repository: string) {
         value = JSON.parse(String(old.payload))
         if (
           old.released ||
-          value.generation !== 1 ||
+          value.candidate ||
+          (!options?.allowRenewed && value.generation !== 1) ||
           value.owner !== owner ||
           value.number !== number ||
           value.revision !== revision ||
           !isDeepStrictEqual(value.scope, scope) ||
+          (value.repairBase ?? undefined) !== (options?.repairBase ?? undefined) ||
+          (value.delivery ?? undefined) !== (options?.delivery ?? undefined) ||
           value.expires <= Date.now()
         )
           throw Error('Spent or mismatched request. Reconcile the previous worker.')
         validate(rows, value, linked)
       } else {
-        if (owner.includes('@') && list().some((c) => c.owner === owner))
+        const active = list()
+        if (owner.includes('@') && active.some((c) => c.owner === owner))
           throw Error('Finish the current assignment first.')
-        const row = plan(rows, list(), rows.length, linked).ready.find((r) => r.number === number)
+        // Atomic single-repair guarantee: at most one active failing-SHA repair reservation OR
+        // queued/batched repair candidate per repository (never blocked by historical blocked/landed rows).
+        if (options?.repairBase) {
+          const hasActiveRepairRes = active.some((c) => !c.candidate && Boolean(c.repairBase))
+          const hasCandidatesTable = Boolean(
+            db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidates'").get(),
+          )
+          const hasActiveRepairCand =
+            hasCandidatesTable &&
+            Boolean(
+              db
+                .prepare(
+                  "SELECT 1 FROM candidates WHERE repo=? AND json_extract(payload,'$.repair')=1 AND json_extract(payload,'$.state') IN ('queued','batched') LIMIT 1",
+                )
+                .get(repo),
+            )
+          if (hasActiveRepairRes || hasActiveRepairCand)
+            throw Error('Repair reservation already active for this repository.')
+        }
+        const row = plan(rows, active, rows.length, linked, activePullEdits()).ready.find((r) => r.number === number)
         if (!row || row.revision !== revision || !isDeepStrictEqual(row.scope, scope))
           throw Error('Work is stale or unavailable. Run bakery_next again.')
         value = {
@@ -203,6 +521,8 @@ export function reservations(db: DatabaseSync, repository: string) {
           assignment: row.assign,
           fence: randomUUID(),
           expires: Date.now() + 900000,
+          ...(options?.repairBase ? { repairBase: options.repairBase } : {}),
+          ...(options?.delivery ? { delivery: options.delivery } : {}),
         }
         db.prepare('INSERT INTO reservations(repo,request,number,payload) VALUES(?,?,?,?)').run(
           repo,
@@ -210,6 +530,7 @@ export function reservations(db: DatabaseSync, repository: string) {
           number,
           JSON.stringify(value),
         )
+        options?.onCreated?.(value)
       }
       db.exec('COMMIT')
       return value
@@ -224,18 +545,22 @@ export function reservations(db: DatabaseSync, repository: string) {
     stopped: boolean,
     rows?: Ticket[],
     linked: Links = new Map(),
+    progress?: ProgressInput,
   ) {
     const current = list().find((c) => c.number === number && c.fence === fence)
-    if (!current || current.candidate || (!stopped && current.expires <= Date.now())) throw Error('Stale reservation')
+    const now = Date.now()
+    if (!current || current.candidate || (!stopped && current.expires <= now)) throw Error('Stale reservation')
     if (!stopped) {
       if (!rows) throw Error('Refresh required')
       validate(rows, current, linked)
     }
-    const next = {
+    const nextProgress = !stopped ? mergeLeaseProgress(current.progress, progress, now) : current.progress
+    const next: Claim = {
       ...current,
       generation: current.generation + 1,
-      expires: Date.now() + 900000,
+      expires: now + 900000,
       fence: randomUUID(),
+      ...(nextProgress ? { progress: nextProgress } : {}),
     }
     const changed = db
       .prepare(
@@ -245,12 +570,19 @@ export function reservations(db: DatabaseSync, repository: string) {
     if (!changed.changes) throw Error('Reservation changed')
     return stopped ? { released: true } : next
   }
-  function request(owner: string, requestId: string): Claim | undefined {
+  function request(owner: string, requestId: string, options?: { allowRenewed?: boolean }): Claim | undefined {
     const item = db
       .prepare('SELECT payload FROM reservations WHERE repo=? AND request=? AND released=0')
       .get(repo, requestId)
     const claim = item && (JSON.parse(String(item.payload)) as Claim)
-    if (claim && claim.owner === owner && claim.generation === 1 && claim.expires > Date.now()) return claim
+    if (
+      claim &&
+      !claim.candidate &&
+      claim.owner === owner &&
+      (options?.allowRenewed || claim.generation === 1) &&
+      claim.expires > Date.now()
+    )
+      return claim
   }
   function started(own: Claim, revision?: string) {
     if (own.expires <= Date.now()) throw Error('Worker expired.')

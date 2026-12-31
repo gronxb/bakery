@@ -1,11 +1,29 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { reservations, type Claim } from './queue.ts'
+import { isDeepStrictEqual } from 'node:util'
+import {
+  mergeLeaseProgress,
+  reservations,
+  type Claim,
+  type LeaseProgress,
+  type ProgressInput,
+} from './queue.ts'
+import {
+  DEFAULT_GATES,
+  consumerVerificationIdRe,
+  repoPolicy,
+  resolveGates,
+  type ConsumerVerificationRule,
+} from './repoPolicy.ts'
+import { requiredConsumersFor } from './triage.ts'
 import { capacityFull, team } from './team.ts'
 import {
+  clampDispatchWaitMs,
   ensureTelemetryTable,
+  ensureWakeEventsTable,
   recordEvent,
   recordHold as recordTelemetryHold,
+  recordWakeEvent,
   summarizeTelemetry,
   wakeCoordinator,
 } from './telemetry.ts'
@@ -33,8 +51,55 @@ function authoredBy(batch: Batch, agent: string) {
   return batch.authors.some((author) => slotLabel(author) === slotLabel(agent))
 }
 
-export const gates = ['review', 'linux', 'macos', 'windows'] as const
-export type Gate = (typeof gates)[number]
+export const gates = DEFAULT_GATES
+export type Gate = string
+
+export type FailureClass = 'defect' | 'environment' | 'upstream' | 'undetermined'
+
+export type FailureDiagnostic = {
+  class: FailureClass
+  test?: string
+  location?: string
+  predecessorSha?: string
+  elapsedMs?: number
+  timeoutMs?: number
+  cpuCount?: number
+  loadAvg?: [number, number, number]
+}
+
+export type BlockDiagnostic = {
+  gate: Gate
+  slot: string
+  batchHead: string
+  parentSha: string
+  failure: FailureDiagnostic
+}
+
+export type PostMergeReverification = {
+  head: string
+  agent: string
+  count: number
+  evidence: string
+  issue: string
+  verifiedAt: number
+  mainAtVerify: string
+}
+
+export type PostMergeAudit = {
+  originalLandedSha: string
+  originalState: 'failed' | 'cancelled'
+  recordedAt: number
+  failingChecks?: string[]
+  descendantAcceptance?: {
+    agent: string
+    count: number
+    evidence: string
+    issue: string
+    head: string
+    landed: string
+  }
+  reverification?: PostMergeReverification
+}
 
 export type Candidate = {
   id: string
@@ -43,14 +108,18 @@ export type Candidate = {
   source: string
   base: string
   head: string
+  files?: string[]
   core: boolean
   repair?: boolean
   repairBase?: string
   state: 'queued' | 'batched' | 'blocked' | 'landed' | 'withdrawn' | 'complete'
   blockReason?: string
+  blockDiagnostic?: BlockDiagnostic
+  blockDiagnostics?: BlockDiagnostic[]
   batchId?: string
   passedAloneOn?: string
   acceptance?: { agent: string; count: number; evidence: string; issue: string; head: string; landed: string }
+  postMergeAudit?: PostMergeAudit
   landedSha?: string
   submittedAt: number
   landedAt?: number
@@ -62,6 +131,7 @@ export type Batch = {
   authors: string[]
   issues: number[]
   paths: string[]
+  files?: string[]
   core: boolean
   repair?: boolean
   repairBase?: string
@@ -71,6 +141,8 @@ export type Batch = {
   bisectOf?: string
   state: 'checking' | 'publishing' | 'landed' | 'bisected' | 'superseded'
   blockReason?: string
+  blockDiagnostic?: BlockDiagnostic
+  blockDiagnostics?: BlockDiagnostic[]
   createdAt: number
   landedAt?: number
 }
@@ -78,6 +150,7 @@ export type Batch = {
 export type BisectGroup = {
   id: string
   parentBatchId: string
+  parent?: string
   candidateIds: string[]
 }
 
@@ -88,10 +161,14 @@ export type Receipt = {
   agent: string
   request: string
   fence: string
+  claimedAt?: number
   expires: number
   outcome: 'active' | 'pass' | 'blocked' | 'released'
   count?: number
   evidence?: string
+  verifiedConsumers?: string[]
+  failure?: FailureDiagnostic
+  progress?: LeaseProgress
 }
 
 export type ReworkRecord = {
@@ -102,18 +179,104 @@ export type ReworkRecord = {
   updatedAt: number
 }
 
+const failureClassSet = new Set<FailureClass>(['defect', 'environment', 'upstream', 'undetermined'])
+const sha40Re = /^[a-f0-9]{40}$/
+const controlCharRe = /[\x00-\x1f\x7f]/
+
+export function hasNonDefectBlockDiagnostic(item: {
+  blockDiagnostic?: BlockDiagnostic
+  blockDiagnostics?: readonly BlockDiagnostic[]
+}): boolean {
+  if (item.blockDiagnostic && item.blockDiagnostic.failure.class !== 'defect') return true
+  return Boolean(item.blockDiagnostics?.some((d) => d.failure.class !== 'defect'))
+}
+
+function sanitizeFailureDiagnostic(raw: unknown): FailureDiagnostic | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw Error('Invalid failure diagnostic.')
+  const obj = raw as Record<string, unknown>
+  if (typeof obj.class !== 'string' || !failureClassSet.has(obj.class as FailureClass))
+    throw Error('Invalid failure class.')
+  const clean: FailureDiagnostic = { class: obj.class as FailureClass }
+  if (obj.test !== undefined) {
+    if (typeof obj.test !== 'string') throw Error('Invalid failure test.')
+    const test = obj.test.trim()
+    if (!test || test.length > 200 || controlCharRe.test(test)) throw Error('Invalid failure test.')
+    clean.test = test
+  }
+  if (obj.location !== undefined) {
+    if (typeof obj.location !== 'string') throw Error('Invalid failure location.')
+    const loc = obj.location.trim()
+    if (
+      !loc ||
+      loc.length > 240 ||
+      loc.includes('://') ||
+      controlCharRe.test(loc) ||
+      /(^|\s)([/~\\]|[a-zA-Z]:)/.test(loc) ||
+      loc.includes('\\') ||
+      /(^|\/)\.\.($|\/|:)/.test(loc)
+    )
+      throw Error('Failure location must be a repository-relative path.')
+    clean.location = loc
+  }
+  if (obj.predecessorSha !== undefined) {
+    if (typeof obj.predecessorSha !== 'string' || !sha40Re.test(obj.predecessorSha))
+      throw Error('Failure predecessorSha must be a 40-character lowercase SHA.')
+    clean.predecessorSha = obj.predecessorSha
+  }
+  if (obj.elapsedMs !== undefined) {
+    if (typeof obj.elapsedMs !== 'number' || !Number.isFinite(obj.elapsedMs) || obj.elapsedMs < 0 || obj.elapsedMs > 86_400_000)
+      throw Error('Invalid failure elapsedMs.')
+    clean.elapsedMs = Math.round(obj.elapsedMs)
+  }
+  if (obj.timeoutMs !== undefined) {
+    if (typeof obj.timeoutMs !== 'number' || !Number.isFinite(obj.timeoutMs) || obj.timeoutMs <= 0 || obj.timeoutMs > 86_400_000)
+      throw Error('Invalid failure timeoutMs.')
+    clean.timeoutMs = Math.round(obj.timeoutMs)
+  }
+  if (obj.cpuCount !== undefined) {
+    if (typeof obj.cpuCount !== 'number' || !Number.isInteger(obj.cpuCount) || obj.cpuCount < 1 || obj.cpuCount > 1024)
+      throw Error('Invalid failure cpuCount.')
+    clean.cpuCount = obj.cpuCount
+  }
+  if (obj.loadAvg !== undefined) {
+    if (
+      !Array.isArray(obj.loadAvg) ||
+      obj.loadAvg.length !== 3 ||
+      obj.loadAvg.some((n) => typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > 10_000)
+    )
+      throw Error('Invalid failure loadAvg.')
+    clean.loadAvg = [
+      Math.round(obj.loadAvg[0] * 100) / 100,
+      Math.round(obj.loadAvg[1] * 100) / 100,
+      Math.round(obj.loadAvg[2] * 100) / 100,
+    ]
+  }
+  return clean
+}
+
 // Strict enum categorization so raw worker evidence (which could include local paths or logs)
 // is never echoed into rework state, telemetry, or builder hints.
-export function categorizeBlockReason(reason?: string): string {
+export function categorizeBlockReason(
+  reason?: string,
+  knownGates: readonly string[] = gates,
+  failureClass?: FailureClass,
+): string {
   const raw = (reason ?? '').trim()
+  const unwrapped = raw.startsWith('interaction_conflict:')
+    ? raw.slice('interaction_conflict:'.length).trim()
+    : raw
+  if (failureClass && failureClass !== 'defect') {
+    const prefix = unwrapped.split(':', 1)[0].trim()
+    return knownGates.includes(prefix) ? `${failureClass}_blocked:${prefix}` : `${failureClass}_blocked`
+  }
   if (!raw) return 'blocked'
   if (raw.startsWith('interaction_conflict:')) {
-    const inner = raw.slice('interaction_conflict:'.length).trim()
-    const gate = inner.split(':', 1)[0].trim()
-    return (gates as readonly string[]).includes(gate) ? `interaction_conflict:${gate}` : 'interaction_conflict'
+    const gate = unwrapped.split(':', 1)[0].trim()
+    return knownGates.includes(gate) ? `interaction_conflict:${gate}` : 'interaction_conflict'
   }
   const prefix = raw.split(':', 1)[0].trim()
-  if ((gates as readonly string[]).includes(prefix)) return `gate_blocked:${prefix}`
+  if (knownGates.includes(prefix)) return `gate_blocked:${prefix}`
   const lower = raw.toLowerCase()
   if (
     lower.includes('merge_conflict') ||
@@ -126,14 +289,242 @@ export function categorizeBlockReason(reason?: string): string {
   return 'blocked'
 }
 
-export function candidates(db: DatabaseSync, repository: string) {
+export type QueueBlockerCode =
+  | 'main_ci_blocked'
+  | 'missing_independent_approver_or_auditor'
+  | 'train_execution_disabled'
+  | 'single_writer_unavailable'
+  | 'main_ci_concurrency_queue'
+  | 'runnable_verification'
+  | 'integration_staging'
+  | 'held_verification'
+
+export type QueueBlocker = {
+  code: QueueBlockerCode
+  priority: number
+  summary: string
+  held?: boolean
+}
+
+export type QueueMetricsContext = {
+  mainState?: string
+  mainSha?: string
+  branch?: string
+  repairMode?: 'direct' | 'pull_request'
+  heldBatchIds?: ReadonlySet<string>
+  batchHoldReasons?: ReadonlyMap<string, string>
+  missingIndependentApprovers?: boolean
+  missingRepairAuditors?: boolean
+  noEligibleNonAuthorApprover?: boolean
+  noEligibleNonAuthorRepairAuditor?: boolean
+  trainPolicyEnabled?: boolean
+  trainExecutionEnabled?: boolean
+  trainExecutorActive?: boolean
+  writerLiveness?: 'live' | 'stale' | 'stopped' | 'unknown'
+  pushQueueBlocked?: boolean
+  pushQueueReason?: string
+  contextSource?: 'live' | 'cached_board' | 'local_queue_only'
+  contextStale?: boolean
+  contextSyncedAt?: number
+}
+
+export function buildQueueMetricsContext(input: {
+  batches: readonly Batch[]
+  records: readonly Receipt[]
+  gates: readonly string[]
+  consumerRules?: readonly ConsumerVerificationRule[]
+  policy: {
+    branch?: string
+    trainPolicy?: boolean
+    trainExecution?: boolean
+    trainApprovalMode?: 'github_labels' | 'independent_subagent'
+    trainReviewerSlots?: readonly string[]
+    repairAuditorSlots?: readonly string[]
+    trainAuthorizedActors?: readonly string[]
+    repairAuditors?: readonly string[]
+    consumerVerificationRules?: readonly ConsumerVerificationRule[]
+  }
+  repairMode: 'direct' | 'pull_request'
+  main?: { branch?: string; sha?: string; state?: string }
+  repairPulls?: readonly { number: number; author?: string }[]
+  writer?: {
+    liveness: 'live' | 'stale' | 'stopped' | 'unknown'
+    heartbeat?: { trainExecution: boolean; trainCapable: boolean }
+  }
+  trainExecutor?: {
+    active: boolean
+    configured: boolean
+    hasEligibleNonAuthorApprover?: boolean
+    hasEligibleNonAuthorRepairAuditor?: boolean
+  }
+  pushQueue?: { safeToAdvance: boolean; reason?: string }
+  lastLandedHead?: string
+  continuousLanding?: boolean
+  contextSource: 'live' | 'cached_board' | 'local_queue_only'
+  contextStale?: boolean
+  contextSyncedAt?: number
+}): QueueMetricsContext {
+  const { batches, records, gates, policy, repairMode, main, repairPulls, writer, trainExecutor, pushQueue } = input
+  const mainFresh = Boolean(main?.state && !input.contextStale)
+  const mainState = mainFresh ? main!.state : undefined
+  const mainSha = mainFresh ? main?.sha : undefined
+  const branch = main?.branch ?? policy.branch ?? 'main'
+  const checking = batches.filter((b) => b.state === 'checking' && !b.blockReason)
+
+  const chained = new Set<string>()
+  if (mainSha) {
+    const tips = new Set([mainSha])
+    let progressed = true
+    while (progressed) {
+      progressed = false
+      for (const b of checking) {
+        if (chained.has(b.id) || !tips.has(b.parent)) continue
+        chained.add(b.id)
+        tips.add(b.head)
+        progressed = true
+      }
+    }
+  }
+
+  const heldBatchIds = new Set<string>()
+  const batchHoldReasons = new Map<string, string>()
+  const ownPendingLanding = Boolean(
+    input.continuousLanding && input.lastLandedHead && mainSha && input.lastLandedHead === mainSha,
+  )
+  const consumerRules = input.consumerRules ?? policy.consumerVerificationRules ?? []
+  const receiptPassesConsumers = (b: Batch, gate: string, verifiedConsumers?: readonly string[]) => {
+    if (!consumerRules.length) return true
+    const paths = b.files?.length ? b.files : b.paths
+    const required = requiredConsumersFor(paths, consumerRules, gate).consumers
+    if (!required.length) return true
+    const attested = new Set((verifiedConsumers ?? []).map((c) => c.toLowerCase()))
+    return required.every((c) => attested.has(c.toLowerCase()))
+  }
+  for (const b of checking) {
+    const missing = gates.filter(
+      (g) =>
+        !records.some(
+          (r) =>
+            r.id === b.id &&
+            r.head === b.head &&
+            r.gate === g &&
+            r.outcome === 'pass' &&
+            !authoredBy(b, r.agent) &&
+            (r.count ?? 0) > 0 &&
+            receiptPassesConsumers(b, g, r.verifiedConsumers),
+        ),
+    )
+    const unclaimed = missing.filter(
+      (g) => !records.some((r) => r.id === b.id && r.head === b.head && r.gate === g && r.outcome === 'active'),
+    )
+    if (!unclaimed.length) continue
+    let reason: string | null = null
+    if (mainSha && !chained.has(b.id)) {
+      reason = 'stale_to_main'
+    } else if (mainState === 'failed' || mainState === 'cancelled') {
+      if (b.repair) {
+        if (repairMode === 'pull_request') reason = 'main_ci_failed'
+        else if (mainSha && (b.repairBase !== mainSha || b.parent !== mainSha)) reason = 'final_gate_awaits_main_ci'
+      } else {
+        reason = 'main_ci_failed'
+      }
+    } else if (mainState === 'action_required') {
+      if (!b.repair) reason = 'main_ci_action_required'
+    } else if (mainState === 'pending') {
+      if (b.repair) reason = 'final_gate_awaits_main_ci'
+      else if (!ownPendingLanding && unclaimed.length === 1) reason = 'final_gate_awaits_main_ci'
+    } else if (mainState === 'passed' && b.repair) {
+      reason = 'repair_not_needed'
+    }
+    if (reason) {
+      heldBatchIds.add(b.id)
+      batchHoldReasons.set(b.id, reason)
+    }
+  }
+
+  const authorizedActors = [
+    ...new Set((policy.trainAuthorizedActors ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean)),
+  ]
+  const repairAuditors = [
+    ...new Set((policy.repairAuditors ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean)),
+  ]
+  const effectiveRepairAuditors = repairAuditors.length ? repairAuditors : authorizedActors
+  const repairWithAuthors = (!input.contextStale ? (repairPulls ?? []) : []).filter((p) =>
+    Boolean(p.author?.trim()),
+  )
+  const trainPolicyEnabled = Boolean(policy.trainPolicy)
+  const independentSubagentApproval = policy.trainApprovalMode === 'independent_subagent'
+  const missingIndependentApprovers = independentSubagentApproval
+    ? trainPolicyEnabled && trainExecutor?.hasEligibleNonAuthorApprover === false
+    : trainPolicyEnabled && authorizedActors.length === 0
+  const missingRepairAuditors = independentSubagentApproval
+    ? trainPolicyEnabled &&
+      (trainExecutor
+        ? trainExecutor.hasEligibleNonAuthorRepairAuditor === false
+        : (policy.repairAuditorSlots?.length ?? 0) === 0)
+    : trainPolicyEnabled && effectiveRepairAuditors.length === 0
+  const noEligibleNonAuthorApprover =
+    trainExecutor?.hasEligibleNonAuthorApprover !== undefined
+      ? trainPolicyEnabled && !trainExecutor.hasEligibleNonAuthorApprover
+      : !independentSubagentApproval &&
+        trainPolicyEnabled &&
+        authorizedActors.length > 0 &&
+        repairWithAuthors.some((p) => !authorizedActors.some((a) => a !== p.author!.trim().toLowerCase()))
+  const noEligibleNonAuthorRepairAuditor =
+    trainExecutor?.hasEligibleNonAuthorRepairAuditor !== undefined
+      ? trainPolicyEnabled && !trainExecutor.hasEligibleNonAuthorRepairAuditor
+      : !independentSubagentApproval &&
+        trainPolicyEnabled &&
+        effectiveRepairAuditors.length > 0 &&
+        repairWithAuthors.some((p) => !effectiveRepairAuditors.some((a) => a !== p.author!.trim().toLowerCase()))
+
+  const trainExecutionEnabled = trainPolicyEnabled
+    ? Boolean(policy.trainExecution && (writer?.liveness === 'live' ? writer.heartbeat?.trainExecution : true))
+    : undefined
+  const trainExecutorActive = trainPolicyEnabled
+    ? trainExecutor
+      ? trainExecutor.active
+      : Boolean(policy.trainExecution && writer?.liveness === 'live' && writer.heartbeat?.trainCapable)
+    : undefined
+
+  return {
+    ...(mainState ? { mainState } : {}),
+    ...(mainSha ? { mainSha } : {}),
+    branch,
+    repairMode,
+    heldBatchIds,
+    batchHoldReasons,
+    missingIndependentApprovers,
+    missingRepairAuditors,
+    noEligibleNonAuthorApprover,
+    noEligibleNonAuthorRepairAuditor,
+    trainPolicyEnabled,
+    ...(trainExecutionEnabled !== undefined ? { trainExecutionEnabled } : {}),
+    ...(trainExecutorActive !== undefined ? { trainExecutorActive } : {}),
+    ...(writer ? { writerLiveness: writer.liveness } : {}),
+    ...(pushQueue ? { pushQueueBlocked: !pushQueue.safeToAdvance, pushQueueReason: pushQueue.reason } : {}),
+    contextSource: input.contextSource,
+    ...(input.contextStale ? { contextStale: true } : {}),
+    ...(input.contextSyncedAt !== undefined ? { contextSyncedAt: input.contextSyncedAt } : {}),
+  }
+}
+
+export function candidates(
+  db: DatabaseSync,
+  repository: string,
+  options?: { gates?: readonly string[]; consumerRules?: readonly ConsumerVerificationRule[] },
+) {
   const repo = repository.toLowerCase()
+  const configuredGates = resolveGates(options?.gates)
+  const consumerRules: readonly ConsumerVerificationRule[] =
+    options?.consumerRules ?? repoPolicy(repo).consumerVerificationRules ?? []
   const jobs = reservations(db, repo)
   team(db, repo)
   db.exec(`CREATE TABLE IF NOT EXISTS candidate_batches(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id));
     CREATE TABLE IF NOT EXISTS candidate_bisects(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id));
     CREATE TABLE IF NOT EXISTS candidate_rework(repo TEXT NOT NULL, number INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(repo,number));`)
   ensureTelemetryTable(db)
+  ensureWakeEventsTable(db)
 
   let pendingWake = false
   function atomic<T>(run: () => T) {
@@ -220,12 +611,132 @@ export function candidates(db: DatabaseSync, repository: string) {
     })
   }
 
+  // Append-only recording of a failed/cancelled default-branch CI result on the original landed SHA.
+  // Never overwrites an already-recorded original failure state.
+  function recordOriginalShaFailure(
+    id: string,
+    landedSha: string,
+    originalState: 'failed' | 'cancelled',
+    failingChecks?: readonly string[],
+  ) {
+    if (!sha40Re.test(landedSha)) throw Error('Invalid landed SHA.')
+    const cleanChecks = failingChecks
+      ?.map((c) => c.trim())
+      .filter((c) => c.length > 0 && c.length <= 160 && !controlCharRe.test(c))
+      .slice(0, 16)
+    return atomic(() => {
+      const current = list().find((c) => c.id === id)
+      if (!current || !['landed', 'complete'].includes(current.state) || current.landedSha !== landedSha)
+        throw Error('Direct landing changed.')
+      const existing = current.postMergeAudit
+      if (existing && existing.originalLandedSha === landedSha) {
+        if (!existing.failingChecks?.length && cleanChecks?.length) {
+          saveCandidate({
+            ...current,
+            postMergeAudit: { ...existing, failingChecks: cleanChecks },
+          })
+        }
+        return existing
+      }
+      const nextAudit: PostMergeAudit = {
+        originalLandedSha: landedSha,
+        originalState,
+        recordedAt: Date.now(),
+        ...(cleanChecks?.length ? { failingChecks: cleanChecks } : {}),
+      }
+      saveCandidate({ ...current, postMergeAudit: nextAudit })
+      return nextAudit
+    })
+  }
+
+  // Record separate independent verifier acceptance on a green descendant SHA after the original
+  // landed SHA failed/cancelled main CI, preserving the original failed SHA record verbatim.
+  function recordDescendantAcceptance(
+    id: string,
+    proof: NonNullable<PostMergeAudit['descendantAcceptance']>,
+    revalidate = false,
+  ) {
+    if (!sha40Re.test(proof.landed) || !sha40Re.test(proof.head) || proof.head === proof.landed)
+      throw Error('Descendant re-verification requires a distinct 40-hex descendant head SHA.')
+    return atomic(() => {
+      const current = list().find((c) => c.id === id)
+      if (!current || current.state !== 'complete' || current.landedSha !== proof.landed)
+        throw Error('Direct landing changed.')
+      const existing = current.postMergeAudit
+      if (!existing || existing.originalLandedSha !== proof.landed)
+        throw Error('Original landed SHA failure must be recorded before descendant re-verification.')
+      if (existing.reverification)
+        throw Error('Descendant re-verification is already recorded for this landing.')
+      if (
+        existing.descendantAcceptance &&
+        (!revalidate ||
+          (existing.descendantAcceptance.issue === proof.issue && existing.descendantAcceptance.head === proof.head))
+      ) {
+        if (JSON.stringify(existing.descendantAcceptance) !== JSON.stringify(proof))
+          throw Error('Descendant acceptance changed.')
+        return existing
+      }
+      const nextAudit: PostMergeAudit = {
+        ...existing,
+        descendantAcceptance: proof,
+      }
+      saveCandidate({ ...current, postMergeAudit: nextAudit })
+      return nextAudit
+    })
+  }
+
+  function recordDescendantReverification(id: string, proof: PostMergeReverification) {
+    if (!sha40Re.test(proof.head) || !sha40Re.test(proof.mainAtVerify))
+      throw Error('Invalid descendant re-verification SHA.')
+    return atomic(() => {
+      const current = list().find((c) => c.id === id)
+      if (!current || current.state !== 'complete' || !current.landedSha)
+        throw Error('Direct landing changed.')
+      const existing = current.postMergeAudit
+      if (
+        !existing ||
+        existing.originalLandedSha !== current.landedSha ||
+        !existing.descendantAcceptance ||
+        existing.descendantAcceptance.head !== proof.head ||
+        existing.descendantAcceptance.agent !== proof.agent
+      )
+        throw Error('Matching descendant acceptance required before recording re-verification.')
+      if (existing.reverification) {
+        if (
+          existing.reverification.head === proof.head &&
+          existing.reverification.agent === proof.agent &&
+          existing.reverification.issue === proof.issue
+        )
+          return existing
+        throw Error('Descendant re-verification already recorded for a different proof.')
+      }
+      const nextAudit: PostMergeAudit = {
+        ...existing,
+        reverification: proof,
+      }
+      saveCandidate({ ...current, postMergeAudit: nextAudit })
+      return nextAudit
+    })
+  }
+
   function saveBatch(b: Batch) {
     db.prepare('UPDATE candidate_batches SET payload=? WHERE repo=? AND id=?').run(JSON.stringify(b), repo, b.id)
   }
 
+  function effectiveBatchPaths(b: Batch) {
+    return b.files?.length ? b.files : b.paths
+  }
+
+  function receiptSatisfiesConsumers(b: Batch, gate: string, verifiedConsumers?: readonly string[]) {
+    if (!consumerRules.length) return true
+    const required = requiredConsumersFor(effectiveBatchPaths(b), consumerRules, gate).consumers
+    if (!required.length) return true
+    const attested = new Set((verifiedConsumers ?? []).map((c) => c.toLowerCase()))
+    return required.every((c) => attested.has(c.toLowerCase()))
+  }
+
   function missingFor(b: Batch, records: Receipt[]) {
-    return gates.filter(
+    return configuredGates.filter(
       (gate) =>
         !records.some(
           (r) =>
@@ -234,7 +745,8 @@ export function candidates(db: DatabaseSync, repository: string) {
             r.gate === gate &&
             r.outcome === 'pass' &&
             !authoredBy(b, r.agent) &&
-            (r.count ?? 0) > 0,
+            (r.count ?? 0) > 0 &&
+            receiptSatisfiesConsumers(b, gate, r.verifiedConsumers),
         ),
     )
   }
@@ -304,27 +816,48 @@ export function candidates(db: DatabaseSync, repository: string) {
         reconcile: true as const,
       }))
     return {
-      batches: activeBatches.map((b) => ({
-        id: b.id,
-        candidateIds: b.candidateIds,
-        authors: [...new Set(b.authors.map((a) => a.split('@')[0]))],
-        issues: b.issues,
-        core: b.core,
-        ...(b.repair ? { repair: true as const, repairBase: b.repairBase } : {}),
-        parent: b.parent,
-        head: b.head,
-        ref: 'refs/heads/bakery/check/' + b.head,
-        state: b.state,
-        ...(b.blockReason ? { blockReason: b.blockReason } : {}),
-        ...(b.bisectOf ? { bisectOf: b.bisectOf } : {}),
-        missing: missingFor(b, records),
-        checks: records
-          .filter((r) => r.id === b.id && r.head === b.head && r.outcome !== 'released')
-          .map(({ fence, request, ...r }) => ({ ...r, reconcile: r.outcome === 'active' && r.expires <= Date.now() })),
-      })),
+      gates: configuredGates,
+      batches: activeBatches.map((b) => {
+        const consumerReq = requiredConsumersFor(effectiveBatchPaths(b), consumerRules)
+        return {
+          id: b.id,
+          candidateIds: b.candidateIds,
+          authors: [...new Set(b.authors.map((a) => a.split('@')[0]))],
+          issues: b.issues,
+          core: b.core,
+          ...(b.repair ? { repair: true as const, repairBase: b.repairBase } : {}),
+          parent: b.parent,
+          head: b.head,
+          ref: 'refs/heads/bakery/check/' + b.head,
+          state: b.state,
+          ...(b.blockReason ? { blockReason: b.blockReason } : {}),
+          ...(b.blockDiagnostic ? { blockDiagnostic: b.blockDiagnostic } : {}),
+          ...(b.blockDiagnostics?.length ? { blockDiagnostics: b.blockDiagnostics } : {}),
+          ...(b.bisectOf ? { bisectOf: b.bisectOf } : {}),
+          ...(consumerReq.consumers.length ? { requiredConsumers: consumerReq.consumers } : {}),
+          missing: missingFor(b, records),
+          checks: records
+            .filter((r) => r.id === b.id && r.head === b.head && r.outcome !== 'released')
+            .map(({ fence, request, ...r }) => ({ ...r, reconcile: r.outcome === 'active' && r.expires <= Date.now() })),
+        }
+      }),
       staleChecks,
       ...(lastLandedHead ? { lastLandedHead } : {}),
       ...(reworkList().length ? { rework: reworkList() } : {}),
+      ...(() => {
+        const postMergeAudits = list()
+          .filter((c) => Boolean(c.postMergeAudit) && Boolean(c.landedSha))
+          .sort((a, b) => (b.landedAt ?? 0) - (a.landedAt ?? 0))
+          .slice(0, 32)
+          .map((c) => ({
+            candidateId: c.id,
+            number: c.claim.number,
+            landedSha: c.landedSha!,
+            state: c.state,
+            audit: c.postMergeAudit!,
+          }))
+        return postMergeAudits.length ? { postMergeAudits } : {}
+      })(),
       candidates: activeCandidates.map((c) => ({
         id: c.id,
         number: c.claim.number,
@@ -335,13 +868,15 @@ export function candidates(db: DatabaseSync, repository: string) {
         state: c.state,
         ...(c.batchId ? { batchId: c.batchId } : {}),
         ...(c.blockReason ? { blockReason: c.blockReason } : {}),
+        ...(c.blockDiagnostic ? { blockDiagnostic: c.blockDiagnostic } : {}),
+        ...(c.blockDiagnostics?.length ? { blockDiagnostics: c.blockDiagnostics } : {}),
         ...(c.landedSha ? { landedSha: c.landedSha } : {}),
       })),
       pendingBisects: bisects().length,
     }
   }
 
-  function metrics(slotCaps?: readonly (readonly string[])[]) {
+  function metrics(slotCaps?: readonly (readonly string[])[], context?: QueueMetricsContext) {
     const allCandidates = list()
     const allBatches = batches()
     const records = receipts()
@@ -351,31 +886,160 @@ export function candidates(db: DatabaseSync, repository: string) {
     const avgBatchSize = landedBatches.length
       ? Number((landedBatches.reduce((sum, b) => sum + b.candidateIds.length, 0) / landedBatches.length).toFixed(2))
       : 0
+    const heldBatchIds = context?.heldBatchIds
+    const heldReasonsSet = new Set<string>()
+    let heldBatchesCount = 0
+    for (const b of activeBatches) {
+      if (heldBatchIds?.has(b.id)) {
+        heldBatchesCount++
+        const reason = context?.batchHoldReasons?.get(b.id)
+        if (reason) heldReasonsSet.add(reason)
+      }
+    }
+
+    const heldByGate: Record<string, number> = {}
+    let totalHeldChecks = 0
     const gateStats = Object.fromEntries(
-      gates.map((g) => {
-        const waiting = activeBatches.filter(
+      configuredGates.map((g) => {
+        const waitingBatches = activeBatches.filter(
           (b) =>
             missingFor(b, records).includes(g) &&
             !records.some((r) => r.id === b.id && r.head === b.head && r.gate === g && r.outcome === 'active'),
-        ).length
+        )
+        const heldWaiting = heldBatchIds ? waitingBatches.filter((b) => heldBatchIds.has(b.id)).length : 0
+        const runnableWaiting = waitingBatches.length - heldWaiting
+        if (heldWaiting > 0) {
+          heldByGate[g] = heldWaiting
+          totalHeldChecks += heldWaiting
+        }
         const active = activeBatches.filter((b) =>
           records.some((r) => r.id === b.id && r.head === b.head && r.gate === g && r.outcome === 'active'),
         ).length
         const slots = slotCaps ? slotCaps.filter((caps) => caps.includes(g)).length : undefined
-        return [g, { waiting, active, ...(slots !== undefined ? { slots } : {}) }]
+        return [
+          g,
+          {
+            waiting: runnableWaiting,
+            runnableWaiting,
+            heldWaiting,
+            active,
+            ...(slots !== undefined ? { slots } : {}),
+          },
+        ]
       }),
-    ) as Record<Gate, { waiting: number; active: number; slots?: number }>
+    ) as Record<
+      string,
+      { waiting: number; runnableWaiting: number; heldWaiting: number; active: number; slots?: number }
+    >
 
-    const sortedGates = [...gates].sort((a, b) => gateStats[b].waiting - gateStats[a].waiting)
-    const topGate = sortedGates[0]
+    const sortedRunnableGates = [...configuredGates].sort(
+      (a, b) => gateStats[b].runnableWaiting - gateStats[a].runnableWaiting,
+    )
+    const topRunnableGate = sortedRunnableGates[0]
+    const sortedHeldGates = [...configuredGates].sort((a, b) => gateStats[b].heldWaiting - gateStats[a].heldWaiting)
+    const topHeldGate = sortedHeldGates[0]
     const queuedCount = allCandidates.filter((c) => c.state === 'queued').length
     const blockedCount = allCandidates.filter((c) => c.state === 'blocked').length
-    const bottleneck =
-      gateStats[topGate].waiting > 0
-        ? `${topGate} verification (${gateStats[topGate].waiting} batch(es) waiting)`
-        : queuedCount > 0
-          ? `integration staging (${queuedCount} candidate(s) queued)`
-          : 'builders (merge queue has spare capacity)'
+
+    const blockers: QueueBlocker[] = []
+    const mainBlocked =
+      !context?.contextStale &&
+      (context?.mainState === 'failed' ||
+        context?.mainState === 'cancelled' ||
+        context?.mainState === 'action_required')
+    if (mainBlocked) {
+      const branchLabel = context?.branch ?? 'main'
+      const shaLabel = context?.mainSha ? ' ' + context.mainSha.slice(0, 7) : ''
+      blockers.push({
+        code: 'main_ci_blocked',
+        priority: 1,
+        summary: `main_ci_blocked (${branchLabel}${shaLabel} ${context!.mainState})`,
+      })
+    }
+    const approverMissing = Boolean(
+      context?.trainPolicyEnabled &&
+        (context.missingIndependentApprovers ||
+          context.missingRepairAuditors ||
+          context.noEligibleNonAuthorApprover ||
+          context.noEligibleNonAuthorRepairAuditor),
+    )
+    if (approverMissing) {
+      const detail =
+        context?.missingIndependentApprovers || context?.missingRepairAuditors
+          ? 'no configured independent non-author approver/auditor'
+          : 'no eligible non-author approver/auditor for open repair PR'
+      blockers.push({
+        code: 'missing_independent_approver_or_auditor',
+        priority: 2,
+        summary: `missing_independent_approver_or_auditor (${detail}; approval policy intact)`,
+      })
+    }
+    const trainExecutionOff = Boolean(
+      context?.trainPolicyEnabled && context.trainExecutionEnabled === false,
+    )
+    const writerUnavailable = context?.writerLiveness === 'stale' || context?.writerLiveness === 'stopped'
+    const trainExecutorInactive = Boolean(
+      context?.trainPolicyEnabled && !trainExecutionOff && context.trainExecutorActive === false && !writerUnavailable,
+    )
+    if (trainExecutionOff) {
+      const writerNote = context?.writerLiveness ? `writer ${context.writerLiveness}` : 'writer unknown'
+      blockers.push({
+        code: 'train_execution_disabled',
+        priority: 3,
+        summary: `train_execution_disabled (${writerNote}, trainExecution off)`,
+      })
+    } else if (trainExecutorInactive) {
+      const writerNote = context?.writerLiveness ? `writer ${context.writerLiveness}` : 'writer unknown'
+      blockers.push({
+        code: 'train_execution_disabled',
+        priority: 3,
+        summary: `train_executor_inactive (${writerNote}, train prerequisites unmet)`,
+      })
+    }
+    if (writerUnavailable) {
+      blockers.push({
+        code: 'single_writer_unavailable',
+        priority: 4,
+        summary: `single_writer_unavailable (writer ${context!.writerLiveness})`,
+      })
+    }
+    if (context?.pushQueueBlocked && gateStats[topRunnableGate].runnableWaiting === 0) {
+      blockers.push({
+        code: 'main_ci_concurrency_queue',
+        priority: 5,
+        summary: `main_ci_concurrency_queue (${context.pushQueueReason ?? 'held'})`,
+      })
+    }
+    if (gateStats[topRunnableGate].runnableWaiting > 0) {
+      blockers.push({
+        code: 'runnable_verification',
+        priority: 6,
+        summary: `${topRunnableGate} verification (${gateStats[topRunnableGate].runnableWaiting} runnable batch(es) waiting)`,
+      })
+    }
+    if (queuedCount > 0 && !mainBlocked) {
+      blockers.push({
+        code: 'integration_staging',
+        priority: 7,
+        summary: `integration staging (${queuedCount} candidate(s) queued)`,
+      })
+    }
+    if (totalHeldChecks > 0) {
+      const heldReasonList = [...heldReasonsSet]
+      blockers.push({
+        code: 'held_verification',
+        priority: 8,
+        held: true,
+        summary: `held/non-runnable verification: ${topHeldGate} (${gateStats[topHeldGate].heldWaiting} batch(es)${heldReasonList.length ? ' held by ' + heldReasonList.join(', ') : ''})`,
+      })
+    }
+
+    const primaryRootBlockers = blockers.filter((b) => !b.held && b.priority <= 4)
+    const bottleneck = primaryRootBlockers.length
+      ? primaryRootBlockers.map((b) => b.summary).join('; ')
+      : blockers.length
+        ? blockers[0].summary
+        : 'builders (merge queue has spare capacity)'
 
     return {
       landedCandidates: landedCandidates.length,
@@ -388,6 +1052,16 @@ export function candidates(db: DatabaseSync, repository: string) {
       blockedCandidates: blockedCount,
       pendingBisects: bisects().length,
       gates: gateStats,
+      heldVerifications: {
+        batches: heldBatchesCount,
+        totalChecks: totalHeldChecks,
+        byGate: heldByGate,
+        reasons: [...heldReasonsSet],
+      },
+      blockers,
+      ...(context?.contextSource ? { contextSource: context.contextSource } : {}),
+      ...(context?.contextStale ? { contextStale: true } : {}),
+      ...(context?.contextSyncedAt !== undefined ? { contextSyncedAt: context.contextSyncedAt } : {}),
       bottleneck,
     }
   }
@@ -405,7 +1079,7 @@ export function candidates(db: DatabaseSync, repository: string) {
     claim: Claim,
     source: string,
     base: string,
-    options?: { core?: boolean; repair?: boolean; repairBase?: string },
+    options?: { core?: boolean; repair?: boolean; repairBase?: string; files?: readonly string[] },
   ) {
     return atomic(() => {
       const prior = list().find((c) => c.claim.fence === claim.fence)
@@ -442,6 +1116,7 @@ export function candidates(db: DatabaseSync, repository: string) {
         source,
         base,
         head: source,
+        ...(options?.files?.length ? { files: [...new Set(options.files)] } : {}),
         core: Boolean(repair || options?.core || claim.scope.devices.length > 0),
         ...(repair ? { repair: true, repairBase } : {}),
         state: 'queued',
@@ -455,6 +1130,13 @@ export function candidates(db: DatabaseSync, repository: string) {
         'candidate_submitted',
         { candidateId: c.id, issue: claim.number, base, head: source, core: c.core, repair },
         c.submittedAt,
+      )
+      recordWakeEvent(
+        db,
+        repo,
+        'slot_released',
+        { slot: slotLabel(claim.owner), number: claim.number, reason: 'candidate_submit' },
+        { now: c.submittedAt, emitWake: false },
       )
       pendingWake = true
       return c.id
@@ -488,6 +1170,10 @@ export function candidates(db: DatabaseSync, repository: string) {
         authors: [...new Set(items.map((c) => c.claim.owner))],
         issues: items.map((c) => c.claim.number),
         paths: [...new Set(items.flatMap((c) => c.claim.scope.paths))],
+        ...(() => {
+          const allFiles = [...new Set(items.flatMap((c) => c.files ?? []))]
+          return allFiles.length ? { files: allFiles } : {}
+        })(),
         core: Boolean(input.core || input.repair),
         ...(input.repair ? { repair: true, repairBase: input.repairBase } : {}),
         parent: input.parent,
@@ -530,6 +1216,7 @@ export function candidates(db: DatabaseSync, repository: string) {
     allowed: readonly Gate[],
     batchFilter?: (b: Batch, unclaimed: Gate[]) => boolean,
     gateFilter?: (b: Batch, gate: Gate, unclaimed: Gate[]) => boolean,
+    options?: { targetHead?: string; dispatchedAt?: number },
   ) {
     return atomic(() => {
       const records = receipts()
@@ -541,6 +1228,7 @@ export function candidates(db: DatabaseSync, repository: string) {
           old.outcome !== 'active' ||
           old.expires <= Date.now() ||
           !allowed.includes(old.gate) ||
+          (options?.targetHead && old.head !== options.targetHead) ||
           !activeBatches.some((b) => b.id === old.id && b.head === old.head && !authoredBy(b, agent))
         )
           throw Error('Reconcile the prior assignment.')
@@ -562,7 +1250,13 @@ export function candidates(db: DatabaseSync, repository: string) {
           )
           return { b, index, missing, unclaimed }
         })
-        .filter((x) => !authoredBy(x.b, agent) && x.unclaimed.length > 0 && (!batchFilter || batchFilter(x.b, x.unclaimed)))
+        .filter(
+          (x) =>
+            !authoredBy(x.b, agent) &&
+            x.unclaimed.length > 0 &&
+            (!options?.targetHead || x.b.head === options.targetHead) &&
+            (!batchFilter || batchFilter(x.b, x.unclaimed)),
+        )
         .sort(
           (a, b) =>
             Number(Boolean(b.b.repair)) - Number(Boolean(a.b.repair)) ||
@@ -590,6 +1284,7 @@ export function candidates(db: DatabaseSync, repository: string) {
       if (selected) {
         const { b, gate } = selected
         const claimedAt = Date.now()
+        const dispatchWaitMs = clampDispatchWaitMs(claimedAt, options?.dispatchedAt)
         const item: Receipt = {
           id: b.id,
           head: b.head,
@@ -597,6 +1292,7 @@ export function candidates(db: DatabaseSync, repository: string) {
           request,
           gate,
           fence: randomUUID(),
+          claimedAt,
           expires: claimedAt + 900000,
           outcome: 'active',
         }
@@ -611,6 +1307,7 @@ export function candidates(db: DatabaseSync, repository: string) {
             gate,
             slotLabel: slotLabel(agent),
             waitMs: Math.max(0, claimedAt - b.createdAt),
+            ...(dispatchWaitMs !== undefined ? { dispatchWaitMs } : {}),
           },
           claimedAt,
         )
@@ -627,14 +1324,39 @@ export function candidates(db: DatabaseSync, repository: string) {
     outcome: 'pass' | 'blocked' | 'released',
     count: number,
     evidence: string,
+    meta?: {
+      timings?: Record<string, number>
+      cache?: { status: 'hit' | 'miss' | 'partial' | 'unknown'; isolatedOutput?: boolean }
+      failure?: FailureDiagnostic
+      verifiedConsumers?: readonly string[]
+    },
   ) {
+    const cleanFailure = sanitizeFailureDiagnostic(meta?.failure)
+    if (cleanFailure && outcome !== 'blocked')
+      throw Error('Failure diagnostic is only allowed when verdict is blocked.')
+    const cleanConsumers = meta?.verifiedConsumers?.length
+      ? [...new Set(meta.verifiedConsumers.map((c) => c.trim()).filter(Boolean))].sort((a, b) =>
+          a.toLowerCase().localeCompare(b.toLowerCase()),
+        )
+      : undefined
+    if (cleanConsumers) {
+      if (cleanConsumers.length > 32 || cleanConsumers.some((c) => !consumerVerificationIdRe.test(c)))
+        throw Error('Invalid verifiedConsumers identifier.')
+    }
     return atomic(() => {
       const records = receipts()
       const r = records.find((x) => x.fence === fence && x.agent === agent && x.head === head)
       if (!r) throw Error('Wrong worker or candidate.')
       if (r.outcome !== 'active') {
         if (r.outcome === 'released' && outcome === 'released') return 'released'
-        if (r.outcome === outcome && r.count === count && r.evidence === evidence) return outcome
+        if (
+          r.outcome === outcome &&
+          r.count === count &&
+          r.evidence === evidence &&
+          isDeepStrictEqual(r.failure, cleanFailure) &&
+          isDeepStrictEqual(r.verifiedConsumers, cleanConsumers)
+        )
+          return outcome
         throw Error('Report changed.')
       }
       const b = batches().find((x) => x.id === r.id)
@@ -650,14 +1372,69 @@ export function candidates(db: DatabaseSync, repository: string) {
           (outcome === 'pass' && !count))
       )
         throw Error('Stale or empty result. Stop and release.')
+      if (outcome === 'pass' && b && consumerRules.length) {
+        const required = requiredConsumersFor(effectiveBatchPaths(b), consumerRules, r.gate).consumers
+        if (required.length) {
+          const attested = new Set((cleanConsumers ?? []).map((c) => c.toLowerCase()))
+          const missing = required.filter((c) => !attested.has(c.toLowerCase()))
+          if (missing.length) {
+            throw Error(
+              `Missing required consumer verification(s) for ${r.gate} gate: ${missing.join(', ')}. Run and attest all required downstream consumer checks in verifiedConsumers before reporting pass.`,
+            )
+          }
+        }
+      }
       const reportedAt = Date.now()
-      const updated = { ...r, outcome, count, evidence }
+      const updated: Receipt = {
+        ...r,
+        outcome,
+        count,
+        evidence,
+        ...(cleanConsumers ? { verifiedConsumers: cleanConsumers } : {}),
+        ...(cleanFailure ? { failure: cleanFailure } : {}),
+      }
       db.prepare('UPDATE candidate_checks SET payload=? WHERE repo=? AND request=?').run(
         JSON.stringify(updated),
         repo,
         r.request,
       )
-      const claimedAt = r.expires - 900000
+      const claimedAt = r.claimedAt ?? r.expires - 900000
+      const cleanTimings =
+        meta?.timings && typeof meta.timings === 'object' && !Array.isArray(meta.timings)
+          ? Object.fromEntries(
+              Object.entries(meta.timings)
+                .filter(
+                  ([k, v]) =>
+                    /^[a-z0-9][a-z0-9_.:-]{0,47}$/i.test(k) &&
+                    typeof v === 'number' &&
+                    Number.isFinite(v) &&
+                    v >= 0 &&
+                    v <= 86_400_000,
+                )
+                .slice(0, 16)
+                .map(([k, v]) => [k, Math.round(v)]),
+            )
+          : undefined
+      const hasTimings = Boolean(cleanTimings && Object.keys(cleanTimings).length)
+      const rawCache =
+        meta?.cache && typeof meta.cache === 'object' && !Array.isArray(meta.cache)
+          ? (meta.cache as Record<string, unknown>)
+          : undefined
+      const cacheStatus =
+        rawCache?.status === 'hit' ||
+        rawCache?.status === 'miss' ||
+        rawCache?.status === 'partial' ||
+        rawCache?.status === 'unknown'
+          ? rawCache.status
+          : undefined
+      const cleanCache = cacheStatus
+        ? {
+            status: cacheStatus,
+            ...(typeof rawCache?.isolatedOutput === 'boolean'
+              ? { isolatedOutput: rawCache.isolatedOutput }
+              : {}),
+          }
+        : undefined
       recordEvent(
         db,
         repo,
@@ -670,12 +1447,52 @@ export function candidates(db: DatabaseSync, repository: string) {
           verdict: outcome,
           count,
           durationMs: Math.max(0, reportedAt - claimedAt),
+          ...(hasTimings ? { timings: cleanTimings } : {}),
+          ...(cleanCache ? { cache: cleanCache } : {}),
+          ...(cleanFailure ? { failureClass: cleanFailure.class } : {}),
         },
         reportedAt,
       )
+      recordWakeEvent(
+        db,
+        repo,
+        'slot_released',
+        { slot: slotLabel(agent), gate: r.gate, verdict: outcome, reason: 'candidate_report' },
+        { now: reportedAt, emitWake: false },
+      )
       pendingWake = true
-      if (b && outcome === 'blocked' && !b.blockReason) {
-        saveBatch({ ...b, blockReason: `${r.gate}: ${evidence}` })
+      if (b && outcome === 'blocked') {
+        const nextReason = b.blockReason ?? `${r.gate}: ${evidence}`
+        const nextDiag: BlockDiagnostic | undefined = cleanFailure
+          ? {
+              gate: r.gate,
+              slot: slotLabel(agent),
+              batchHead: b.head,
+              parentSha: b.parent,
+              failure: cleanFailure,
+            }
+          : undefined
+        const existingDiags = b.blockDiagnostics ?? (b.blockDiagnostic ? [b.blockDiagnostic] : [])
+        const mergedDiags = nextDiag
+          ? [
+              ...existingDiags.filter((d) => !(d.gate === nextDiag.gate && d.slot === nextDiag.slot)),
+              nextDiag,
+            ]
+          : existingDiags
+        // Fail closed toward pausing auto-rework: upgrade primary blockDiagnostic when a non-defect
+        // diagnostic arrives on a batch that previously had no diagnostic or only a 'defect' diagnostic.
+        const primaryDiag =
+          nextDiag && (!b.blockDiagnostic || (nextDiag.failure.class !== 'defect' && b.blockDiagnostic.failure.class === 'defect'))
+            ? nextDiag
+            : b.blockDiagnostic
+        if (!b.blockReason || nextDiag) {
+          saveBatch({
+            ...b,
+            blockReason: nextReason,
+            ...(primaryDiag ? { blockDiagnostic: primaryDiag } : {}),
+            ...(mergedDiags.length ? { blockDiagnostics: mergedDiags } : {}),
+          })
+        }
       } else if (b && outcome === 'pass' && b.candidateIds.length === 1) {
         const nextRecords = records.map((x) => (x.request === r.request ? updated : x))
         if (!missingFor(b, nextRecords).length) {
@@ -684,6 +1501,42 @@ export function candidates(db: DatabaseSync, repository: string) {
         }
       }
       return outcome
+    })
+  }
+
+  function renew(agent: string, fence: string, head: string, progress?: ProgressInput) {
+    return atomic(() => {
+      const records = receipts()
+      const r = records.find((x) => x.fence === fence && x.agent === agent && x.head === head)
+      if (!r) throw Error('Wrong worker or candidate.')
+      const now = Date.now()
+      if (r.outcome !== 'active' || r.expires <= now)
+        throw Error('Stale or expired candidate check. Stop and release.')
+      const b = batches().find((x) => x.id === r.id)
+      if (!b || b.state !== 'checking' || b.head !== head || Boolean(b.blockReason))
+        throw Error('Batch changed or blocked. Stop and release.')
+      const nextProgress = mergeLeaseProgress(r.progress, progress, now)
+      const updated: Receipt = {
+        ...r,
+        claimedAt: r.claimedAt ?? r.expires - 900000,
+        fence: randomUUID(),
+        expires: now + 900000,
+        progress: nextProgress,
+      }
+      db.prepare('UPDATE candidate_checks SET payload=? WHERE repo=? AND request=?').run(
+        JSON.stringify(updated),
+        repo,
+        r.request,
+      )
+      return {
+        renewed: true as const,
+        batchId: updated.id,
+        head: updated.head,
+        gate: updated.gate,
+        fence: updated.fence,
+        expires: updated.expires,
+        progress: updated.progress,
+      }
     })
   }
 
@@ -704,13 +1557,23 @@ export function candidates(db: DatabaseSync, repository: string) {
       saveBatch({ ...b, state: 'bisected' })
 
       const failedGate = b.blockReason.split(':', 1)[0].trim()
-      const sanitizedGate = (gates as readonly string[]).includes(failedGate) ? failedGate : 'unknown'
+      const sanitizedGate = configuredGates.includes(failedGate) ? failedGate : 'unknown'
       const allCandidates = new Map(list().map((c) => [c.id, c]))
       if (b.candidateIds.length === 1) {
         const c = allCandidates.get(b.candidateIds[0])!
-        const interaction = Boolean(c.passedAloneOn && c.passedAloneOn !== b.parent)
+        const nonDefectEnv =
+          b.blockDiagnostic?.failure.class === 'environment' ||
+          Boolean(b.blockDiagnostics?.some((d) => d.failure.class === 'environment'))
+        const interaction = Boolean(!nonDefectEnv && c.passedAloneOn && c.passedAloneOn !== b.parent)
         const reason = interaction ? `interaction_conflict: ${b.blockReason}` : b.blockReason
-        saveCandidate({ ...c, state: 'blocked', blockReason: reason, batchId: undefined })
+        saveCandidate({
+          ...c,
+          state: 'blocked',
+          blockReason: reason,
+          ...(b.blockDiagnostic ? { blockDiagnostic: b.blockDiagnostic } : {}),
+          ...(b.blockDiagnostics?.length ? { blockDiagnostics: b.blockDiagnostics } : {}),
+          batchId: undefined,
+        })
         recordEvent(db, repo, 'batch_bisected', {
           batchId: b.id,
           issues: b.issues,
@@ -718,9 +1581,18 @@ export function candidates(db: DatabaseSync, repository: string) {
           action: 'isolated',
           gate: sanitizedGate,
           interaction,
+          ...(b.blockDiagnostic ? { failureClass: b.blockDiagnostic.failure.class } : {}),
         })
         pendingWake = true
-        return { action: 'isolated' as const, candidateId: c.id, issue: c.claim.number, reason, pruned }
+        return {
+          action: 'isolated' as const,
+          candidateId: c.id,
+          issue: c.claim.number,
+          reason,
+          ...(b.blockDiagnostic ? { blockDiagnostic: b.blockDiagnostic } : {}),
+          ...(b.blockDiagnostics?.length ? { blockDiagnostics: b.blockDiagnostics } : {}),
+          pruned,
+        }
       }
 
       const mid = Math.floor(b.candidateIds.length / 2)
@@ -731,7 +1603,7 @@ export function candidates(db: DatabaseSync, repository: string) {
         if (c && c.state === 'batched') saveCandidate({ ...c, state: 'queued', batchId: undefined })
       }
       for (const groupIds of [left, right]) {
-        const group: BisectGroup = { id: randomUUID(), parentBatchId: b.id, candidateIds: groupIds }
+        const group: BisectGroup = { id: randomUUID(), parentBatchId: b.id, parent: b.parent, candidateIds: groupIds }
         db.prepare('INSERT INTO candidate_bisects VALUES(?,?,?)').run(repo, group.id, JSON.stringify(group))
       }
       recordEvent(db, repo, 'batch_bisected', {
@@ -868,6 +1740,13 @@ export function candidates(db: DatabaseSync, repository: string) {
           { batchId: r.id, head: r.head, gate: r.gate, slotLabel: slotLabel(r.agent), reason },
           now,
         )
+        recordWakeEvent(
+          db,
+          repo,
+          'slot_released',
+          { slot: slotLabel(r.agent), gate: r.gate, reason: 'check_auto_reaped' },
+          { now, emitWake: false },
+        )
         pendingWake = true
         reaped.push({ batchId: r.id, head: r.head, gate: r.gate, agent: slotLabel(r.agent), reason })
       }
@@ -907,16 +1786,26 @@ export function candidates(db: DatabaseSync, repository: string) {
       for (const c of allCandidates) {
         if (c.state !== 'blocked' || c.repair) continue
         if (c.blockReason === 'main_already_passed' || c.blockReason === 'repair_base_moved') continue
-        if (activeIssues.has(c.claim.number)) continue
+        // Never auto-rework environmental, upstream/pre-existing, or undetermined blocks:
+        // preserve diagnostics for diagnosis instead of mutating unrelated candidate files.
         const candidateBatchIds = new Set(
           allBatches.filter((b) => b.candidateIds.includes(c.id)).map((b) => b.id),
         )
+        const hasNonDefectReceipt = allReceipts.some(
+          (r) =>
+            r.outcome === 'blocked' &&
+            candidateBatchIds.has(r.id) &&
+            r.failure &&
+            r.failure.class !== 'defect',
+        )
+        if (hasNonDefectBlockDiagnostic(c) || hasNonDefectReceipt) continue
+        if (activeIssues.has(c.claim.number)) continue
         if (allReceipts.some((r) => r.outcome === 'active' && candidateBatchIds.has(r.id))) continue
         const prior = reworkInfo(c.claim.number)
         const priorAttempts = prior?.attempts ?? 0
         if (priorAttempts >= maxAttempts) continue
         const attempt = priorAttempts + 1
-        const category = categorizeBlockReason(c.blockReason)
+        const category = categorizeBlockReason(c.blockReason, configuredGates, c.blockDiagnostic?.failure.class)
         for (const g of bisects()) {
           if (!g.candidateIds.includes(c.id)) continue
           const remaining = g.candidateIds.filter((cid) => cid !== c.id)
@@ -1007,6 +1896,13 @@ export function candidates(db: DatabaseSync, repository: string) {
           },
           landedAt,
         )
+        recordWakeEvent(
+          db,
+          repo,
+          'batch_landed',
+          { head: b.head.slice(0, 12), size: b.candidateIds.length, repair: Boolean(b.repair) },
+          { now: landedAt, emitWake: false },
+        )
         pendingWake = true
       }
       return b
@@ -1054,7 +1950,7 @@ export function candidates(db: DatabaseSync, repository: string) {
   }
 
   function telemetry(options?: { sinceHours?: number; limit?: number; now?: number }) {
-    return summarizeTelemetry(db, repo, options)
+    return summarizeTelemetry(db, repo, { ...options, gates: configuredGates })
   }
 
   function inspectRequest(agent: string, request: string) {
@@ -1065,7 +1961,13 @@ export function candidates(db: DatabaseSync, repository: string) {
     const check = records.find((r) => r.request === request)
     if (check) {
       if (check.agent !== agent) {
-        return { status: 'slot_mismatch' as const, repo, requestId: request, hasOtherActive }
+        return {
+          status: 'slot_mismatch' as const,
+          repo,
+          requestId: request,
+          hasOtherActive,
+          ownerTerminal: check.outcome !== 'active',
+        }
       }
       const b = batches().find((x) => x.id === check.id)
       if (check.outcome !== 'active') {
@@ -1131,7 +2033,13 @@ export function candidates(db: DatabaseSync, repository: string) {
     if (resRow) {
       const claim = JSON.parse(String(resRow.payload)) as Claim
       if (claim.owner !== agent) {
-        return { status: 'slot_mismatch' as const, repo, requestId: request, hasOtherActive }
+        return {
+          status: 'slot_mismatch' as const,
+          repo,
+          requestId: request,
+          hasOtherActive,
+          ownerTerminal: Boolean(Number(resRow.released)),
+        }
       }
       const hasOther =
         records.some((r) => r.agent === agent && r.outcome === 'active') ||
@@ -1140,6 +2048,17 @@ export function candidates(db: DatabaseSync, repository: string) {
         (c) => c.claim.owner === agent && (c.requestId === request || c.claim.fence === claim.fence),
       )
       if (Number(resRow.released)) {
+        let prReport: { number?: number; head?: string; base?: string } | null = null
+        try {
+          const row = db
+            .prepare(
+              "SELECT payload FROM reports WHERE repo=? AND json_extract(payload,'$.requestId')=? AND json_extract(payload,'$.agent')=? ORDER BY rowid DESC LIMIT 1",
+            )
+            .get(repo, request, agent)
+          if (row?.payload) prReport = JSON.parse(String(row.payload))
+        } catch {
+          // reports table may not exist in candidate-only test databases.
+        }
         return {
           status: 'completed' as const,
           kind: 'issue' as const,
@@ -1147,8 +2066,15 @@ export function candidates(db: DatabaseSync, repository: string) {
           requestId: request,
           number: claim.number,
           revision: claim.revision,
-          outcome: submitted ? ('submitted' as const) : ('released' as const),
+          outcome: submitted ? ('submitted' as const) : prReport ? ('submitted_pr' as const) : ('released' as const),
           ...(submitted ? { candidateId: submitted.id, candidateState: submitted.state, head: submitted.source } : {}),
+          ...(prReport && typeof prReport.number === 'number'
+            ? {
+                pull: prReport.number,
+                ...(typeof prReport.head === 'string' ? { head: prReport.head } : {}),
+                ...(typeof prReport.base === 'string' ? { base: prReport.base } : {}),
+              }
+            : {}),
           hasOtherActive: hasOther,
         }
       }
@@ -1186,9 +2112,14 @@ export function candidates(db: DatabaseSync, repository: string) {
 
   return {
     repo,
+    gates: configuredGates,
+    consumerRules,
     list,
     receipts,
     recordAcceptance,
+    recordOriginalShaFailure,
+    recordDescendantAcceptance,
+    recordDescendantReverification,
     batches,
     bisects,
     missingFor: (b: Batch) => missingFor(b, receipts()),
@@ -1201,6 +2132,7 @@ export function candidates(db: DatabaseSync, repository: string) {
     submit,
     stageBatch,
     take,
+    renew,
     report,
     recover,
     bisect,
@@ -1233,6 +2165,9 @@ export async function takeWork(options: {
   batchFilter?: (b: Batch, unclaimed: Gate[]) => boolean
   gateFilter?: (b: Batch, gate: Gate, unclaimed: Gate[]) => boolean
   requestedGates?: readonly Gate[]
+  mode?: 'auto' | 'build_only'
+  targetHead?: string
+  dispatchedAt?: number
 }) {
   const {
     queue,
@@ -1247,28 +2182,56 @@ export async function takeWork(options: {
     batchFilter,
     gateFilter,
     requestedGates,
+    mode = 'auto',
+    targetHead,
+    dispatchedAt,
   } = options
+  if (mode === 'build_only' && (requestedGates?.length || targetHead))
+    throw Error('mode="build_only" cannot be combined with gates or head verification filters.')
   const gatesAllowed = allowed.filter(
     (g): g is Gate => g !== 'build' && (!requestedGates?.length || requestedGates.includes(g)),
   )
 
-  // If this requestId already reserved an issue, resume that build path directly.
-  if (allowed.includes('build') && hasActiveReservation()) {
+  const checkBuildConflicts = () => {
+    const existingReceipts = queue.receipts()
+    if (existingReceipts.some((r) => r.request === requestId)) throw Error('Reconcile the prior assignment.')
+    if (existingReceipts.some((r) => r.agent === agent && r.outcome === 'active'))
+      throw Error('Finish active work first.')
+  }
+
+  // If this requestId already reserved an issue, resume that build path directly (unless caller pinned a verification head).
+  if (allowed.includes('build') && hasActiveReservation() && !targetHead) {
+    checkBuildConflicts()
     await registerRole('implement')
     return takeBuild()
   }
 
   // Priority 1: Finish-first verification (repair batches first, then batches closest to landing).
-  if (gatesAllowed.length) {
-    await registerRole('verify')
-    const check = takeCandidate(queue, agent, requestId, gatesAllowed, batchFilter, gateFilter)
-    if (check.next === 'verify') return check
-    if ('reason' in check && check.reason === capacityFull) return check
+  // Skipped only when the orchestrator explicitly requests mode="build_only".
+  if (mode !== 'build_only') {
+    if (gatesAllowed.length) {
+      await registerRole('verify')
+      const check = takeCandidate(queue, agent, requestId, gatesAllowed, batchFilter, gateFilter, {
+        targetHead,
+        dispatchedAt,
+      })
+      if (check.next === 'verify') return check
+      if ('reason' in check && check.reason === capacityFull) return check
+      // When a specific batch head SHA was requested for verification, never silently fall through to a build.
+      if (targetHead) return check
+    } else if (targetHead) {
+      return {
+        next: 'wait' as const,
+        reason: `No matching verification capability for ${targetHead.slice(0, 7)}.`,
+      }
+    }
   }
 
   // Priority 2: Build an independent ready issue unless merge queue WIP backpressure is reached.
   // Even when saturated, allow claiming a scoped repair issue if main is failing so self-healing never deadlocks.
   if (allowed.includes('build')) {
+    // Enforce single-active-work-per-slot and requestId uniqueness across candidate_checks before mutating role or claiming.
+    checkBuildConflicts()
     const pending = queue.pendingCount()
     if (pending >= maxPending) {
       const saturatedReason = `Merge queue saturated (${pending}/${maxPending} pending). Add verification compute or wait for landings.`
@@ -1286,7 +2249,13 @@ export async function takeWork(options: {
     return takeBuild()
   }
 
-  return { next: 'wait' as const, reason: 'No verification check matches this worker.' }
+  return {
+    next: 'wait' as const,
+    reason:
+      mode === 'build_only'
+        ? 'Slot does not have build capability.'
+        : 'No verification check matches this worker.',
+  }
 }
 
 export function takeCandidate(
@@ -1296,6 +2265,7 @@ export function takeCandidate(
   allowed: readonly ('build' | Gate)[],
   batchFilter?: (b: Batch, unclaimed: Gate[]) => boolean,
   gateFilter?: (b: Batch, gate: Gate, unclaimed: Gate[]) => boolean,
+  options?: { targetHead?: string; dispatchedAt?: number },
 ) {
   try {
     const check = queue.take(
@@ -1304,9 +2274,20 @@ export function takeCandidate(
       allowed.filter((g): g is Gate => g !== 'build'),
       batchFilter,
       gateFilter,
+      options,
     )
-    if (!check) return { next: 'wait' as const }
+    if (!check) {
+      return {
+        next: 'wait' as const,
+        ...(options?.targetHead
+          ? { reason: `No unclaimed verification gate for ${options.targetHead.slice(0, 7)}.` }
+          : {}),
+      }
+    }
     const batch = queue.batches().find((b) => b.id === check.id)
+    const consumerReq = batch
+      ? requiredConsumersFor(batch.files?.length ? batch.files : batch.paths, queue.consumerRules, check.gate)
+      : null
     return {
       next: 'verify' as const,
       repo: queue.repo,
@@ -1326,6 +2307,12 @@ export function takeCandidate(
               ref: 'refs/heads/bakery/check/' + batch.head,
               scope: { paths: batch.paths, devices: [] as string[], dependsOn: [] as number[] },
               commits: batch.commits,
+              ...(consumerReq?.consumers.length
+                ? {
+                    requiredConsumers: consumerReq.consumers,
+                    consumerVerificationRules: consumerReq.requirements,
+                  }
+                : {}),
             },
           }
         : {}),

@@ -43,16 +43,17 @@ test('Windows device login respects backoff, keeps tokens in the vault and rejec
   assert.deepEqual(await send({ action: 'status' }), { configured: true })
 })
 
-test('the native stage removal is confined to BakeNative issue stages',async()=>{
+test('stage removal allows any valid repository issue path while blocking non-stage labels and path traversal',async()=>{
   const vault={getPassword:async()=>JSON.stringify({id:'42',login:'worker',token:'fixture'})}
   const calls=[]
   const send=windowsSession('client',vault,async(url,options)=>{
     calls.push([url,options.method])
     return Response.json([])
   })
-  const path='repos/gronxb/bake-native/issues/17/labels'
+  const path='repos/acme/widget/issues/17/labels'
   const update={path,account:'42',removeStage:'bakery:running'}
-  await assert.rejects(send({...update,path:path.replace('bake-native','other')}),/Invalid Bakery stage/)
+  await assert.rejects(send({...update,path:'repos/acme/../other/issues/17/labels'}),/Invalid Bakery stage/)
+  await assert.rejects(send({...update,path:'repos/acme/widget/pulls/17/labels'}),/Invalid Bakery stage/)
   await assert.rejects(send({...update,removeStage:'area:docs'}),/Invalid Bakery stage/)
   await send(update)
   assert.deepEqual(calls,[['https://api.github.com/'+path+'/bakery%3Arunning','DELETE']])

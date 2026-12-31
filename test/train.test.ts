@@ -1,8 +1,45 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { trainAction, trainSignal } from '../bakeNative.ts'
+import {
+  trainAction,
+  trainSignal,
+  type DeferredCheckPolicy,
+  type DeviceRule,
+  type RepoPolicy,
+} from '../repoPolicy.ts'
 import { planTrains, type Approval } from '../train.ts'
 import type { PullSummary } from '../delivery.ts'
+
+const testRepo = 'acme/widget'
+const testDeferredPolicy: DeferredCheckPolicy = {
+  checkName: 'CI gate',
+  appSlug: 'github-actions',
+  fastPattern:
+    '^CI gate: fast checks only, the train runs the rest\\. The fast checks passed\\. Did not run: catalog-bundles, android, web-and-docs, unit-tests\\.$',
+  fullPattern: '^CI gate: every Linux job passed, only a train merges\\.$',
+  trainBranchPrefix: 'train/',
+  trainStatusContext: 'merge-keeper/train',
+}
+const testDeviceRules: DeviceRule[] = [
+  { name: 'android', pattern: '(^|/)android/|\\.(kt|kts|java)$' },
+  { name: 'apple', pattern: '(^|/)(uikit|ios|macos)/|\\.(swift|m|mm)$' },
+  { name: 'shared', pattern: '(^|/)(rust|jsi|runtime)/|\\.(rs|c|cc|cpp|cxx|h|hpp)$', shared: true },
+]
+const testRequiredWorkflows = ['.github/workflows/ci.yml', '.github/workflows/macos.yml']
+const testRepoPolicy: RepoPolicy = {
+  repo: testRepo,
+  branch: 'main',
+  trainPolicy: true,
+  requiredMainWorkflows: testRequiredWorkflows,
+  requiredPrChecks: [
+    'Scaffold smoke',
+    'Fail-closed, Conformance Manifest & Oracles',
+    'CI gate',
+    'Support list is up to date',
+  ],
+  deferredCheckPolicy: testDeferredPolicy,
+  deviceRules: testDeviceRules,
+}
 
 const fast = { name: 'rules', conclusion: 'SUCCESS' }
 const gate = { databaseId: 1, name: 'CI gate', conclusion: 'FAILURE', checkSuite: {app:{slug:'github-actions'}},
@@ -10,24 +47,24 @@ const gate = { databaseId: 1, name: 'CI gate', conclusion: 'FAILURE', checkSuite
 const base = {branch:'main', sha:'base', state:'passed'}
 function pull(number: number, file = number + '.ts'): PullSummary {
   return {number, files:[file], head:'h'+number, base:'base', target:'main', source:'s'+number, author:'author',
-    labels:['queue: approved'], mergeable:'MERGEABLE', review:'UNKNOWN', issues:[], draft:true, title:'work',
-    url:'', ci:'FAILURE', failedChecks:['CI gate'], train:trainSignal([fast,gate],true,'feature') }
+    labels:['queue: approved'], mergeable:'MERGEABLE', review:'UNKNOWN', issues:[], draft:false, title:'work',
+    url:'', ci:'FAILURE', failedChecks:['CI gate'], train:trainSignal([fast,gate],true,'feature',testDeferredPolicy) }
 }
 function approve(p: PullSummary, at = p.number): Approval {
   return {number:p.number,head:p.head,at,actor:'peer',authorized:true,action:'approve'}
 }
 function plan(rows: PullSummary[], events=rows.map(p=>approve(p)), state=base.state) {
-  return planTrains(rows,{...base,state},events).trains.map(t=>t.map(r=>r.number))
+  return planTrains(rows,{...base,state},events,[],{deviceRules:testDeviceRules}).trains.map(t=>t.map(r=>r.number))
 }
 
 test('only a positive train annotation explains a red gate, without masking other jobs or past train failures', () => {
-  const signal = (...extra) => trainSignal([fast,gate,...extra],true,'feature')
+  const signal = (...extra) => trainSignal([fast,gate,...extra],true,'feature',testDeferredPolicy)
   assert.equal(signal().fast,'passed')
   assert.equal(signal({name:'test',conclusion:null}).fast,'running')
   assert.equal(signal({name:'test',conclusion:'FAILURE'}).fast,'failed')
-  assert.equal(trainSignal([fast,gate],false,'feature').fast,'unknown')
-  assert.notEqual(trainSignal([fast,gate],true,'train/5').fast,'passed')
-  assert.notEqual(trainSignal([fast,{...gate,annotations:null}],true,'x').fast,'passed')
+  assert.equal(trainSignal([fast,gate],false,'feature',testDeferredPolicy).fast,'unknown')
+  assert.notEqual(trainSignal([fast,gate],true,'train/5',testDeferredPolicy).fast,'passed')
+  assert.notEqual(trainSignal([fast,{...gate,annotations:null}],true,'x',testDeferredPolicy).fast,'passed')
   const train=signal({context:'merge-keeper/train',state:'FAILURE',description:'failed alone in train #12'})
   assert.equal(trainAction(train,[], 'MERGEABLE','UNKNOWN'),'Verify full CI after train failure')
   assert.deepEqual(plan([{...pull(1),train}]),[])
@@ -46,12 +83,18 @@ test('authority is bound to independent identity, exact head and unambiguous lat
 
 test('stack blockers precede approval order, waiting and repair cannot leak into a normal train', () => {
   const parent=pull(5), child={...pull(4),target:parent.source,base:parent.head}
-  const waiting=pull(2), repair=pull(3)
+  const waiting=pull(2), repair={...pull(3),train:{...pull(3).train!,scope:'full' as const}}
   waiting.labels.push('queue: waiting')
   repair.labels.push('queue: repair')
   const rows=[child,pull(1),parent,waiting,repair]
   assert.deepEqual(plan(rows),[[5,1,4]])
   assert.deepEqual(plan(rows,undefined,'failed'),[[3]])
+  // Draft PRs and fast-only repair PRs are excluded before planning.
+  assert.deepEqual(plan([{...pull(1),draft:true}]),[])
+  const fastOnlyRepair={...pull(6),labels:['queue: approved','queue: repair']}
+  const fastOnlyPlanned=planTrains([fastOnlyRepair],{...base,state:'failed'},[approve(fastOnlyRepair)])
+  assert.deepEqual(fastOnlyPlanned.trains,[])
+  assert.deepEqual(fastOnlyPlanned.out,[{number:6,reason:'repair_full_ci_required'}])
   assert.deepEqual(plan(rows,undefined,'unknown'),[])
   assert.deepEqual(plan([child]),[])
   assert.deepEqual(plan([parent,pull(1)],[approve(parent,1),approve(pull(1),2)]),[[5,1]])
@@ -90,11 +133,11 @@ test('a deferred annotation cannot conceal a failing, missing or pending REST ch
     contexts:{nodes:[fast,gate],pageInfo:{hasPreviousPage:false}}}}}]}}})
   for(const result of ['failure',null,'missing','success']){
     const get=async(path:string)=>{
-      if(path.endsWith('bake-native'))return {default_branch:'main'}
+      if(path.endsWith(testRepo))return {default_branch:'main'}
       if(path.includes('/branches/'))return {commit:{sha:'base'}}
       if(path.includes('/actions/runs?'))return {
         total_count:2,
-        workflow_runs:['.github/workflows/parity.yml','.github/workflows/macos.yml'].map((wf,idx)=>({
+        workflow_runs:testRequiredWorkflows.map((wf,idx)=>({
           id:idx+1,path:wf,event:'push',head_branch:'main',head_sha:'base',status:'completed',conclusion:'success',html_url:'',
         })),
       }
@@ -107,7 +150,7 @@ test('a deferred annotation cannot conceal a failing, missing or pending REST ch
       }
       return {state:'open',head:{sha:'h',ref:'work'},base:{sha:'base',ref:'main'},mergeable:true,labels:[],user:{login:'a'}}
     }
-    const r=await inspect(get,'gronxb/bake-native',1,query)
+    const r=await inspect(get,testRepo,1,query,{policy:testRepoPolicy})
     assert.equal(r.next,result==='success'?'request_independent_queue_approval':'check_ci_evidence')
   }
 })
@@ -205,14 +248,14 @@ test('board, gate, claim_pull and finish_pull share live target branch tip acros
 
   // 1. Old PR (#617 scenario): REST pr.base.sha is 231 commits behind live main tip.
   //    openPulls and gate both report target.sha === live mainTip and stale === false, while preserving prBaseSha.
-  const pulled = await openPulls(assert.fail, 'gronxb/bake-native', async () => ({
+  const pulled = await openPulls(assert.fail, testRepo, async () => ({
     pullRequests: {
       pageInfo: { hasNextPage: false, endCursor: null },
       nodes: [
         {
           number: 617,
           title: 'old PR',
-          url: 'https://github.com/gronxb/bake-native/pull/617',
+          url: 'https://github.com/acme/widget/pull/617',
           author: { login: 'author' },
           isDraft: false,
           headRefOid: headSha,
@@ -255,13 +298,13 @@ test('board, gate, claim_pull and finish_pull share live target branch tip acros
   let mutateDuringCheck: null | (() => void) = null
 
   const get = async (path: string) => {
-    if (path.endsWith('gronxb/bake-native')) return { default_branch: 'main' }
+    if (path.endsWith(testRepo)) return { default_branch: 'main' }
     if (path.includes('/branches/main')) return { commit: { sha: liveMainTip } }
     if (path.includes('/branches/feature')) return { commit: { sha: liveFeatureTip } }
     if (path.includes('/actions/runs?'))
       return {
         total_count: 2,
-        workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+        workflow_runs: testRequiredWorkflows.map((wf, idx) => ({
           id: idx + 1,
           path: wf,
           event: 'push',
@@ -303,7 +346,7 @@ test('board, gate, claim_pull and finish_pull share live target branch tip acros
     }
   }
 
-  const g = await inspect(get, 'gronxb/bake-native', 617)
+  const g = await inspect(get, testRepo, 617, undefined, { policy: testRepoPolicy })
   assert.equal(g.stale, false)
   assert.equal(g.target.sha, mainTip)
   assert.equal(g.target.prBaseSha, stalePrBase)
@@ -311,7 +354,7 @@ test('board, gate, claim_pull and finish_pull share live target branch tip acros
 
   // 2. Claim & finish using the shared live target tip succeed on the old PR, and reject retarget/force-push/tip move.
   const db = new DatabaseSync(':memory:')
-  const ledger = inspections(db, 'gronxb/bake-native')
+  const ledger = inspections(db, testRepo)
   const claimed = ledger.claim(
     { number: 617, head: headSha, base: mainTip, owner: 'reviewer-1', requestId: '11111111-1111-4111-8111-111111111111' },
     { number: 617, head: headSha, base: mainTip, target: 'main' },
@@ -357,7 +400,7 @@ test('board, gate, claim_pull and finish_pull share live target branch tip acros
   mutateDuringCheck = () => {
     liveHead = '9999999999000000000000000000000000000000'
   }
-  const afterForcePush = await inspect(get, 'gronxb/bake-native', 617)
+  const afterForcePush = await inspect(get, testRepo, 617, undefined, { policy: testRepoPolicy })
   assert.equal(afterForcePush.stale, true)
   assert.equal(afterForcePush.next, 'refresh')
   liveHead = headSha
@@ -366,7 +409,7 @@ test('board, gate, claim_pull and finish_pull share live target branch tip acros
   mutateDuringCheck = () => {
     liveTargetRef = 'feature'
   }
-  const afterRetarget = await inspect(get, 'gronxb/bake-native', 617)
+  const afterRetarget = await inspect(get, testRepo, 617, undefined, { policy: testRepoPolicy })
   assert.equal(afterRetarget.stale, true)
   assert.equal(afterRetarget.next, 'refresh')
 
@@ -375,7 +418,7 @@ test('board, gate, claim_pull and finish_pull share live target branch tip acros
   mutateDuringCheck = () => {
     liveFeatureTip = 'fe11111111000000000000000000000000000000'
   }
-  const stackedMoved = await inspect(get, 'gronxb/bake-native', 617)
+  const stackedMoved = await inspect(get, testRepo, 617, undefined, { policy: testRepoPolicy })
   assert.equal(stackedMoved.stale, true)
   assert.equal(stackedMoved.next, 'refresh')
 })
@@ -417,7 +460,7 @@ test('multi-run policy CI gate on the same head classifies checks passed without
   }))
 
   // PR #1653 scenario: 2 verified policy CI gate runs (fast + full) and 16 passing jobs on the same head.
-  const sig = trainSignal([...fullJobs, fastGate, fullGate], true, 'fix/1652-gpui-flex')
+  const sig = trainSignal([...fullJobs, fastGate, fullGate], true, 'fix/1652-gpui-flex', testDeferredPolicy)
   assert.equal(sig.fast, 'passed')
   assert.equal(sig.deferred, true)
   assert.equal(sig.scope, 'full')
@@ -426,9 +469,9 @@ test('multi-run policy CI gate on the same head classifies checks passed without
 
   // Fail closed when a 2nd CI gate lacks a valid policy annotation or comes from another app.
   const unannotatedGate = { ...fullGate, databaseId: 103, annotations: { nodes: [{ message: 'Unexpected failure' }] } }
-  assert.equal(trainSignal([...fullJobs, fastGate, unannotatedGate], true, 'fix/1652').fast, 'failed')
-  assert.equal(trainSignal([...fullJobs, fastGate, fullGate, { name: 'unit-8', conclusion: 'CANCELLED' }], true, 'fix/1652').fast, 'failed')
-  assert.equal(trainSignal([...fullJobs, fastGate, fullGate, { name: 'unit-8', conclusion: null }], true, 'fix/1652').fast, 'running')
+  assert.equal(trainSignal([...fullJobs, fastGate, unannotatedGate], true, 'fix/1652', testDeferredPolicy).fast, 'failed')
+  assert.equal(trainSignal([...fullJobs, fastGate, fullGate, { name: 'unit-8', conclusion: 'CANCELLED' }], true, 'fix/1652', testDeferredPolicy).fast, 'failed')
+  assert.equal(trainSignal([...fullJobs, fastGate, fullGate, { name: 'unit-8', conclusion: null }], true, 'fix/1652', testDeferredPolicy).fast, 'running')
 
   // Full gate() check with repair PR #1653 on red main AND on green main.
   const runGate = async (opts: {
@@ -468,12 +511,12 @@ test('multi-run policy CI gate on the same head classifies checks passed without
       },
     })
     const get = async (path: string) => {
-      if (path.endsWith('bake-native')) return { default_branch: 'main' }
+      if (path.endsWith(testRepo)) return { default_branch: 'main' }
       if (path.includes('/branches/main')) return { commit: { sha: 'aa61ba799' } }
       if (path.includes('/actions/runs?')) {
         return {
           total_count: 2,
-          workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+          workflow_runs: testRequiredWorkflows.map((wf, idx) => ({
             id: idx + 1,
             path: wf,
             event: 'push',
@@ -530,7 +573,7 @@ test('multi-run policy CI gate on the same head classifies checks passed without
         user: { login: 'author' },
       }
     }
-    return inspect(get, 'gronxb/bake-native', 1653, query)
+    return inspect(get, testRepo, 1653, query, { policy: testRepoPolicy })
   }
 
   // On failing main: checks classified as awaiting integration policy, repair is audit-only, never auto-approves, keeps restore_main_ci.
@@ -598,12 +641,12 @@ test('multi-run policy CI gate on the same head classifies checks passed without
       },
     })
     const get = async (path: string) => {
-      if (path.endsWith('bake-native')) return { default_branch: 'main' }
+      if (path.endsWith(testRepo)) return { default_branch: 'main' }
       if (path.includes('/branches/main')) return { commit: { sha: 'aa61ba799' } }
       if (path.includes('/actions/runs?')) {
         return {
           total_count: 2,
-          workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+          workflow_runs: testRequiredWorkflows.map((wf, idx) => ({
             id: idx + 1,
             path: wf,
             event: 'push',
@@ -643,7 +686,7 @@ test('multi-run policy CI gate on the same head classifies checks passed without
         user: { login: 'author' },
       }
     }
-    return inspect(get, 'gronxb/bake-native', 1653, query)
+    return inspect(get, testRepo, 1653, query, { policy: testRepoPolicy })
   }
 
   const verifiedDedup = await runDeduplicatedGate({
@@ -680,13 +723,15 @@ test('multi-run policy CI gate on the same head classifies checks passed without
       return {
         total_count: 2,
         workflow_runs: [
-          { id: 10, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: '4878fd85', status: 'in_progress', conclusion: null, html_url: '' },
+          { id: 10, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: '4878fd85', status: 'in_progress', conclusion: null, html_url: '' },
           { id: 11, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: '4878fd85', status: 'queued', conclusion: null, html_url: '' },
         ],
       }
     throw Error('unexpected ' + path)
   }
-  const mainPending = await mainChecks(pendingWfGet, 'repos/gronxb/bake-native', '4878fd85', 'gronxb/bake-native', 'main')
+  const mainPending = await mainChecks(pendingWfGet, 'repos/' + testRepo, '4878fd85', testRepo, 'main', {
+    requiredMainWorkflows: testRequiredWorkflows,
+  })
   assert.equal(mainPending.state, 'pending')
 
   const missingWfGet = async (path: string) => {
@@ -696,18 +741,20 @@ test('multi-run policy CI gate on the same head classifies checks passed without
     if (path.includes('/actions/runs?')) return { total_count: 0, workflow_runs: [] }
     throw Error('unexpected ' + path)
   }
-  const mainMissing = await mainChecks(missingWfGet, 'repos/gronxb/bake-native', '4878fd85', 'gronxb/bake-native', 'main')
+  const mainMissing = await mainChecks(missingWfGet, 'repos/' + testRepo, '4878fd85', testRepo, 'main', {
+    requiredMainWorkflows: testRequiredWorkflows,
+  })
   assert.equal(mainMissing.state, 'pending')
 
   // #479 scenario: 15 checks pass, but mandatory CI gate + Support list is up to date never ran -> missing_required_checks.
   const missingReqPr = await inspect(
     async (path: string) => {
-      if (path.endsWith('bake-native')) return { default_branch: 'main' }
+      if (path.endsWith(testRepo)) return { default_branch: 'main' }
       if (path.includes('/branches/main')) return { commit: { sha: '4878fd85' } }
       if (path.includes('/actions/runs?'))
         return {
           total_count: 2,
-          workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+          workflow_runs: testRequiredWorkflows.map((wf, idx) => ({
             id: idx + 1,
             path: wf,
             event: 'push',
@@ -744,8 +791,10 @@ test('multi-run policy CI gate on the same head classifies checks passed without
         user: { login: 'author' },
       }
     },
-    'gronxb/bake-native',
+    testRepo,
     479,
+    undefined,
+    { policy: testRepoPolicy },
   )
   assert.equal(missingReqPr.checksClassification, 'missing_required_checks')
   assert.deepEqual(missingReqPr.missingRequiredChecks, ['CI gate', 'Support list is up to date'])
@@ -754,12 +803,12 @@ test('multi-run policy CI gate on the same head classifies checks passed without
   // #1649 scenario: action_required workflow runs classify distinctly from pending/failed.
   const actionReqPr = await inspect(
     async (path: string) => {
-      if (path.endsWith('bake-native')) return { default_branch: 'main' }
+      if (path.endsWith(testRepo)) return { default_branch: 'main' }
       if (path.includes('/branches/main')) return { commit: { sha: '4878fd85' } }
       if (path.includes('/actions/runs?'))
         return {
           total_count: 2,
-          workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+          workflow_runs: testRequiredWorkflows.map((wf, idx) => ({
             id: idx + 1,
             path: wf,
             event: 'push',
@@ -793,8 +842,10 @@ test('multi-run policy CI gate on the same head classifies checks passed without
         user: { login: 'contributor' },
       }
     },
-    'gronxb/bake-native',
+    testRepo,
     1649,
+    undefined,
+    { policy: testRepoPolicy },
   )
   assert.equal(actionReqPr.checksClassification, 'action_required')
   assert.equal(actionReqPr.next, 'inspect_head_checks')
@@ -802,12 +853,12 @@ test('multi-run policy CI gate on the same head classifies checks passed without
   // Live GraphQL train.fast === 'passed' STILL returns inspect_head_checks when a required ruleset check is missing.
   const missingWithTrain = await inspect(
     async (path: string) => {
-      if (path.endsWith('bake-native')) return { default_branch: 'main' }
+      if (path.endsWith(testRepo)) return { default_branch: 'main' }
       if (path.includes('/branches/main')) return { commit: { sha: '4878fd85' } }
       if (path.includes('/actions/runs?'))
         return {
           total_count: 2,
-          workflow_runs: ['.github/workflows/parity.yml', '.github/workflows/macos.yml'].map((wf, idx) => ({
+          workflow_runs: testRequiredWorkflows.map((wf, idx) => ({
             id: idx + 1,
             path: wf,
             event: 'push',
@@ -845,7 +896,7 @@ test('multi-run policy CI gate on the same head classifies checks passed without
         user: { login: 'author' },
       }
     },
-    'gronxb/bake-native',
+    testRepo,
     480,
     async () => ({
       pullRequest: {
@@ -870,6 +921,7 @@ test('multi-run policy CI gate on the same head classifies checks passed without
         },
       },
     }),
+    { policy: testRepoPolicy },
   )
   assert.equal(missingWithTrain.checksClassification, 'missing_required_checks')
   assert.deepEqual(missingWithTrain.missingRequiredChecks, ['Support list is up to date'])
@@ -884,10 +936,11 @@ test('multi-run policy CI gate on the same head classifies checks passed without
       if (path.includes('/actions/runs?')) return { total_count: 0, workflow_runs: [] }
       throw Error('unexpected ' + path)
     },
-    'repos/gronxb/bake-native',
+    'repos/' + testRepo,
     '4878fd85',
-    'gronxb/bake-native',
+    testRepo,
     'main',
+    { requiredMainWorkflows: testRequiredWorkflows },
   )
   assert.equal(truncatedMain.state, 'unknown')
 
@@ -900,16 +953,1486 @@ test('multi-run policy CI gate on the same head classifies checks passed without
         return {
           total_count: 2,
           workflow_runs: [
-            { id: 1, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: '4878fd85', status: 'completed', conclusion: 'success', html_url: '' },
+            { id: 1, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: '4878fd85', status: 'completed', conclusion: 'success', html_url: '' },
             { id: 2, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: '4878fd85', status: 'completed', conclusion: 'skipped', html_url: '' },
           ],
         }
       throw Error('unexpected ' + path)
     },
-    'repos/gronxb/bake-native',
+    'repos/' + testRepo,
     '4878fd85',
-    'gronxb/bake-native',
+    testRepo,
     'main',
+    { requiredMainWorkflows: testRequiredWorkflows },
   )
   assert.equal(skippedWfMain.state, 'failed')
+})
+
+test('bakery:manual and configured excludePullLabels park release PRs out of swarm, approvals, trains, and gate', async () => {
+  const { orderPulls, gate: inspect } = await import('../delivery.ts')
+  const { dashboard } = await import('../coordinator.ts')
+  const { frame } = await import('../swarm.ts')
+
+  const manualPr = { ...pull(1651), labels: ['bakery:manual'], draft: false }
+  const releasePr = { ...pull(1652), labels: ['release'], draft: false }
+  const normalPr = { ...pull(1653), labels: [], draft: false }
+  const customPolicy: RepoPolicy = { ...testRepoPolicy, excludePullLabels: ['release'] }
+
+  const ordered = orderPulls([manualPr, releasePr, normalPr], 'main', 'base', customPolicy)
+  assert.equal(ordered.find((p) => p.number === 1651)?.nextAction, 'Parked')
+  assert.equal(ordered.find((p) => p.number === 1652)?.nextAction, 'Parked')
+  assert.equal(ordered.find((p) => p.number === 1653)?.nextAction, 'Request independent queue approval')
+
+  const board = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    { branch: 'main', main: { ...base, count: 1, problems: [] }, truncated: false, pulls: ordered },
+    [],
+    [],
+    8,
+  )
+  assert.deepEqual(board.approvals.map((a) => a.number), [1653])
+  const framed = frame(board, 8)
+  assert.deepEqual(
+    framed.briefs.filter((b) => b.kind === 'inspect_pull').map((b) => b.number),
+    [1653],
+  )
+  const planned = planTrains(
+    [manualPr, releasePr, { ...normalPr, labels: ['queue: approved'] }],
+    base,
+    [approve(manualPr), approve(releasePr), approve(normalPr)],
+    [],
+    { deviceRules: testDeviceRules, excludePullLabels: ['release'] },
+  )
+  assert.deepEqual(planned.trains.map((t) => t.map((r) => r.number)), [[1653]])
+  assert.deepEqual(
+    planned.out.map((o) => [o.number, o.reason]),
+    [
+      [1651, 'parked'],
+      [1652, 'parked'],
+    ],
+  )
+
+  const gated = await inspect(
+    async (path: string) => {
+      if (path.endsWith(testRepo)) return { default_branch: 'main' }
+      if (path.includes('/branches/main')) return { commit: { sha: 'base' } }
+      if (path.includes('/actions/runs?'))
+        return {
+          total_count: 2,
+          workflow_runs: testRequiredWorkflows.map((wf, idx) => ({
+            id: idx + 1,
+            path: wf,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: 'base',
+            status: 'completed',
+            conclusion: 'success',
+            html_url: '',
+          })),
+        }
+      if (path.includes('/reviews?')) return []
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/check-runs?'))
+        return { total_count: 1, check_runs: [{ id: 1, name: 'CI', conclusion: 'success', html_url: '' }] }
+      return {
+        number: 1651,
+        state: 'open',
+        draft: false,
+        merged: false,
+        head: { sha: 'h1651', ref: 'changeset-release/main' },
+        base: { ref: 'main', sha: 'base' },
+        mergeable: true,
+        labels: [{ name: 'bakery:manual' }],
+        user: { login: 'bot' },
+      }
+    },
+    testRepo,
+    1651,
+    undefined,
+    { policy: customPolicy },
+  )
+  assert.equal(gated.next, 'parked')
+})
+
+test('repair PR fast-only policy gate is separated from test failures and guides repo full-CI path once per exact head SHA', async () => {
+  const { gate: inspect, orderPulls } = await import('../delivery.ts')
+  const { dashboard } = await import('../coordinator.ts')
+  const headSha = '1'.repeat(40)
+  const headSha2 = '2'.repeat(40)
+  const mainSha = 'f'.repeat(40)
+  const repairPolicy: RepoPolicy = {
+    repo: testRepo,
+    deferredCheckPolicy: {
+      checkName: 'CI gate',
+      appSlug: 'github-actions',
+      fastPattern: '^CI gate: fast checks passed \\(heavy=false\\)\\.$',
+      fullPattern: '^CI gate: full checks passed\\.$',
+      trainBranchPrefix: 'train/',
+      fullCiTriggerLabel: 'ci: full',
+      fullCiWorkflowName: 'CI',
+      fullCiGuidance: 'Request full CI once on this head SHA',
+    },
+  }
+
+  async function runRepairGate(opts: {
+    head?: string
+    baseRef?: string
+    labels?: string[]
+    sameRepo?: boolean
+    draft?: boolean
+    mergeable?: boolean
+    realTestFail?: boolean
+    pendingFullCheck?: boolean
+    fullScope?: boolean
+    omitQuery?: boolean
+    truncatedRollup?: boolean
+    workflowRuns?: { status?: string; conclusion?: string | null; event?: string; name?: string }[] | 'error' | 'truncated'
+    policy?: RepoPolicy
+  }) {
+    const sha = opts.head ?? headSha
+    const baseRef = opts.baseRef ?? 'main'
+    const labels = (opts.labels ?? ['bakery:repair']).map((name) => ({ name }))
+    const gateMessage = opts.fullScope
+      ? 'CI gate: full checks passed.'
+      : 'CI gate: fast checks passed (heavy=false).'
+    const query = opts.omitQuery
+      ? undefined
+      : async () => ({
+          pullRequest: {
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    oid: sha,
+                    statusCheckRollup: {
+                      contexts: {
+                        pageInfo: { hasPreviousPage: Boolean(opts.truncatedRollup) },
+                        nodes: [
+                          { databaseId: 10, name: 'fast plan', conclusion: 'SUCCESS' },
+                          {
+                            databaseId: 11,
+                            name: 'js-and-rules',
+                            conclusion: opts.realTestFail ? 'FAILURE' : 'SUCCESS',
+                          },
+                          ...(opts.pendingFullCheck
+                            ? [{ databaseId: 12, name: 'full-suite', conclusion: null }]
+                            : []),
+                          {
+                            databaseId: 101,
+                            name: 'CI gate',
+                            conclusion: 'FAILURE',
+                            checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 9001, workflow: { name: 'CI' } } },
+                            annotations: { nodes: [{ message: gateMessage }] },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        })
+    const get = async (path: string) => {
+      if (path === 'repos/' + testRepo) return { default_branch: 'main' }
+      if (path.includes('/branches/')) return { commit: { sha: mainSha } }
+      if (path.includes('/reviews?')) return []
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/actions/runs?head_sha=')) {
+        if (opts.workflowRuns === 'error') throw Error('GitHub API 500')
+        if (opts.workflowRuns === 'truncated') {
+          return {
+            total_count: 150,
+            workflow_runs: Array.from({ length: 100 }, (_, i) => ({
+              id: i + 1,
+              name: 'CI',
+              event: 'pull_request',
+              status: 'completed',
+              conclusion: 'failure',
+            })),
+          }
+        }
+        const runs = opts.workflowRuns ?? [
+          { name: 'CI', event: 'pull_request', status: 'completed', conclusion: 'failure' },
+        ]
+        return { total_count: runs.length, workflow_runs: runs }
+      }
+      if (path.includes('/check-runs?')) {
+        if (path.includes('/' + sha + '/')) {
+          const check_runs = [
+            { id: 10, name: 'fast plan', conclusion: 'success', html_url: '' },
+            {
+              id: 11,
+              name: 'js-and-rules',
+              conclusion: opts.realTestFail ? 'failure' : 'success',
+              html_url: '',
+            },
+            ...(opts.pendingFullCheck
+              ? [{ id: 12, name: 'full-suite', conclusion: null, html_url: '' }]
+              : []),
+            { id: 101, name: 'CI gate', conclusion: 'failure', app: { slug: 'github-actions' }, html_url: '' },
+          ]
+          return {
+            total_count: check_runs.length,
+            check_runs,
+          }
+        }
+        return {
+          total_count: 1,
+          check_runs: [{ id: 1, name: 'main-tests', conclusion: 'failure', html_url: 'https://ci/main' }],
+        }
+      }
+      return {
+        number: 1673,
+        state: 'open',
+        draft: Boolean(opts.draft),
+        merged: false,
+        head: {
+          sha,
+          ref: 'fix/1668-starter-svg',
+          repo: { full_name: opts.sameRepo === false ? 'external/fork' : testRepo },
+        },
+        base: { ref: baseRef, sha: mainSha },
+        mergeable: opts.mergeable ?? true,
+        labels,
+        user: { login: 'author' },
+      }
+    }
+    return inspect(get, testRepo, 1673, query, { policy: opts.policy ?? repairPolicy })
+  }
+
+  // 1. Same-repo repair PR with fast checks passed and only fast policy gate failed (no existing full run/label) -> ready once for exact SHA.
+  const ready = await runRepairGate({})
+  assert.equal(ready.checksClassification, 'checks_passed_awaiting_integration_policy')
+  assert.equal(ready.repairFullCi?.status, 'ready_to_request_full_ci')
+  assert.equal(ready.repairFullCi?.fastChecksPassed, true)
+  assert.equal(ready.repairFullCi?.intentionalPolicyGateOnly, true)
+  assert.equal(ready.repairFullCi?.verifiedRuns, true)
+  assert.equal(ready.repairFullCi?.existingFullDispatchDetected, false)
+  assert.equal(ready.repairFullCi?.triggerLabel, 'ci: full')
+  assert.equal(ready.repairFullCi?.oncePerShaKey, `${testRepo}#1673@${headSha}`)
+  assert.ok(ready.repairFullCi?.guidance.includes('ci: full'))
+  assert.equal(ready.next, 'restore_main_ci')
+
+  // 2. Same head SHA after trigger label applied -> full_ci_already_requested (never guides a second trigger on same SHA).
+  const labeled = await runRepairGate({ labels: ['bakery:repair', 'ci: full'] })
+  assert.equal(labeled.repairFullCi?.status, 'full_ci_already_requested')
+  assert.equal(labeled.repairFullCi?.existingFullDispatchDetected, true)
+  assert.ok(labeled.repairFullCi?.guidance.includes('do not trigger again'))
+
+  // 3. Same head SHA with existing labeled/workflow_dispatch run even without label -> full_ci_already_requested.
+  const dispatched = await runRepairGate({
+    workflowRuns: [
+      { name: 'CI', event: 'pull_request', status: 'completed', conclusion: 'failure' },
+      { name: 'CI', event: 'workflow_dispatch', status: 'in_progress', conclusion: null },
+    ],
+  })
+  assert.equal(dispatched.repairFullCi?.status, 'full_ci_already_requested')
+  assert.equal(dispatched.repairFullCi?.existingFullDispatchDetected, true)
+
+  // 4. New head SHA on same repair PR gets a fresh oncePerShaKey.
+  const newHead = await runRepairGate({ head: headSha2 })
+  assert.equal(newHead.repairFullCi?.status, 'ready_to_request_full_ci')
+  assert.equal(newHead.repairFullCi?.oncePerShaKey, `${testRepo}#1673@${headSha2}`)
+
+  // 5. Real test failure (js-and-rules failed) -> actual_test_failure (strictly separated from intentional policy gate!).
+  const failedTest = await runRepairGate({ realTestFail: true })
+  assert.equal(failedTest.repairFullCi?.status, 'actual_test_failure')
+  assert.equal(failedTest.repairFullCi?.fastChecksPassed, false)
+  assert.equal(failedTest.repairFullCi?.intentionalPolicyGateOnly, false)
+
+  // 6. Cross-repository fork PR -> fork_not_eligible.
+  const fork = await runRepairGate({ sameRepo: false })
+  assert.equal(fork.repairFullCi?.status, 'fork_not_eligible')
+  assert.equal(fork.repairFullCi?.sameRepo, false)
+
+  // 7. Draft repair PR -> draft.
+  const draft = await runRepairGate({ draft: true })
+  assert.equal(draft.repairFullCi?.status, 'draft')
+
+  // 8. Truncated or unreadable /actions/runs -> fail closed (runs_unverified).
+  const runsErr = await runRepairGate({ workflowRuns: 'error' })
+  assert.equal(runsErr.repairFullCi?.status, 'runs_unverified')
+  const runsTrunc = await runRepairGate({ workflowRuns: 'truncated' })
+  assert.equal(runsTrunc.repairFullCi?.status, 'runs_unverified')
+
+  // 9. Policy without configured full-CI trigger path -> not_configured (still distinguishes intentional policy gate from test failure).
+  const unconfigured = await runRepairGate({
+    policy: {
+      repo: testRepo,
+      deferredCheckPolicy: {
+        checkName: 'CI gate',
+        appSlug: 'github-actions',
+        fastPattern: '^CI gate: fast checks passed \\(heavy=false\\)\\.$',
+      },
+    },
+  })
+  assert.equal(unconfigured.repairFullCi?.status, 'not_configured')
+  assert.equal(unconfigured.repairFullCi?.fastChecksPassed, true)
+  assert.equal(unconfigured.repairFullCi?.intentionalPolicyGateOnly, true)
+
+  // 10. Full scope already completed on this head -> full_ci_completed.
+  const completed = await runRepairGate({ fullScope: true })
+  assert.equal(completed.repairFullCi?.status, 'full_ci_completed')
+
+  // 11. Unrelated pull_request_target / workflow_dispatch helper workflows do NOT suppress ready_to_request_full_ci.
+  const withHelperWorkflows = await runRepairGate({
+    workflowRuns: [
+      { name: 'CI', event: 'pull_request', status: 'completed', conclusion: 'failure' },
+      { name: 'PR Labeler', event: 'pull_request_target', status: 'completed', conclusion: 'success' },
+      { name: 'Docs Preview', event: 'workflow_dispatch', status: 'completed', conclusion: 'success' },
+    ],
+  })
+  assert.equal(withHelperWorkflows.repairFullCi?.status, 'ready_to_request_full_ci')
+  assert.equal(withHelperWorkflows.repairFullCi?.existingFullDispatchDetected, false)
+
+  // 12. Non-default target branch omits repairFullCi (aligns with orderPulls & requiredPrChecks).
+  const nonDefaultTarget = await runRepairGate({ baseRef: 'release/v1' })
+  assert.equal(nonDefaultTarget.repairFullCi, undefined)
+
+  // 13. Unverified / REST-only / truncated rollup when only CI gate failed -> checks_unverified (NOT actual_test_failure).
+  const restOnly = await runRepairGate({ omitQuery: true })
+  assert.equal(restOnly.repairFullCi?.status, 'checks_unverified')
+  const truncatedRollup = await runRepairGate({ truncatedRollup: true })
+  assert.equal(truncatedRollup.repairFullCi?.status, 'checks_unverified')
+
+  // 14. Merge conflicts block full-CI request until resolved.
+  const conflicting = await runRepairGate({ mergeable: false })
+  assert.equal(conflicting.repairFullCi?.status, 'merge_conflicts')
+
+  // 15. Post-trigger in-progress full-CI check alongside earlier fast CI gate failure -> checks_pending (NOT actual_test_failure).
+  const fullInProgress = await runRepairGate({ labels: ['bakery:repair', 'ci: full'], pendingFullCheck: true })
+  assert.equal(fullInProgress.repairFullCi?.status, 'checks_pending')
+  assert.equal(fullInProgress.repairFullCi?.fastChecksPassed, false)
+
+  // 15. Board summary (orderPulls + dashboard primaryBlocker.repairPulls + recovery.nextPermittedActions)
+  //     NEVER emits ready_to_request_full_ci before bakery_gate verifies runs/required checks; it emits verify_gate_before_full_ci.
+  const ordered = orderPulls(
+    [
+      {
+        number: 1673,
+        title: 'fix: repair starter',
+        url: 'https://github.com/acme/widget/pull/1673',
+        updatedAt: new Date().toISOString(),
+        author: 'author',
+        draft: false,
+        head: headSha,
+        base: mainSha,
+        target: 'main',
+        source: 'fix/1668-starter-svg',
+        labels: ['bakery:repair'],
+        issues: [1668],
+        ci: 'FAILURE',
+        review: 'REVIEW_REQUIRED',
+        failedChecks: ['CI gate'],
+        train: {
+          fast: 'passed',
+          deferred: true,
+          scope: 'fast',
+          policyGateCount: 1,
+          policyGateRuns: [{ kind: 'fast', checkRunId: 101, workflowRunId: 9001, workflow: 'CI' }],
+          previousFailure: null,
+        },
+        mergeable: 'MERGEABLE',
+      },
+    ],
+    'main',
+    mainSha,
+    repairPolicy,
+    testRepo,
+  )
+  assert.equal(ordered[0].repairFullCi?.status, 'verify_gate_before_full_ci')
+  assert.equal(ordered[0].repairFullCi?.fastChecksPassed, true)
+  assert.equal(ordered[0].repairFullCi?.intentionalPolicyGateOnly, true)
+  assert.equal(ordered[0].repairFullCi?.verifiedRuns, false)
+  assert.ok(ordered[0].repairFullCi?.guidance.includes('bakery_gate'))
+  const board = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: mainSha, state: 'failed', count: 1, problems: [{ name: 'main-tests', result: 'failure', url: '' }] },
+      truncated: false,
+      pulls: ordered,
+    } as never,
+    [],
+    [],
+    4,
+  )
+  assert.equal(board.recovery.main.primaryBlocker?.repairPulls[0]?.repairFullCi?.status, 'verify_gate_before_full_ci')
+  const restoreAction = board.recovery.nextPermittedActions.find((a) => a.action === 'restore_main_ci')!
+  assert.ok(restoreAction.reason.includes('ci: full'))
+  assert.ok(restoreAction.reason.includes(headSha))
+})
+
+test('superseded GraphQL check runs do not misclassify checks_failed and bakery:repair guides designated auditor handoff without bypassing queue: repair or approval', async () => {
+  const { dedupeSupersededCheckRuns, trainSignal } = await import('../repoPolicy.ts')
+  const { planTrains } = await import('../train.ts')
+  const headSha = 'f'.repeat(40)
+  const mainSha = 'b'.repeat(40)
+  const policy = {
+    checkName: 'CI gate',
+    appSlug: 'github-actions',
+    fastPattern: '^CI gate: fast checks only\\.$',
+    fullPattern: '^CI gate: every Linux job passed, only a train merges\\.$',
+    trainBranchPrefix: 'train/',
+    trainStatusContext: 'merge-keeper/train',
+  }
+
+  // 1. Superseded older failed CheckRun ('conventional', same app + workflow, lower databaseId)
+  //    is superseded by newer passing CheckRun on the exact same SHA; checks from a DIFFERENT workflow
+  //    or policy.checkName or StatusContext are NEVER collapsed!
+  const contexts = [
+    {
+      databaseId: 100,
+      name: 'conventional',
+      conclusion: 'FAILURE',
+      checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 500, workflow: { name: 'PR title' } } },
+    },
+    {
+      databaseId: 200,
+      name: 'conventional',
+      conclusion: 'SUCCESS',
+      checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 501, workflow: { name: 'PR title' } } },
+    },
+    {
+      databaseId: 300,
+      name: 'unit-tests',
+      conclusion: 'SUCCESS',
+      checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 600, workflow: { name: 'CI' } } },
+    },
+    {
+      databaseId: 400,
+      name: 'CI gate',
+      conclusion: 'FAILURE',
+      checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 600, workflow: { name: 'CI' } } },
+      annotations: { nodes: [{ message: 'CI gate: every Linux job passed, only a train merges.' }] },
+    },
+  ]
+  const sig = trainSignal(contexts, true, 'fix/1668-starter', policy)
+  assert.equal(sig.fast, 'passed')
+  assert.equal(sig.deferred, true)
+  assert.equal(sig.scope, 'full')
+
+  // Same check name in a DIFFERENT workflow is NEVER deduplicated (fails closed!).
+  const diffWorkflowContexts = [
+    ...contexts,
+    {
+      databaseId: 50,
+      name: 'conventional',
+      conclusion: 'FAILURE',
+      checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 450, workflow: { name: 'Other WF' } } },
+    },
+  ]
+  assert.equal(trainSignal(diffWorkflowContexts, true, 'fix/1668-starter', policy).fast, 'failed')
+
+  // Two sibling matrix jobs sharing a name in the SAME workflow run (one FAILURE, one higher-id SUCCESS)
+  // are NEVER deduplicated (fails closed!).
+  const sameRunMatrixContexts = [
+    ...contexts,
+    {
+      databaseId: 299,
+      name: 'unit-tests',
+      conclusion: 'FAILURE',
+      checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 600, workflow: { name: 'CI' } } },
+    },
+  ]
+  assert.equal(trainSignal(sameRunMatrixContexts, true, 'fix/1668-starter', policy).fast, 'failed')
+
+  // A later SKIPPED or NEUTRAL run on a newer workflowRun NEVER supersedes an earlier FAILURE (fails closed!).
+  const laterSkippedContexts = [
+    ...contexts,
+    {
+      databaseId: 250,
+      name: 'lint',
+      conclusion: 'FAILURE',
+      checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 500, workflow: { name: 'CI' } } },
+    },
+    {
+      databaseId: 350,
+      name: 'lint',
+      conclusion: 'SKIPPED',
+      checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 501, workflow: { name: 'CI' } } },
+    },
+  ]
+  assert.equal(trainSignal(laterSkippedContexts, true, 'fix/1668-starter', policy).fast, 'failed')
+
+  // Unverified extra CI gate run is NEVER deduplicated (fails closed!).
+  const unverifiedGateContexts = [
+    ...contexts,
+    {
+      databaseId: 350,
+      name: 'CI gate',
+      conclusion: 'FAILURE',
+      checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 599, workflow: { name: 'CI' } } },
+      annotations: { nodes: [{ message: 'Unexpected CI gate crash' }] },
+    },
+  ]
+  assert.equal(trainSignal(unverifiedGateContexts, true, 'fix/1668-starter', policy).deferred, false)
+  assert.equal(trainSignal(unverifiedGateContexts, true, 'fix/1668-starter', policy).fast, 'failed')
+  assert.equal(dedupeSupersededCheckRuns(unverifiedGateContexts, policy.checkName).filter((c) => c.name === 'CI gate').length, 2)
+
+  // 2. bakery:repair PR on failing main:
+  //    - Real call without approval -> independent_approval_required + repairAuditHandoffs guides designated auditor
+  //    - Hypothetical ifApproved -> repair_audit_required (NOT checks_failed, NOT main_not_green, NEVER schedules unaudited PR!)
+  //    - Once designated auditor applies queue: repair + independent approval -> enters solo failing-main repair train!
+  const makePull = (labels: string[]) => ({
+    number: 1673,
+    title: 'fix: starter svg',
+    url: 'https://github.com/acme/widget/pull/1673',
+    updatedAt: new Date().toISOString(),
+    author: 'worker',
+    draft: false,
+    head: headSha,
+    base: mainSha,
+    target: 'main',
+    source: 'fix/1668-starter',
+    labels,
+    files: ['packages/starter/src/logo.tsx'],
+    issues: [1668],
+    ci: 'FAILURE',
+    review: 'REVIEW_REQUIRED',
+    failedChecks: ['CI gate'],
+    train: sig,
+    mergeable: 'MERGEABLE',
+  })
+  const redBase = { branch: 'main', sha: mainSha, state: 'failed' }
+  const rawBakeryRepair = planTrains([makePull(['bakery:repair', 'ci: full'])], redBase, [], [])
+  assert.deepEqual(rawBakeryRepair.trains, [])
+  assert.deepEqual(rawBakeryRepair.out, [{ number: 1673, reason: 'independent_approval_required' }])
+  assert.equal(rawBakeryRepair.repairAuditHandoffs?.[0]?.number, 1673)
+  assert.equal(rawBakeryRepair.repairAuditHandoffs?.[0]?.checksPassed, true)
+  assert.equal(rawBakeryRepair.repairAuditHandoffs?.[0]?.hasAuditRepairLabel, false)
+  assert.ok(rawBakeryRepair.repairAuditHandoffs?.[0]?.nextStep.includes('queue: repair'))
+
+  const hypoBakeryRepair = planTrains([makePull(['bakery:repair', 'ci: full'])], redBase, [], [1673])
+  assert.deepEqual(hypoBakeryRepair.trains, [])
+  assert.deepEqual(hypoBakeryRepair.out, [{ number: 1673, reason: 'repair_audit_required' }])
+
+  // After designated auditor applies queue: repair AND independent approval -> solo failing-main repair train!
+  const auditedAndApproved = planTrains(
+    [makePull(['bakery:repair', 'queue: repair', 'queue: approved', 'ci: full'])],
+    redBase,
+    [{ number: 1673, head: headSha, at: 100, actor: 'auditor', authorized: true, action: 'approve' }],
+  )
+  assert.equal(auditedAndApproved.out.length, 0)
+  assert.equal(auditedAndApproved.trains.length, 1)
+  assert.deepEqual(auditedAndApproved.trains[0].map((r) => r.number), [1673])
+  assert.equal(auditedAndApproved.repairAuditHandoffs?.[0]?.hasAuditRepairLabel, true)
+  assert.equal(auditedAndApproved.repairAuditHandoffs?.[0]?.hasIndependentApproval, true)
+
+  // On green main, both bakery:repair and queue: repair return reconcile_repair (never leak into normal train).
+  const greenBakeryRepair = planTrains(
+    [makePull(['bakery:repair', 'queue: approved'])],
+    { branch: 'main', sha: mainSha, state: 'passed' },
+    [{ number: 1673, head: headSha, at: 100, actor: 'auditor', authorized: true, action: 'approve' }],
+  )
+  assert.deepEqual(greenBakeryRepair.out, [{ number: 1673, reason: 'reconcile_repair' }])
+
+  // Repair PR with conflicts/stale base does NOT emit contradictory ready-for-audit/train nextStep.
+  const conflictingRepair = planTrains(
+    [{ ...makePull(['bakery:repair', 'queue: repair', 'queue: approved']), mergeable: 'CONFLICTING' }],
+    redBase,
+    [{ number: 1673, head: headSha, at: 100, actor: 'auditor', authorized: true, action: 'approve' }],
+  )
+  assert.deepEqual(conflictingRepair.out, [{ number: 1673, reason: 'check_conflicts' }])
+  assert.ok(conflictingRepair.repairAuditHandoffs?.[0]?.nextStep.includes('Resolve merge conflicts'))
+
+  // 3. openPulls() reconciles REST policy gate runs for repair / full-CI-labeled PRs so manual/full
+  //    dispatch CI gate (e.g. 163485198863) hidden by GraphQL deduplication is exposed on next/train,
+  //    while failing closed if REST reveals an unverified gate or non-gate failure.
+  const { openPulls } = await import('../delivery.ts')
+  const makePullsQuery = () => async () => ({
+    pullRequests: {
+      pageInfo: { hasNextPage: false, endCursor: null },
+      nodes: [
+        {
+          number: 1673,
+          title: 'fix: starter svg',
+          url: 'https://github.com/acme/widget/pull/1673',
+          author: { login: 'worker' },
+          isDraft: false,
+          headRefOid: headSha,
+          baseRefOid: mainSha,
+          baseRefName: 'main',
+          headRefName: 'fix/1668-starter',
+          isCrossRepository: false,
+          labels: { nodes: [{ name: 'bakery:repair' }, { name: 'ci: full' }] },
+          reviewDecision: 'REVIEW_REQUIRED',
+          baseRef: { target: { oid: mainSha } },
+          mergeable: 'MERGEABLE',
+          additions: 4,
+          deletions: 2,
+          updatedAt: new Date().toISOString(),
+          changedFiles: 1,
+          files: { nodes: [{ path: 'packages/starter/src/logo.tsx' }], pageInfo: { hasNextPage: false, endCursor: null } },
+          closingIssuesReferences: { pageInfo: { hasNextPage: false }, nodes: [] },
+          commits: {
+            nodes: [
+              {
+                commit: {
+                  oid: headSha,
+                  committedDate: new Date().toISOString(),
+                  statusCheckRollup: {
+                    state: 'FAILURE',
+                    contexts: {
+                      pageInfo: { hasPreviousPage: false },
+                      nodes: [
+                        {
+                          databaseId: 100,
+                          name: 'conventional',
+                          conclusion: 'FAILURE',
+                          checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 500, workflow: { name: 'PR title' } } },
+                        },
+                        {
+                          databaseId: 200,
+                          name: 'conventional',
+                          conclusion: 'SUCCESS',
+                          checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 501, workflow: { name: 'PR title' } } },
+                        },
+                        {
+                          databaseId: 300,
+                          name: 'unit-tests',
+                          conclusion: 'SUCCESS',
+                          checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 600, workflow: { name: 'CI' } } },
+                        },
+                        {
+                          databaseId: 400,
+                          name: 'CI gate',
+                          conclusion: 'FAILURE',
+                          checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 600, workflow: { name: 'CI' } } },
+                          annotations: { nodes: [{ message: 'CI gate: fast checks only.' }] },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      ],
+    },
+  })
+  const fullRestPulled = await openPulls(
+    async (path: string) => {
+      if (path.includes('/check-runs?'))
+        return {
+          total_count: 4,
+          check_runs: [
+            { id: 200, name: 'conventional', conclusion: 'success', html_url: '' },
+            { id: 300, name: 'unit-tests', conclusion: 'success', html_url: '' },
+            { id: 400, name: 'CI gate', conclusion: 'failure', app: { slug: 'github-actions' }, html_url: '' },
+            { id: 401, name: 'CI gate', conclusion: 'failure', app: { slug: 'github-actions' }, html_url: '' },
+          ],
+        }
+      if (path.includes('/check-runs/401/annotations'))
+        return [{ message: 'CI gate: every Linux job passed, only a train merges.' }]
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      throw Error('unexpected ' + path)
+    },
+    testRepo,
+    makePullsQuery(),
+    { policy: { repo: testRepo, deferredCheckPolicy: { ...policy, fullCiTriggerLabel: 'ci: full' } } },
+  )
+  assert.equal(fullRestPulled.rows[0].train?.fast, 'passed')
+  assert.equal(fullRestPulled.rows[0].train?.scope, 'full')
+  assert.equal(fullRestPulled.rows[0].train?.policyGateCount, 2)
+  assert.deepEqual(
+    fullRestPulled.rows[0].train?.policyGateRuns?.map((r) => r.checkRunId).sort((a, b) => (a ?? 0) - (b ?? 0)),
+    [400, 401],
+  )
+  assert.deepEqual(fullRestPulled.rows[0].failedChecks, ['CI gate'])
+
+  // If REST reveals a real non-gate failure alongside the policy gates, openPulls fails closed to unknown!
+  const restRealFailPulled = await openPulls(
+    async (path: string) => {
+      if (path.includes('/check-runs?'))
+        return {
+          total_count: 4,
+          check_runs: [
+            { id: 200, name: 'conventional', conclusion: 'success', html_url: '' },
+            { id: 300, name: 'unit-tests', conclusion: 'failure', html_url: '' },
+            { id: 400, name: 'CI gate', conclusion: 'failure', app: { slug: 'github-actions' }, html_url: '' },
+            { id: 401, name: 'CI gate', conclusion: 'failure', app: { slug: 'github-actions' }, html_url: '' },
+          ],
+        }
+      if (path.includes('/check-runs/401/annotations'))
+        return [{ message: 'CI gate: every Linux job passed, only a train merges.' }]
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      throw Error('unexpected ' + path)
+    },
+    testRepo,
+    makePullsQuery(),
+    { policy: { repo: testRepo, deferredCheckPolicy: { ...policy, fullCiTriggerLabel: 'ci: full' } } },
+  )
+  assert.equal(restRealFailPulled.rows[0].train?.fast, 'unknown')
+  assert.equal(restRealFailPulled.rows[0].train?.scope, 'unknown')
+})
+
+test('readTrainAuthority verifies independent approval and repair-audit timelines fail-closed and diagnoseTrainExecutor reports missing writer', async () => {
+  const { diagnoseTrainExecutor, planTrains, readTrainAuthority } = await import('../train.ts')
+  const failingMain = 'a'.repeat(40)
+  const prHead = 'b'.repeat(40)
+  const olderHead = 'c'.repeat(40)
+
+  const makeRepairPull = (number: number, labels: string[]): PullSummary => ({
+    number,
+    title: 'Fix failing main check',
+    url: `https://example.com/pr/${number}`,
+    author: 'builder-bot',
+    draft: false,
+    head: prHead,
+    base: failingMain,
+    target: 'main',
+    source: `fix/repair-${number}`,
+    labels,
+    files: ['src/app.tsx'],
+    issues: [1668],
+    ci: 'FAILURE',
+    failedChecks: ['CI gate'],
+    review: 'APPROVED',
+    mergeable: 'MERGEABLE',
+    train: {
+      fast: 'passed',
+      deferred: true,
+      scope: 'full',
+      policyGateCount: 2,
+      policyGateRuns: [],
+      previousFailure: null,
+    },
+  })
+
+  // 1. Authorized independent approver + authorized independent repair auditor AFTER latest commit succeeds.
+  const validPr = makeRepairPull(1673, ['bakery:repair', 'queue: repair', 'queue: approved'])
+  const validAuth = await readTrainAuthority(
+    async (path: string) => {
+      if (path.includes('/issues/1673/timeline')) {
+        return [
+          { event: 'committed', sha: prHead, created_at: '2026-12-30T10:00:00Z' },
+          {
+            event: 'labeled',
+            label: { name: 'queue: repair' },
+            actor: { login: 'auditor-1' },
+            created_at: '2026-12-30T10:05:00Z',
+          },
+          {
+            event: 'labeled',
+            label: { name: 'queue: approved' },
+            actor: { login: 'maintainer-1' },
+            created_at: '2026-12-30T10:06:00Z',
+          },
+        ]
+      }
+      throw Error('unexpected ' + path)
+    },
+    'repos/acme/widget',
+    [validPr],
+    { trainAuthorizedActors: ['maintainer-1'], repairAuditors: ['auditor-1'] },
+  )
+  const plannedValid = planTrains(
+    [validPr],
+    { branch: 'main', sha: failingMain, state: 'failed' },
+    validAuth.approvals,
+    [],
+    { repairAudits: validAuth.repairAudits },
+  )
+  assert.deepEqual(plannedValid.trains.map((t) => t.map((r) => r.number)), [[1673]])
+  assert.equal(plannedValid.verifiedApprovals.length, 1)
+  assert.equal(plannedValid.verifiedRepairAudits.length, 1)
+  assert.equal(plannedValid.repairAuditHandoffs?.[0].hasVerifiedRepairAudit, true)
+
+  // 2. Self-audit (PR author applied queue: repair) is rejected fail-closed even with independent queue: approved.
+  const selfAuditAuth = await readTrainAuthority(
+    async (path: string) => {
+      if (path.includes('/issues/1673/timeline')) {
+        return [
+          { event: 'committed', sha: prHead, created_at: '2026-12-30T10:00:00Z' },
+          {
+            event: 'labeled',
+            label: { name: 'queue: repair' },
+            actor: { login: 'builder-bot' },
+            created_at: '2026-12-30T10:05:00Z',
+          },
+          {
+            event: 'labeled',
+            label: { name: 'queue: approved' },
+            actor: { login: 'maintainer-1' },
+            created_at: '2026-12-30T10:06:00Z',
+          },
+        ]
+      }
+      throw Error('unexpected ' + path)
+    },
+    'repos/acme/widget',
+    [validPr],
+    { trainAuthorizedActors: ['maintainer-1', 'builder-bot'], repairAuditors: ['builder-bot'] },
+  )
+  const plannedSelfAudit = planTrains(
+    [validPr],
+    { branch: 'main', sha: failingMain, state: 'failed' },
+    selfAuditAuth.approvals,
+    [],
+    { repairAudits: selfAuditAuth.repairAudits },
+  )
+  assert.deepEqual(plannedSelfAudit.trains, [])
+  assert.deepEqual(plannedSelfAudit.out, [{ number: 1673, reason: 'repair_audit_required' }])
+  assert.equal(plannedSelfAudit.repairAuditHandoffs?.[0].hasVerifiedRepairAudit, false)
+
+  // 3. Commit / force-push AFTER labeling invalidates BOTH approval and repair audit fail-closed.
+  const postPushAuth = await readTrainAuthority(
+    async (path: string) => {
+      if (path.includes('/issues/1673/timeline')) {
+        return [
+          { event: 'committed', sha: olderHead, created_at: '2026-12-30T10:00:00Z' },
+          {
+            event: 'labeled',
+            label: { name: 'queue: repair' },
+            actor: { login: 'auditor-1' },
+            created_at: '2026-12-30T10:05:00Z',
+          },
+          {
+            event: 'labeled',
+            label: { name: 'queue: approved' },
+            actor: { login: 'maintainer-1' },
+            created_at: '2026-12-30T10:06:00Z',
+          },
+          { event: 'head_ref_force_pushed', after_commit: { sha: prHead }, created_at: '2026-12-30T10:07:00Z' },
+        ]
+      }
+      throw Error('unexpected ' + path)
+    },
+    'repos/acme/widget',
+    [validPr],
+    { trainAuthorizedActors: ['maintainer-1'], repairAuditors: ['auditor-1'] },
+  )
+  const plannedPostPush = planTrains(
+    [validPr],
+    { branch: 'main', sha: failingMain, state: 'failed' },
+    postPushAuth.approvals,
+    [],
+    { repairAudits: postPushAuth.repairAudits },
+  )
+  assert.deepEqual(plannedPostPush.trains, [])
+  assert.deepEqual(plannedPostPush.out, [{ number: 1673, reason: 'independent_approval_required' }])
+
+  // 4. Unverifiable collaborator permission (e.g. 403 on read-only App token without explicit allowlist) fails closed
+  //    and surfaces actionable guidance in diagnoseTrainExecutor.
+  const unverifiableAuth = await readTrainAuthority(
+    async (path: string) => {
+      if (path.includes('/issues/1673/timeline')) {
+        return [
+          { event: 'committed', sha: prHead, created_at: '2026-12-30T10:00:00Z' },
+          {
+            event: 'labeled',
+            label: { name: 'queue: approved' },
+            actor: { login: 'maintainer-1' },
+            created_at: '2026-12-30T10:06:00Z',
+          },
+        ]
+      }
+      if (path.includes('/collaborators/maintainer-1/permission')) throw Error('403 Forbidden')
+      throw Error('unexpected ' + path)
+    },
+    'repos/acme/widget',
+    [makeRepairPull(1673, ['queue: approved'])],
+    {},
+  )
+  assert.deepEqual(unverifiableAuth.unverifiableActors, ['maintainer-1'])
+
+  const liveWriterHeartbeat = {
+    observable: true,
+    liveness: 'live' as const,
+    ageMs: 2500,
+    staleAfterMs: 120_000,
+    heartbeat: {
+      repo: 'acme/widget',
+      state: 'running' as const,
+      lastSeenAt: Date.now() - 2500,
+      buildId: 'a0511e32b037',
+      version: '0.1.4',
+      protocolVersion: 3,
+      watch: true,
+      directLanding: true,
+      trainPolicy: true,
+      trainExecution: true,
+      installationTrainEnabled: true,
+      trainCapable: true,
+      lastOutcome: 'idle',
+    },
+  }
+
+  const diagOff = diagnoseTrainExecutor({
+    policy: {
+      trainPolicy: true,
+      trainBranchPattern: '^train/[0-9]+$',
+      deferredCheckPolicy: testDeferredPolicy,
+    },
+    writerConfiguredHere: false,
+    writerHeartbeat: {
+      ...liveWriterHeartbeat,
+      heartbeat: {
+        ...liveWriterHeartbeat.heartbeat,
+        trainExecution: false,
+        installationTrainEnabled: false,
+        trainCapable: false,
+      },
+    },
+    installationTrainEnabled: false,
+    unverifiableActors: unverifiableAuth.unverifiableActors,
+  })
+  assert.equal(diagOff.configured, false)
+  assert.equal(diagOff.active, false)
+  assert.equal(diagOff.mode, 'single_writer_disabled')
+  // Separate stdio process without local writer config still observes the live integrate --watch heartbeat!
+  assert.equal(diagOff.writerConfiguredHere, false)
+  assert.equal(diagOff.writerLiveness, 'live')
+  assert.equal(diagOff.writerConnected, true)
+  assert.equal(diagOff.writerHeartbeat?.buildId, 'a0511e32b037')
+  assert.equal(diagOff.writerHeartbeat?.trainCapable, false)
+  assert.ok(!diagOff.missingPrerequisites.includes('single_writer_liveness_unknown'))
+  assert.ok(!diagOff.missingPrerequisites.includes('single_writer_stopped'))
+  assert.ok(diagOff.missingPrerequisites.includes('trainExecution_not_opted_in'))
+  assert.ok(
+    diagOff.missingPrerequisites.includes(
+      'installation_trainExecution_not_opted_in_requires_contents_and_pull_requests_write',
+    ),
+  )
+  assert.ok(diagOff.missingPrerequisites.includes('trainAuthorizedActors_not_configured'))
+  assert.ok(
+    diagOff.missingPrerequisites.includes(
+      'actor_authorization_unverifiable_configure_trainAuthorizedActors_and_repairAuditors',
+    ),
+  )
+
+  // Config-only false positive guard: local writerConfiguredHere=true with stopped/stale/unknown heartbeat MUST NOT report connected or active.
+  for (const [liveness, expectedConnected, expectedMissing] of [
+    ['stopped', false, 'single_writer_stopped'],
+    ['stale', false, 'single_writer_heartbeat_stale'],
+    ['unknown', 'unknown', 'single_writer_liveness_unknown'],
+  ] as const) {
+    const diagDead = diagnoseTrainExecutor({
+      policy: {
+        trainPolicy: true,
+        trainExecution: true,
+        trainBranchPattern: '^train/[0-9]+$',
+        deferredCheckPolicy: testDeferredPolicy,
+        trainAuthorizedActors: ['maintainer-1'],
+        repairAuditors: ['auditor-1'],
+        trainMergeMethod: 'squash',
+      },
+      writerConfiguredHere: true,
+      writerHeartbeat:
+        liveness === 'unknown'
+          ? { observable: false, liveness: 'unknown', staleAfterMs: 120_000 }
+          : {
+              observable: true,
+              liveness,
+              ageMs: liveness === 'stale' ? 180_000 : 1000,
+              staleAfterMs: 120_000,
+              heartbeat: {
+                ...liveWriterHeartbeat.heartbeat,
+                state: liveness === 'stopped' ? 'stopped' : 'running',
+              },
+            },
+      installationTrainEnabled: true,
+      allowedMergeMethods: ['squash'],
+    })
+    assert.equal(diagDead.writerConfiguredHere, true)
+    assert.equal(diagDead.writerLiveness, liveness)
+    assert.equal(diagDead.writerConnected, expectedConnected)
+    assert.equal(diagDead.active, false)
+    assert.ok(diagDead.missingPrerequisites.includes(expectedMissing))
+  }
+
+  // Live writer running with trainExecution=false while policy has trainExecution=true fails closed.
+  const diagWriterNotTrainEnabled = diagnoseTrainExecutor({
+    policy: {
+      trainPolicy: true,
+      trainExecution: true,
+      trainBranchPattern: '^train/[0-9]+$',
+      deferredCheckPolicy: testDeferredPolicy,
+      trainAuthorizedActors: ['maintainer-1'],
+      repairAuditors: ['auditor-1'],
+      trainMergeMethod: 'squash',
+    },
+    writerConfiguredHere: false,
+    writerHeartbeat: {
+      ...liveWriterHeartbeat,
+      heartbeat: {
+        ...liveWriterHeartbeat.heartbeat,
+        trainExecution: false,
+        installationTrainEnabled: true,
+        trainCapable: false,
+      },
+    },
+    allowedMergeMethods: ['squash'],
+  })
+  assert.equal(diagWriterNotTrainEnabled.writerConnected, true)
+  assert.equal(diagWriterNotTrainEnabled.active, false)
+  assert.ok(diagWriterNotTrainEnabled.missingPrerequisites.includes('live_writer_trainExecution_not_enabled'))
+
+  // Disallowed merge method (e.g. default 'merge' on squash-only repo) is diagnosed explicitly.
+  const diagWrongMerge = diagnoseTrainExecutor({
+    policy: {
+      trainPolicy: true,
+      trainExecution: true,
+      trainBranchPattern: '^train/[0-9]+$',
+      deferredCheckPolicy: testDeferredPolicy,
+      trainAuthorizedActors: ['maintainer-1'],
+      repairAuditors: ['auditor-1'],
+    },
+    writerConfiguredHere: true,
+    writerHeartbeat: liveWriterHeartbeat,
+    installationTrainEnabled: true,
+    allowedMergeMethods: ['squash'],
+  })
+  assert.equal(diagWrongMerge.active, false)
+  assert.equal(diagWrongMerge.configuredMergeMethod, 'merge')
+  assert.deepEqual(diagWrongMerge.allowedMergeMethods, ['squash'])
+  assert.ok(
+    diagWrongMerge.missingPrerequisites.some((m) => m.startsWith('configured_merge_method_not_allowed_by_repo:merge')),
+  )
+
+  // Separate stdio process (writerConfiguredHere=false, no local installation env) observing a live train-capable writer sees active=true (preview still canExecuteNow=false).
+  const diagOn = diagnoseTrainExecutor({
+    policy: {
+      trainPolicy: true,
+      trainExecution: true,
+      trainBranchPattern: '^train/[0-9]+$',
+      deferredCheckPolicy: testDeferredPolicy,
+      trainAuthorizedActors: ['maintainer-1'],
+      repairAuditors: ['auditor-1'],
+      trainMergeMethod: 'squash',
+    },
+    writerConfiguredHere: false,
+    writerHeartbeat: liveWriterHeartbeat,
+    installationTrainEnabled: false,
+    allowedMergeMethods: ['squash'],
+    repairPullAuthors: [{ number: 1673, author: 'builder-1' }],
+  })
+  assert.equal(diagOn.configured, true)
+  assert.equal(diagOn.active, true)
+  assert.equal(diagOn.mode, 'single_writer_enabled')
+  assert.equal(diagOn.writerConfiguredHere, false)
+  assert.equal(diagOn.writerLiveness, 'live')
+  assert.equal(diagOn.writerConnected, true)
+  assert.equal(diagOn.hasEligibleNonAuthorApprover, true)
+  assert.equal(diagOn.hasEligibleNonAuthorRepairAuditor, true)
+  assert.equal(diagOn.configuredMergeMethod, 'squash')
+  assert.equal(diagOn.canExecuteNow, false)
+  assert.deepEqual(diagOn.missingPrerequisites, [])
+
+  // Sole configured actor is the repair PR author -> no eligible non-author approver/auditor (self-approval never allowed).
+  const diagSelfOnly = diagnoseTrainExecutor({
+    policy: {
+      trainPolicy: true,
+      trainExecution: true,
+      trainBranchPattern: '^train/[0-9]+$',
+      deferredCheckPolicy: testDeferredPolicy,
+      trainAuthorizedActors: ['builder-1'],
+      repairAuditors: ['builder-1'],
+      trainMergeMethod: 'squash',
+    },
+    writerConfiguredHere: false,
+    writerHeartbeat: liveWriterHeartbeat,
+    allowedMergeMethods: ['squash'],
+    repairPullAuthors: [{ number: 1673, author: 'builder-1' }],
+  })
+  assert.equal(diagSelfOnly.hasEligibleNonAuthorApprover, false)
+  assert.equal(diagSelfOnly.hasEligibleNonAuthorRepairAuditor, false)
+  assert.ok(diagSelfOnly.missingPrerequisites.includes('no_eligible_non_author_approver_for_repair_pr'))
+  assert.ok(diagSelfOnly.missingPrerequisites.includes('no_eligible_non_author_repair_auditor_for_repair_pr'))
+
+  // 5. Fail-closed exact-head edge cases:
+  // (a) Missing committed event (null lastCommittedSha) must NOT approve fail-open.
+  const noCommitAuth = await readTrainAuthority(
+    async () => [
+      {
+        event: 'labeled',
+        label: { name: 'queue: approved' },
+        actor: { login: 'maintainer-1' },
+        created_at: '2026-12-30T10:06:00Z',
+      },
+    ],
+    'repos/acme/widget',
+    [validPr],
+    { trainAuthorizedActors: ['maintainer-1'], repairAuditors: ['auditor-1'] },
+  )
+  assert.deepEqual(
+    planTrains([validPr], { branch: 'main', sha: failingMain, state: 'failed' }, noCommitAuth.approvals, [], {
+      repairAudits: noCommitAuth.repairAudits,
+    }).trains,
+    [],
+  )
+
+  // (b) Delayed push with backdated committer.date (headPushedAt AFTER labeled.created_at) must NOT inherit label!
+  const delayedPushPr: PullSummary = {
+    ...validPr,
+    headAt: '2026-12-30T10:04:00Z',
+    headPushedAt: '2026-12-30T10:07:00Z',
+  }
+  const delayedPushAuth = await readTrainAuthority(
+    async () => [
+      { event: 'committed', sha: prHead, created_at: '2026-12-30T10:04:00Z' },
+      {
+        event: 'labeled',
+        label: { name: 'queue: repair' },
+        actor: { login: 'auditor-1' },
+        created_at: '2026-12-30T10:05:00Z',
+      },
+      {
+        event: 'labeled',
+        label: { name: 'queue: approved' },
+        actor: { login: 'maintainer-1' },
+        created_at: '2026-12-30T10:06:00Z',
+      },
+    ],
+    'repos/acme/widget',
+    [delayedPushPr],
+    { trainAuthorizedActors: ['maintainer-1'], repairAuditors: ['auditor-1'] },
+  )
+  assert.deepEqual(
+    planTrains([delayedPushPr], { branch: 'main', sha: failingMain, state: 'failed' }, delayedPushAuth.approvals, [], {
+      repairAudits: delayedPushAuth.repairAudits,
+    }).trains,
+    [],
+  )
+
+  // (c) base_ref_changed after labeling invalidates authority, and malformed created_at fails closed into truncatedPulls.
+  const retargetedAuth = await readTrainAuthority(
+    async () => [
+      { event: 'committed', sha: prHead, created_at: '2026-12-30T10:00:00Z' },
+      {
+        event: 'labeled',
+        label: { name: 'queue: approved' },
+        actor: { login: 'maintainer-1' },
+        created_at: '2026-12-30T10:06:00Z',
+      },
+      { event: 'base_ref_changed', created_at: '2026-12-30T10:07:00Z' },
+    ],
+    'repos/acme/widget',
+    [validPr],
+    { trainAuthorizedActors: ['maintainer-1'], repairAuditors: ['auditor-1'] },
+  )
+  assert.equal(retargetedAuth.approvals[0]?.head, 'superseded_by_push')
+
+  const badTsAuth = await readTrainAuthority(
+    async () => [
+      { event: 'committed', sha: prHead, created_at: '2026-12-30T10:00:00Z' },
+      {
+        event: 'labeled',
+        label: { name: 'queue: approved' },
+        actor: { login: 'maintainer-1' },
+        created_at: '2026-12-30T10:06:00Z',
+      },
+      {
+        event: 'unlabeled',
+        label: { name: 'queue: approved' },
+        actor: { login: 'maintainer-1' },
+        created_at: 'not-a-timestamp',
+      },
+    ],
+    'repos/acme/widget',
+    [validPr],
+    { trainAuthorizedActors: ['maintainer-1'], repairAuditors: ['auditor-1'] },
+  )
+  assert.deepEqual(badTsAuth.truncatedPulls, [1673])
+  assert.deepEqual(badTsAuth.approvals, [])
+})
+
+test('gate separates superseded REST check runs, exposes both fast and full policy gates, and diagnoses existing full dispatch even alongside real test failures', async () => {
+  const { assessRepairPullFullCi, dedupeSupersededRestCheckRuns, gate: checkGate } = await import('../delivery.ts')
+  const baseSha = 'a'.repeat(40)
+  const headSha = 'f'.repeat(40)
+
+  // 1. Unit fail-closed checks on dedupeSupersededRestCheckRuns:
+  //    - Cross-workflow same-job-name collision (android.yml 'test' fail vs web.yml 'test' pass) is NOT deduped!
+  //    - Cross-event same-workflow collision (workflow_dispatch fail vs pull_request pass) is NOT deduped!
+  //    - Missing workflowKey is NOT deduped (fail closed).
+  //    - Same-suite matrix failure is NOT deduped against sibling success.
+  //    - Skipped newer suite does NOT supersede earlier failure.
+  //    - Configured policyCheckName ('CI gate') is NEVER deduped across fast + full suites.
+  const failClosedPreserved = dedupeSupersededRestCheckRuns(
+    [
+      { kind: 'check_run', name: 'test', result: 'failure', url: '', id: 1, app: 'github-actions', checkSuiteId: 500, workflowKey: 'wf:10::pull_request' },
+      { kind: 'check_run', name: 'test', result: 'success', url: '', id: 2, app: 'github-actions', checkSuiteId: 501, workflowKey: 'wf:20::pull_request' },
+      { kind: 'check_run', name: 'e2e', result: 'failure', url: '', id: 3, app: 'github-actions', checkSuiteId: 502, workflowKey: 'wf:30::workflow_dispatch' },
+      { kind: 'check_run', name: 'e2e', result: 'success', url: '', id: 4, app: 'github-actions', checkSuiteId: 503, workflowKey: 'wf:30::pull_request' },
+      { kind: 'check_run', name: 'no-wf', result: 'failure', url: '', id: 5, app: 'github-actions', checkSuiteId: 504 },
+      { kind: 'check_run', name: 'no-wf', result: 'success', url: '', id: 6, app: 'github-actions', checkSuiteId: 505 },
+      { kind: 'check_run', name: 'lint', result: 'failure', url: '', id: 10, app: 'github-actions', checkSuiteId: 100, workflowKey: 'wf:1::pull_request' },
+      { kind: 'check_run', name: 'lint', result: 'success', url: '', id: 11, app: 'github-actions', checkSuiteId: 100, workflowKey: 'wf:1::pull_request' },
+      { kind: 'check_run', name: 'build', result: 'failure', url: '', id: 12, app: 'github-actions', checkSuiteId: 101, workflowKey: 'wf:2::pull_request' },
+      { kind: 'check_run', name: 'build', result: 'skipped', url: '', id: 13, app: 'github-actions', checkSuiteId: 102, workflowKey: 'wf:2::pull_request' },
+      { kind: 'check_run', name: 'CI gate', result: 'failure', url: '', id: 16, app: 'github-actions', checkSuiteId: 104, workflowKey: 'wf:3::pull_request' },
+      { kind: 'check_run', name: 'CI gate', result: 'failure', url: '', id: 17, app: 'github-actions', checkSuiteId: 105, workflowKey: 'wf:3::workflow_dispatch' },
+    ],
+    'CI gate',
+  )
+  assert.equal(failClosedPreserved.supersededProblems.length, 0)
+  assert.equal(failClosedPreserved.active.filter((c) => c.name === 'CI gate').length, 2)
+  assert.ok(failClosedPreserved.active.some((c) => c.id === 1))
+  assert.ok(failClosedPreserved.active.some((c) => c.id === 3))
+  assert.ok(failClosedPreserved.active.some((c) => c.id === 5))
+  assert.ok(failClosedPreserved.active.some((c) => c.id === 10))
+  assert.ok(failClosedPreserved.active.some((c) => c.id === 12))
+
+  // 2. End-to-end gate() regression matching real coexistence:
+  //    - pre-title-edit conventional failure (163473330045, suite 500, workflow PR title pull_request_target)
+  //      + post-edit success (163473574105, suite 501, same workflow PR title pull_request_target)
+  //    - fast CI gate (163474958776) + full dispatch CI gate (163485198863)
+  //    - BOTH normal pull_request run (52811261965) AND workflow_dispatch run (52812282150) named 'CI' in /actions/runs
+  const repairPolicy: RepoPolicy = {
+    ...testRepoPolicy,
+    requiredPrChecks: ['Scaffold smoke', 'CI gate'],
+    deferredCheckPolicy: {
+      ...testDeferredPolicy,
+      fullCiTriggerLabel: 'ci: full',
+      fullCiWorkflowName: 'CI',
+    },
+  }
+  const makeRestChecks = (extraRealFailure: boolean) => [
+    {
+      id: 163473330045,
+      name: 'conventional',
+      conclusion: 'failure',
+      html_url: 'https://ci/actions/runs/52811261788/job/163473330045',
+      app: { slug: 'github-actions' },
+      check_suite: { id: 500 },
+    },
+    {
+      id: 163473574105,
+      name: 'conventional',
+      conclusion: 'success',
+      html_url: 'https://ci/actions/runs/52811331447/job/163473574105',
+      app: { slug: 'github-actions' },
+      check_suite: { id: 501 },
+    },
+    {
+      id: 2001,
+      name: 'Scaffold smoke',
+      conclusion: 'success',
+      html_url: 'https://ci/scaffold',
+      app: { slug: 'github-actions' },
+      check_suite: { id: 502 },
+    },
+    {
+      id: 163474958776,
+      name: 'CI gate',
+      conclusion: 'failure',
+      html_url: 'https://ci/fast-gate',
+      app: { slug: 'github-actions' },
+      check_suite: { id: 502 },
+    },
+    {
+      id: 163485198863,
+      name: 'CI gate',
+      conclusion: 'failure',
+      html_url: 'https://ci/full-gate',
+      app: { slug: 'github-actions' },
+      check_suite: { id: 503 },
+    },
+    ...(extraRealFailure
+      ? [
+          {
+            id: 2099,
+            name: 'unit-tests',
+            conclusion: 'failure',
+            html_url: 'https://ci/real-unit-fail',
+            app: { slug: 'github-actions' },
+            check_suite: { id: 503 },
+          },
+        ]
+      : []),
+  ]
+  const runGateCase = (extraRealFailure: boolean, includeFullDispatch = true) =>
+    checkGate(
+      async (path: string) => {
+        if (path === 'repos/' + testRepo) return { default_branch: 'main' }
+        if (path.endsWith('/branches/main')) return { commit: { sha: baseSha } }
+        if (path === `repos/${testRepo}/pulls/1673`) {
+          return {
+            number: 1673,
+            title: 'fix: repair starter',
+            draft: false,
+            user: { login: 'builder' },
+            html_url: 'https://example.com/pr/1673',
+            merged: false,
+            state: 'open',
+            head: { sha: headSha, ref: 'fix/1673', repo: { full_name: testRepo } },
+            base: { ref: 'main', sha: baseSha },
+            merge_commit_sha: '',
+            labels: includeFullDispatch ? [{ name: 'bakery:repair' }, { name: 'ci: full' }] : [{ name: 'bakery:repair' }],
+            mergeable: true,
+          }
+        }
+        if (path.includes('/reviews?')) return []
+        if (path.includes(`/commits/${baseSha}/check-runs`)) {
+          return {
+            total_count: 1,
+            check_runs: [{ id: 1, name: 'Scaffold smoke', conclusion: 'failure', html_url: '' }],
+          }
+        }
+        if (path.includes(`/commits/${headSha}/check-runs`)) {
+          const list = makeRestChecks(extraRealFailure).filter(
+            (c) => includeFullDispatch || c.id !== 163485198863,
+          )
+          return { total_count: list.length, check_runs: list }
+        }
+        if (path.includes('/check-runs/163485198863/annotations')) {
+          return [{ message: 'CI gate: every Linux job passed, only a train merges.' }]
+        }
+        if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+        if (path.includes('/actions/runs?head_sha=' + headSha)) {
+          const wfRuns = [
+            { id: 52811261788, check_suite_id: 500, workflow_id: 901, name: 'PR title', event: 'pull_request_target', status: 'completed', conclusion: 'failure', head_sha: headSha },
+            { id: 52811331447, check_suite_id: 501, workflow_id: 901, name: 'PR title', event: 'pull_request_target', status: 'completed', conclusion: 'success', head_sha: headSha },
+            { id: 52811261965, check_suite_id: 502, workflow_id: 902, name: 'CI', event: 'pull_request', status: 'completed', conclusion: 'failure', head_sha: headSha },
+            ...(includeFullDispatch
+              ? [{ id: 52812282150, check_suite_id: 503, workflow_id: 902, name: 'CI', event: 'workflow_dispatch', status: 'completed', conclusion: 'failure', head_sha: headSha }]
+              : []),
+          ]
+          return { total_count: wfRuns.length, workflow_runs: wfRuns }
+        }
+        if (path.includes('/actions/runs?')) return { total_count: 0, workflow_runs: [] }
+        throw Error('unexpected ' + path)
+      },
+      testRepo,
+      1673,
+      async () => ({
+        pullRequest: {
+          commits: {
+            nodes: [
+              {
+                commit: {
+                  oid: headSha,
+                  statusCheckRollup: {
+                    contexts: {
+                      pageInfo: { hasPreviousPage: false },
+                      nodes: [
+                        {
+                          databaseId: 163473330045,
+                          name: 'conventional',
+                          conclusion: 'FAILURE',
+                          checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 52811261788, workflow: { name: 'PR title' } } },
+                          annotations: { nodes: [] },
+                        },
+                        {
+                          databaseId: 163473574105,
+                          name: 'conventional',
+                          conclusion: 'SUCCESS',
+                          checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 52811331447, workflow: { name: 'PR title' } } },
+                          annotations: { nodes: [] },
+                        },
+                        {
+                          databaseId: 2001,
+                          name: 'Scaffold smoke',
+                          conclusion: 'SUCCESS',
+                          checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 52811261965, workflow: { name: 'Scaffold' } } },
+                          annotations: { nodes: [] },
+                        },
+                        {
+                          databaseId: 163474958776,
+                          name: 'CI gate',
+                          conclusion: 'FAILURE',
+                          checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 52811261965, workflow: { name: 'CI' } } },
+                          annotations: {
+                            nodes: [
+                              {
+                                message:
+                                  'CI gate: fast checks only, the train runs the rest. The fast checks passed. Did not run: catalog-bundles, android, web-and-docs, unit-tests.',
+                              },
+                            ],
+                          },
+                        },
+                        ...(extraRealFailure
+                          ? [
+                              {
+                                databaseId: 2099,
+                                name: 'unit-tests',
+                                conclusion: 'FAILURE',
+                                checkSuite: { app: { slug: 'github-actions' }, workflowRun: { databaseId: 52812282150, workflow: { name: 'CI' } } },
+                                annotations: { nodes: [] },
+                              },
+                            ]
+                          : []),
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      }),
+      { policy: repairPolicy },
+    )
+
+  // Case A: Pre-title-edit conventional failure is separated into supersededProblems; both fast + full policy gates
+  //         are exposed; repairFullCi reports full_ci_completed + verifiedRuns:true + existingFullDispatchDetected:true
+  //         and existingFullDispatchRunIds contains ONLY workflow_dispatch 52812282150 (NOT fast pull_request 52811261965)!
+  const cleanGate = await runGateCase(false, true)
+  assert.equal(cleanGate.checksClassification, 'checks_passed_awaiting_integration_policy')
+  assert.equal(cleanGate.head.supersededProblems?.length, 1)
+  assert.equal(cleanGate.head.supersededProblems?.[0].id, 163473330045)
+  assert.equal(cleanGate.head.supersededProblems?.[0].supersededById, 163473574105)
+  assert.deepEqual(
+    cleanGate.head.problems.map((p) => p.id).sort((a, b) => a - b),
+    [163474958776, 163485198863],
+  )
+  assert.equal(cleanGate.train?.fast, 'passed')
+  assert.equal(cleanGate.train?.scope, 'full')
+  assert.equal(cleanGate.train?.policyGateCount, 2)
+  assert.deepEqual(
+    cleanGate.train?.policyGateRuns.map((r) => ({ id: r.checkRunId, kind: r.kind })).sort((a, b) => (a.id ?? 0) - (b.id ?? 0)),
+    [
+      { id: 163474958776, kind: 'fast' },
+      { id: 163485198863, kind: 'full' },
+    ],
+  )
+  assert.equal(cleanGate.repairFullCi?.status, 'full_ci_completed')
+  assert.equal(cleanGate.repairFullCi?.verifiedRuns, true)
+  assert.equal(cleanGate.repairFullCi?.existingFullDispatchDetected, true)
+  assert.deepEqual(cleanGate.repairFullCi?.existingFullDispatchRunIds, [52812282150])
+  assert.equal(cleanGate.canMerge, false)
+
+  // Case B: When a REAL non-superseded failure ('unit-tests') coexists with workflow_dispatch 52812282150:
+  //         actual_test_failure is preserved (NEVER ignored!) AND verifiedRuns:true + existingFullDispatchDetected:true
+  //         reports ONLY workflow_dispatch 52812282150!
+  const realFailGate = await runGateCase(true, true)
+  assert.equal(realFailGate.checksClassification, 'failed')
+  assert.equal(realFailGate.head.supersededProblems?.[0].id, 163473330045)
+  assert.ok(realFailGate.head.problems.some((p) => p.name === 'unit-tests' && p.id === 2099))
+  assert.equal(realFailGate.repairFullCi?.status, 'actual_test_failure')
+  assert.equal(realFailGate.repairFullCi?.verifiedRuns, true)
+  assert.equal(realFailGate.repairFullCi?.existingFullDispatchDetected, true)
+  assert.deepEqual(realFailGate.repairFullCi?.existingFullDispatchRunIds, [52812282150])
+  assert.equal(realFailGate.canMerge, false)
+
+  // Case C: Real fast failure with ONLY a normal pull_request 'CI' run (no workflow_dispatch, no ci: full label)
+  //         must NOT falsely flag existingFullDispatchDetected!
+  const fastOnlyRealFailGate = await runGateCase(true, false)
+  assert.equal(fastOnlyRealFailGate.repairFullCi?.status, 'actual_test_failure')
+  assert.equal(fastOnlyRealFailGate.repairFullCi?.verifiedRuns, true)
+  assert.equal(fastOnlyRealFailGate.repairFullCi?.existingFullDispatchDetected, false)
+  assert.equal(fastOnlyRealFailGate.repairFullCi?.existingFullDispatchRunIds, undefined)
+
+  // Case D: checks_unverified with an existing workflow_dispatch run consistently reports existingFullDispatchDetected:true.
+  const unverifiedWithDispatch = assessRepairPullFullCi({
+    repo: testRepo,
+    number: 1673,
+    headSha,
+    sameRepo: true,
+    draft: false,
+    labels: ['bakery:repair'],
+    checksClassification: 'unknown',
+    deferredPolicy: repairPolicy.deferredCheckPolicy,
+    workflowRuns: [{ id: 52812282150, name: 'CI', event: 'workflow_dispatch', status: 'in_progress', conclusion: null }],
+  })
+  assert.equal(unverifiedWithDispatch.status, 'checks_unverified')
+  assert.equal(unverifiedWithDispatch.verifiedRuns, true)
+  assert.equal(unverifiedWithDispatch.existingFullDispatchDetected, true)
+  assert.deepEqual(unverifiedWithDispatch.existingFullDispatchRunIds, [52812282150])
 })

@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 
-function workspace(t: test.TestContext, repo: string) {
+function workspace(t: test.TestContext, repo: string, policy?: Record<string, unknown>) {
   const home = mkdtempSync(join(tmpdir(), 'bakery-stdio-'))
   const data = join(
     home,
@@ -17,6 +17,10 @@ function workspace(t: test.TestContext, repo: string) {
   )
   mkdirSync(data, { recursive: true })
   writeFileSync(join(data, 'coordinator-id'), 'a'.repeat(24))
+  if (policy) {
+    mkdirSync(join(data, 'policies'), { recursive: true })
+    writeFileSync(join(data, 'policies', repo.toLowerCase().replace('/', '__') + '.json'), JSON.stringify(policy))
+  }
   const clients: Client[] = []
   t.after(async () => {
     await Promise.all(clients.map((client) => client.close()))
@@ -99,7 +103,11 @@ test('three isolated MCP clients hand off one issue, split checks and stop safel
 
 test('a worker accepts, resumes a split label write and hands off through verified main without a merge writer', async (t) => {
   const { readFileSync } = await import('node:fs')
-  const { home, connect } = workspace(t, 'gronxb/bake-native')
+  const { home, connect } = workspace(t, 'acme/widget', {
+    workflowLifecycle: true,
+    requiredMainWorkflows: ['.github/workflows/ci.yml', '.github/workflows/macos.yml'],
+    requiredMainChecks: ['CI gate', 'macOS Host Suite', 'Core Engine Suite'],
+  })
   const writer = await connect('builder', 'implement')
   const verifier = await connect('tester', 'verify', ['acceptance', 'regression', 'main'])
   const get = () => JSON.parse(readFileSync(join(home, 'issue'), 'utf8'))
@@ -176,7 +184,11 @@ test('a worker accepts, resumes a split label write and hands off through verifi
 
 test('a root issue keeps its native status and a last-moment reassignment prevents dispatch', async (t) => {
   const { readFileSync } = await import('node:fs')
-  const { home, connect } = workspace(t, 'gronxb/bake-native')
+  const { home, connect } = workspace(t, 'acme/widget', {
+    workflowLifecycle: true,
+    requiredMainWorkflows: ['.github/workflows/ci.yml', '.github/workflows/macos.yml'],
+    requiredMainChecks: ['CI gate', 'macOS Host Suite', 'Core Engine Suite'],
+  })
   const writer = await connect('builder', 'implement')
   const file = join(home, 'issue')
   const raw = () => JSON.parse(readFileSync(file, 'utf8'))
@@ -299,4 +311,1278 @@ test('a relay retry after reconnect preserves one reservation and a stopped requ
   await assert.rejects(first('accept', { requestId }), /Spent or mismatched request/)
   const replacement = await other('accept', { requestId: randomUUID() })
   assert.notEqual(replacement.claim.fence, job.claim.fence)
+})
+
+test('bakery_claim_pull(mode="edit") enforces author/branch/scope/fast-forward guards end-to-end and blocks self-review', async (t) => {
+  const { home, connect } = workspace(t, 'org/repo', {
+    trainBranchPattern: '^release-train/[0-9]+$',
+    toolCacheRules: [
+      {
+        name: 'css-tool',
+        manifestPath: 'tools/css-tool/Cargo.toml',
+        cacheKeyScope: 'head_manifest',
+        hint: 'Verify cached tool version matches PR head manifest.',
+      },
+      {
+        name: 'runtime-compiler',
+        manifestPath: '.tool-versions',
+        cacheKeyScope: 'toolchain',
+        whenPathMatches: '^packages/runtime/',
+        hint: 'Verify runtime compiler version matches PR head.',
+      },
+    ],
+  })
+  const lead = await connect('lead', 'verify', ['main'])
+  const editor = await connect('editor-1', 'implement')
+  const reviewer = await connect('reviewer-2', 'verify')
+
+  const base1 = 'a'.repeat(40)
+  const base2 = 'b'.repeat(40)
+  const head1 = '1'.repeat(40)
+  const head2 = '2'.repeat(40)
+  const headDiv = '3'.repeat(40)
+  const headOos = '4'.repeat(40)
+  const pullStatePath = join(home, 'pull-edit.json')
+
+  const basePr = (overrides: Record<string, unknown> = {}) => ({
+    number: 1578,
+    state: 'open',
+    draft: true,
+    mergeable: true,
+    user: { login: 'org' },
+    assignees: [],
+    labels: [],
+    head: { sha: head1, ref: 'fix/markdown-test', repo: { full_name: 'org/repo' } },
+    base: { ref: 'main', sha: base1 },
+    ...overrides,
+  })
+  const writePullState = (state: Record<string, unknown>) =>
+    writeFileSync(pullStatePath, JSON.stringify(state))
+
+  // 1. Cross-owner PR (author 'stranger' != repo owner 'org' and not in allowedPullEditAuthors) refused.
+  writePullState({
+    mainSha: base1,
+    pulls: {
+      1578: basePr({ user: { login: 'stranger' } }),
+      1579: basePr({ number: 1579, head: { sha: head1, ref: 'fix/fork', repo: { full_name: 'stranger/repo' } } }),
+      1580: basePr({ number: 1580, assignees: [{ login: 'other-owner' }] }),
+      1581: basePr({ number: 1581, labels: [{ name: 'bakery:manual' }] }),
+      1582: basePr({ number: 1582, head: { sha: head1, ref: 'train/99', repo: { full_name: 'org/repo' } } }),
+      1583: basePr({ number: 1583, head: { sha: head1, ref: 'release-train/42', repo: { full_name: 'org/repo' } } }),
+    },
+    compares: {},
+  })
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1578,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'edit',
+      author: 'stranger',
+      paths: ['tools/ci-exceptions.json'],
+    }),
+    /Cross-owner PR edit refused/,
+  )
+  // 2. Fork PR refused.
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1579,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'edit',
+      author: 'org',
+      paths: ['tools/ci-exceptions.json'],
+    }),
+    /same-repository branches/,
+  )
+  // 3. Foreign assignee refused.
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1580,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'edit',
+      author: 'org',
+      paths: ['tools/ci-exceptions.json'],
+    }),
+    /assigned to another owner/,
+  )
+  // 4. Excluded label (bakery:manual) refused.
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1581,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'edit',
+      author: 'org',
+      paths: ['tools/ci-exceptions.json'],
+    }),
+    /excluded from agent assignment/,
+  )
+  // 5. Train branch and custom trainBranchPattern refused.
+  for (const num of [1582, 1583]) {
+    await assert.rejects(
+      editor('claim_pull', {
+        number: num,
+        head: head1,
+        base: base1,
+        owner: 'editor-1',
+        requestId: randomUUID(),
+        mode: 'edit',
+        author: 'org',
+        paths: ['tools/ci-exceptions.json'],
+      }),
+      /default branch or a train branch/,
+    )
+  }
+
+  // 5b. Unexecutable edit_pull feasibility guards (preserving 300-file finish_pull verification cap):
+  //     - PR touching >=300 files refused with replacement_from_main guidance
+  //     - Conflicting stale PR (#617 analog) whose target-branch divergence has >=300 files refused
+  //     - Conflicting PR whose target-branch divergence pulls unrelated files outside reserved paths refused
+  //     - Conflicting PR with <300 diverged files strictly within reserved paths IS allowed
+  const manyFiles = Array.from({ length: 300 }, (_, i) => ({ filename: `src/file-${i}.ts` }))
+  writePullState({
+    mainSha: base1,
+    pulls: {
+      1617: basePr({ number: 1617, changed_files: 305 }),
+      1618: basePr({ number: 1618, mergeable: false, changed_files: 12 }),
+      1619: basePr({ number: 1619, mergeable: false, changed_files: 2 }),
+      1620: basePr({ number: 1620, mergeable: false, changed_files: 1 }),
+      1621: basePr({ number: 1621, mergeable: null, mergeable_state: 'unknown', changed_files: 2 }),
+    },
+    compares: {
+      [`${head1}...${base1}`]: { status: 'ahead', ahead_by: 231, files: manyFiles },
+    },
+  })
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1621,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'edit',
+      author: 'org',
+      paths: ['tools/ci-exceptions.json'],
+    }),
+    /mergeability is still computing/i,
+  )
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1617,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'edit',
+      author: 'org',
+      paths: ['src/'],
+    }),
+    /300 finish_pull compare limit.*replacement handoff/i,
+  )
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1618,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'edit',
+      author: 'org',
+      paths: ['tools/ci-exceptions.json'],
+    }),
+    /231 commits behind.*300.*replacement handoff/i,
+  )
+  writePullState({
+    mainSha: base1,
+    pulls: {
+      1619: basePr({ number: 1619, mergeable: false, changed_files: 2 }),
+      1620: basePr({ number: 1620, mergeable: false, changed_files: 1 }),
+    },
+    compares: {
+      [`${head1}...${base1}`]: {
+        status: 'ahead',
+        ahead_by: 2,
+        files: [{ filename: 'tools/ci-exceptions.json' }, { filename: 'src/unrelated-on-main.ts' }],
+      },
+    },
+  })
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1619,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+      mode: 'edit',
+      author: 'org',
+      paths: ['tools/ci-exceptions.json'],
+    }),
+    /outside reserved edit paths.*src\/unrelated-on-main\.ts.*replacement handoff/i,
+  )
+  writePullState({
+    mainSha: base1,
+    pulls: { 1620: basePr({ number: 1620, mergeable: false, changed_files: 1 }) },
+    compares: {
+      [`${head1}...${base1}`]: {
+        status: 'ahead',
+        ahead_by: 1,
+        files: [{ filename: 'tools/ci-exceptions.json' }],
+      },
+    },
+  })
+  const smallConflictClaim = await editor('claim_pull', {
+    number: 1620,
+    head: head1,
+    base: base1,
+    owner: 'editor-1',
+    requestId: randomUUID(),
+    mode: 'edit',
+    author: 'org',
+    paths: ['tools/ci-exceptions.json'],
+  })
+  assert.equal(smallConflictClaim.mode, 'edit')
+  await editor('finish_pull', {
+    number: 1620,
+    fence: smallConflictClaim.fence,
+    stopped: true,
+    outcome: 'released',
+    evidence: 'done testing small conflict claim',
+  })
+
+  // 6. Valid scoped edit claim succeeds on org's own same-repo PR #1578.
+  writePullState({
+    mainSha: base1,
+    pulls: { 1578: basePr() },
+    compares: {},
+  })
+  const editReqId = randomUUID()
+  const claimed = await editor('claim_pull', {
+    number: 1578,
+    head: head1,
+    base: base1,
+    owner: 'editor-1',
+    requestId: editReqId,
+    mode: 'edit',
+    author: 'org',
+    paths: ['tools/ci-exceptions.json'],
+  })
+  assert.equal(claimed.mode, 'edit')
+  assert.equal(claimed.readOnly, false)
+  assert.equal(claimed.constraints.existingBranchOnly, 'fix/markdown-test')
+  assert.equal(claimed.constraints.fastForwardOnly, true)
+  assert.equal(claimed.constraints.noNewPullRequest, true)
+  // toolPreflight keeps whenPathMatches rules fail-closed even when edit paths are narrower than the rule.
+  assert.equal(claimed.toolPreflight.targetHead, head1)
+  assert.equal(claimed.toolPreflight.cacheKeyDimension, 'head:' + head1)
+  assert.equal(claimed.toolPreflight.recomputeShardsFromHead, true)
+  assert.equal(claimed.toolPreflight.rebuildPolicy, 'isolated_worktree_only')
+  assert.equal(claimed.toolPreflight.noGlobalEnvMutation, true)
+  assert.equal(claimed.toolPreflight.noCheckWeakening, true)
+  assert.deepEqual(
+    claimed.toolPreflight.requiredChecks?.map((c: { name: string }) => c.name),
+    ['css-tool', 'runtime-compiler'],
+  )
+
+  // 6b. Bounded renew_pull rotates fence immediately, rejects old fence & stale claim_pull replay,
+  //     checks owner/head/base/paths/labels/assignees/sanitized progress, and caps renewals at 3.
+  const fence1 = claimed.fence
+  await assert.rejects(
+    editor('renew_pull', {
+      number: 1578,
+      head: head1,
+      base: base1,
+      owner: 'other-editor',
+      fence: fence1,
+      paths: ['tools/ci-exceptions.json'],
+      progress: { step: 'rust_build', stepElapsedMs: 239000 },
+    }),
+    /Owner does not hold this PR reservation/,
+  )
+  await assert.rejects(
+    editor('renew_pull', {
+      number: 1578,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      fence: fence1,
+      paths: ['tools/other.json'],
+      progress: { step: 'rust_build' },
+    }),
+    /PR edit paths mismatch/,
+  )
+  await assert.rejects(
+    editor('renew_pull', {
+      number: 1578,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      fence: fence1,
+      paths: ['tools/ci-exceptions.json'],
+      progress: { step: 'raw /secret/path with spaces' },
+    }),
+    /Invalid|progress|step/i,
+  )
+  // Live GitHub drift (base moved, head force-pushed, changed author, excluded label, foreign assignee) blocks renewal fail-closed.
+  writePullState({ mainSha: base2, pulls: { 1578: basePr() }, compares: {} })
+  await assert.rejects(
+    editor('renew_pull', {
+      number: 1578,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      fence: fence1,
+      paths: ['tools/ci-exceptions.json'],
+      progress: { step: 'rust_build' },
+    }),
+    /PR changed\. Refresh before renewing/,
+  )
+  writePullState({
+    mainSha: base1,
+    pulls: { 1578: basePr({ head: { sha: headDiv, ref: 'fix/markdown-test', repo: { full_name: 'org/repo' } } }) },
+    compares: {},
+  })
+  await assert.rejects(
+    editor('renew_pull', {
+      number: 1578,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      fence: fence1,
+      paths: ['tools/ci-exceptions.json'],
+      progress: { step: 'rust_build' },
+    }),
+    /PR changed\. Refresh before renewing/,
+  )
+  writePullState({
+    mainSha: base1,
+    pulls: { 1578: basePr({ user: { login: 'stranger' } }) },
+    compares: {},
+  })
+  await assert.rejects(
+    editor('renew_pull', {
+      number: 1578,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      fence: fence1,
+      paths: ['tools/ci-exceptions.json'],
+      progress: { step: 'rust_build' },
+    }),
+    /PR author mismatch/,
+  )
+  writePullState({
+    mainSha: base1,
+    pulls: { 1578: basePr({ labels: [{ name: 'bakery:manual' }] }) },
+    compares: {},
+  })
+  await assert.rejects(
+    editor('renew_pull', {
+      number: 1578,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      fence: fence1,
+      paths: ['tools/ci-exceptions.json'],
+      progress: { step: 'rust_build' },
+    }),
+    /excluded from agent assignment/,
+  )
+  writePullState({
+    mainSha: base1,
+    pulls: { 1578: basePr({ assignees: [{ login: 'other-owner' }] }) },
+    compares: {},
+  })
+  await assert.rejects(
+    editor('renew_pull', {
+      number: 1578,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      fence: fence1,
+      paths: ['tools/ci-exceptions.json'],
+      progress: { step: 'rust_build' },
+    }),
+    /assigned to another owner/,
+  )
+  // Restore exact live PR state: 3 bounded renewals succeed, each rotating fence immediately.
+  writePullState({ mainSha: base1, pulls: { 1578: basePr() }, compares: {} })
+  const renewed1 = await editor('renew_pull', {
+    number: 1578,
+    head: head1,
+    base: base1,
+    owner: 'editor-1',
+    fence: fence1,
+    paths: ['tools/ci-exceptions.json'],
+    progress: { step: 'rust_build', stepElapsedMs: 239000, completedSteps: 1, totalSteps: 3 },
+  })
+  assert.notEqual(renewed1.fence, fence1)
+  assert.equal(renewed1.renewals, 1)
+  assert.equal(renewed1.maxRenewals, 3)
+  assert.equal(renewed1.remainingRenewals, 2)
+  assert.equal(renewed1.progress.step, 'rust_build')
+  assert.equal(renewed1.toolPreflight.recomputeShardsFromHead, true)
+  // Old fence1 is IMMEDIATELY invalidated for renew_pull, finish_pull, AND claim_pull replay!
+  await assert.rejects(
+    editor('renew_pull', {
+      number: 1578,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      fence: fence1,
+      paths: ['tools/ci-exceptions.json'],
+      progress: { step: 'shard_tests' },
+    }),
+    /Stale PR reservation fence/,
+  )
+  await assert.rejects(
+    editor('finish_pull', {
+      number: 1578,
+      fence: fence1,
+      stopped: true,
+      outcome: 'updated',
+      newHead: head2,
+      evidence: 'stale fence attempt',
+    }),
+    /Confirm worker stop and current reservation/,
+  )
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1578,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      requestId: editReqId,
+      mode: 'edit',
+      author: 'org',
+      paths: ['tools/ci-exceptions.json'],
+    }),
+    /PR reservation was renewed/,
+  )
+  const renewed2 = await editor('renew_pull', {
+    number: 1578,
+    head: head1,
+    base: base1,
+    owner: 'editor-1',
+    fence: renewed1.fence,
+    paths: ['tools/ci-exceptions.json'],
+    progress: { step: 'shard_tests', lastCompletedStep: 'rust_build', completedSteps: 2, totalSteps: 3 },
+  })
+  assert.equal(renewed2.renewals, 2)
+  const renewed3 = await editor('renew_pull', {
+    number: 1578,
+    head: head1,
+    base: base1,
+    owner: 'editor-1',
+    fence: renewed2.fence,
+    paths: ['tools/ci-exceptions.json'],
+    progress: { step: 'final_verify', lastCompletedStep: 'shard_tests', completedSteps: 3, totalSteps: 3 },
+  })
+  assert.equal(renewed3.renewals, 3)
+  assert.equal(renewed3.remainingRenewals, 0)
+  // 4th renewal is refused (bounded cap).
+  await assert.rejects(
+    editor('renew_pull', {
+      number: 1578,
+      head: head1,
+      base: base1,
+      owner: 'editor-1',
+      fence: renewed3.fence,
+      paths: ['tools/ci-exceptions.json'],
+      progress: { step: 'extra_step' },
+    }),
+    /renewal limit reached/,
+  )
+  // Use latest rotated fence for subsequent finish_pull assertions.
+  claimed.fence = renewed3.fence
+
+  // 7. Force-pushed / diverged compare rejected fail-closed.
+  writePullState({
+    mainSha: base1,
+    pulls: { 1578: basePr({ head: { sha: headDiv, ref: 'fix/markdown-test', repo: { full_name: 'org/repo' } } }) },
+    compares: {
+      [`${head1}...${headDiv}`]: { status: 'diverged', files: [{ filename: 'tools/ci-exceptions.json' }] },
+    },
+  })
+  await assert.rejects(
+    editor('finish_pull', {
+      number: 1578,
+      fence: claimed.fence,
+      stopped: true,
+      outcome: 'updated',
+      newHead: headDiv,
+      evidence: 'rebased',
+    }),
+    /strict fast-forward/,
+  )
+
+  // 8. Out-of-scope file modification rejected fail-closed.
+  writePullState({
+    mainSha: base1,
+    pulls: { 1578: basePr({ head: { sha: headOos, ref: 'fix/markdown-test', repo: { full_name: 'org/repo' } } }) },
+    compares: {
+      [`${head1}...${headOos}`]: {
+        status: 'ahead',
+        files: [{ filename: 'tools/ci-exceptions.json' }, { filename: 'packages/core/unrelated.ts' }],
+      },
+    },
+  })
+  await assert.rejects(
+    editor('finish_pull', {
+      number: 1578,
+      fence: claimed.fence,
+      stopped: true,
+      outcome: 'updated',
+      newHead: headOos,
+      evidence: 'edited',
+    }),
+    /outside reserved paths: packages\/core\/unrelated\.ts/,
+  )
+
+  // 9. Valid fast-forward in-scope commit succeeds (even when main moved base1 -> base2), requiring fresh CI & independent review.
+  writePullState({
+    mainSha: base2,
+    pulls: { 1578: basePr({ head: { sha: head2, ref: 'fix/markdown-test', repo: { full_name: 'org/repo' } } }) },
+    compares: {
+      [`${head1}...${head2}`]: {
+        status: 'ahead',
+        files: [{ filename: 'tools/ci-exceptions.json' }],
+      },
+    },
+  })
+  const finished = await editor('finish_pull', {
+    number: 1578,
+    fence: claimed.fence,
+    stopped: true,
+    outcome: 'updated',
+    newHead: head2,
+    evidence: 'Removed stale exception entry; 6/6 tests pass',
+  })
+  assert.equal(finished.outcome, 'updated')
+  assert.equal(finished.newHead, head2)
+  assert.equal(finished.baseMoved, true)
+  assert.equal(finished.requiresFreshCi, true)
+  assert.equal(finished.requiresIndependentReview, true)
+  assert.equal(finished.selfReviewBlockedFor, 'editor-1')
+  assert.equal('fence' in finished, false)
+  assert.equal('request' in finished, false)
+
+  // 9b. Idempotent finish_pull retry succeeds even after the PR moves to head3 AND never leaks fence/request.
+  const head3 = '5'.repeat(40)
+  writePullState({
+    mainSha: base2,
+    pulls: { 1578: basePr({ head: { sha: head3, ref: 'fix/markdown-test', repo: { full_name: 'org/repo' } } }) },
+    compares: {},
+  })
+  const retryFinished = await editor('finish_pull', {
+    number: 1578,
+    fence: claimed.fence,
+    stopped: true,
+    outcome: 'updated',
+    newHead: head2,
+    evidence: 'Removed stale exception entry; 6/6 tests pass',
+  })
+  assert.equal(retryFinished.outcome, 'updated')
+  assert.equal(retryFinished.newHead, head2)
+  assert.equal('fence' in retryFinished, false)
+  assert.equal('request' in retryFinished, false)
+
+  // Restore PR at head2 for independent review check.
+  writePullState({
+    mainSha: base2,
+    pulls: { 1578: basePr({ head: { sha: head2, ref: 'fix/markdown-test', repo: { full_name: 'org/repo' } } }) },
+    compares: {},
+  })
+
+  // 10. Editor cannot self-inspect head2 (including case-variants and even after another reviewer releases), while independent reviewer can!
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1578,
+      head: head2,
+      base: base2,
+      owner: 'EDITOR-1',
+      requestId: randomUUID(),
+    }),
+    /Editor cannot self-inspect/,
+  )
+  const indepReqId = randomUUID()
+  const indep = await reviewer('claim_pull', {
+    number: 1578,
+    head: head2,
+    base: base2,
+    owner: 'reviewer-2',
+    requestId: indepReqId,
+  })
+  assert.equal(indep.outcome, 'active')
+  assert.equal(indep.toolPreflight.targetHead, head2)
+  assert.equal(indep.toolPreflight.cacheKeyDimension, 'head:' + head2)
+  assert.equal(indep.toolPreflight.divergedFromTarget, true)
+  assert.equal(indep.toolPreflight.recomputeShardsFromHead, true)
+  assert.equal(indep.toolPreflight.rebuildPolicy, 'isolated_worktree_only')
+  assert.deepEqual(
+    indep.toolPreflight.requiredChecks?.map((c: { name: string }) => c.name),
+    ['css-tool', 'runtime-compiler'],
+  )
+  // Read-only inspect renewal rejects edit paths, rotates fence on valid progress, fails closed offline,
+  // and still permits offline stopped release via original owner + requestId (lost-renewal recovery).
+  await assert.rejects(
+    reviewer('renew_pull', {
+      number: 1578,
+      head: head2,
+      base: base2,
+      owner: 'reviewer-2',
+      fence: indep.fence,
+      paths: ['tools/ci-exceptions.json'],
+      progress: { step: 'inspect_checks' },
+    }),
+    /does not accept edit paths/,
+  )
+  const indepRenewed = await reviewer('renew_pull', {
+    number: 1578,
+    head: head2,
+    base: base2,
+    owner: 'reviewer-2',
+    fence: indep.fence,
+    progress: { step: 'inspect_checks', stepElapsedMs: 120000 },
+  })
+  assert.notEqual(indepRenewed.fence, indep.fence)
+  assert.equal(indepRenewed.readOnly, true)
+  assert.equal(indepRenewed.renewals, 1)
+  // Offline renew_pull fails closed, while offline lost-response release works cleanly without GitHub.
+  writeFileSync(join(home, 'offline'), '')
+  await assert.rejects(
+    reviewer('renew_pull', {
+      number: 1578,
+      head: head2,
+      base: base2,
+      owner: 'reviewer-2',
+      fence: indepRenewed.fence,
+      progress: { step: 'inspect_checks' },
+    }),
+  )
+  const released = await reviewer('finish_pull', {
+    number: 1578,
+    owner: 'reviewer-2',
+    requestId: indepReqId,
+    stopped: true,
+    outcome: 'released',
+  })
+  assert.equal(released.outcome, 'released')
+  // Restore online: editor STILL cannot self-inspect head2 after reviewer-2's release!
+  rmSync(join(home, 'offline'))
+  await assert.rejects(
+    editor('claim_pull', {
+      number: 1578,
+      head: head2,
+      base: base2,
+      owner: 'editor-1',
+      requestId: randomUUID(),
+    }),
+    /Editor cannot self-inspect/,
+  )
+
+  // 11. Independent reviewer can record an advisory inheritedFailure attestation on outcome="blocked"
+  //     ONLY when live main and live PR head actually fail that check; rejects spoofing, supports
+  //     idempotent retry even after main recovers, and bakery_gate stays strictly in parity with dashboard.
+  const infClaim = await reviewer('claim_pull', {
+    number: 1578,
+    head: head2,
+    base: base2,
+    owner: 'reviewer-2',
+    requestId: randomUUID(),
+  })
+  const blobSha = '7'.repeat(40)
+  const base3Failing = 'c'.repeat(40)
+  const base4Recovered = 'd'.repeat(40)
+  const validInherited = {
+    failingMainSha: base2,
+    checkName: 'Scaffold smoke',
+    location: 'templates/starter/src/App.tsx:33-34',
+    diagnostic: 'rejected CSS transform',
+    blobSha,
+    repairIssue: 1668,
+    repairPull: 1673,
+  }
+  await assert.rejects(
+    reviewer('finish_pull', {
+      number: 1578,
+      fence: infClaim.fence,
+      stopped: true,
+      outcome: 'released',
+      inheritedFailure: validInherited,
+    }),
+    /only valid for blocked or inspected/,
+  )
+  await assert.rejects(
+    reviewer('finish_pull', {
+      number: 1578,
+      fence: infClaim.fence,
+      stopped: true,
+      outcome: 'blocked',
+      evidence: 'mismatched failingMainSha',
+      inheritedFailure: { ...validInherited, failingMainSha: base1 },
+    }),
+    /failingMainSha must match the live target branch SHA/,
+  )
+  // Spoofed attestation rejected when live main is green (Scaffold smoke not failing on main).
+  writePullState({
+    mainSha: base2,
+    pulls: { 1578: basePr({ head: { sha: head2, ref: 'fix/markdown-test', repo: { full_name: 'org/repo' } } }) },
+    checksBySha: {
+      [base2]: [{ name: 'Scaffold smoke', conclusion: 'success', html_url: 'https://ci/main-green' }],
+      [head2]: [{ name: 'Scaffold smoke', conclusion: 'failure', html_url: 'https://ci/pr-fail' }],
+    },
+    compares: {},
+  })
+  await assert.rejects(
+    reviewer('finish_pull', {
+      number: 1578,
+      fence: infClaim.fence,
+      stopped: true,
+      outcome: 'blocked',
+      evidence: 'spoofed against green main',
+      inheritedFailure: validInherited,
+    }),
+    /not failing on the live default branch SHA/,
+  )
+  // Spoofed attestation rejected when checkName is failing on main but NOT failing on PR head.
+  writePullState({
+    mainSha: base2,
+    pulls: { 1578: basePr({ head: { sha: head2, ref: 'fix/markdown-test', repo: { full_name: 'org/repo' } } }) },
+    checksBySha: {
+      [base2]: [{ name: 'Scaffold smoke', conclusion: 'failure', html_url: 'https://ci/main-fail' }],
+      [head2]: [{ name: 'Scaffold smoke', conclusion: 'success', html_url: 'https://ci/pr-pass' }],
+    },
+    compares: {},
+  })
+  await assert.rejects(
+    reviewer('finish_pull', {
+      number: 1578,
+      fence: infClaim.fence,
+      stopped: true,
+      outcome: 'blocked',
+      evidence: 'spoofed against passing PR check',
+      inheritedFailure: validInherited,
+    }),
+    /not failing on the live PR head SHA/,
+  )
+  // Genuine live failure on BOTH main and PR head succeeds.
+  writePullState({
+    mainSha: base2,
+    pulls: { 1578: basePr({ head: { sha: head2, ref: 'fix/markdown-test', repo: { full_name: 'org/repo' } } }) },
+    checksBySha: {
+      [base2]: [{ name: 'Scaffold smoke', conclusion: 'failure', html_url: 'https://ci/main-fail' }],
+      [head2]: [
+        { name: 'Scaffold smoke', conclusion: 'failure', html_url: 'https://ci/pr-fail' },
+        { name: 'unit-tests', conclusion: 'failure', html_url: 'https://ci/pr-unit-fail' },
+      ],
+    },
+    compares: {},
+  })
+  const infRecorded = await reviewer('finish_pull', {
+    number: 1578,
+    fence: infClaim.fence,
+    stopped: true,
+    outcome: 'blocked',
+    evidence: 'Verified inherited main failure matching #1668/#1673',
+    inheritedFailure: validInherited,
+  })
+  assert.equal(infRecorded.outcome, 'blocked')
+  assert.equal(infRecorded.inheritedFailure?.failingMainSha, base2)
+  assert.equal(infRecorded.inheritedFailure?.blobSha, blobSha)
+  assert.equal(infRecorded.inheritedFailure?.repairIssue, 1668)
+  assert.equal(infRecorded.inheritedFailure?.repairPull, 1673)
+
+  // bakery_gate parity:
+  // (a) On failing main with PR also failing unit-tests -> waiting_for_main_recovery, additionalNonInheritedFailures=['unit-tests'], doNotDuplicateFixOnPull=false, canMerge=false.
+  const gateBothFailing = await reviewer('gate', { number: 1578 })
+  assert.equal(gateBothFailing.canMerge, false)
+  assert.equal(gateBothFailing.inheritedFailure?.advisoryOnly, true)
+  assert.equal(gateBothFailing.inheritedFailure?.status, 'waiting_for_main_recovery')
+  assert.deepEqual(gateBothFailing.inheritedFailure?.additionalNonInheritedFailures, ['unit-tests'])
+  assert.equal(gateBothFailing.inheritedFailure?.doNotDuplicateFixOnPull, false)
+
+  // (b) When main moves to ANOTHER failing SHA (base3Failing), gate must NOT falsely claim main recovered!
+  writePullState({
+    mainSha: base3Failing,
+    pulls: { 1578: basePr({ head: { sha: head2, ref: 'fix/markdown-test', repo: { full_name: 'org/repo' } } }) },
+    checksBySha: {
+      [base3Failing]: [{ name: 'other-check', conclusion: 'failure', html_url: 'https://ci/main-fail-2' }],
+      [head2]: [{ name: 'Scaffold smoke', conclusion: 'failure', html_url: 'https://ci/pr-fail' }],
+    },
+    compares: {},
+  })
+  const gateMovedStillFailing = await reviewer('gate', { number: 1578 })
+  assert.equal(gateMovedStillFailing.inheritedFailure, undefined)
+
+  // (c) When main recovers to green base4Recovered:
+  //     - bakery_gate transitions to ready_to_reverify_after_main_recovery (still canMerge=false).
+  //     - Idempotent finish_pull retry with original fence STILL succeeds cleanly without leaking fence/request!
+  writePullState({
+    mainSha: base4Recovered,
+    pulls: { 1578: basePr({ head: { sha: head2, ref: 'fix/markdown-test', repo: { full_name: 'org/repo' } } }) },
+    checksBySha: {
+      [base4Recovered]: [{ name: 'Scaffold smoke', conclusion: 'success', html_url: 'https://ci/main-green' }],
+      [head2]: [{ name: 'Scaffold smoke', conclusion: 'failure', html_url: 'https://ci/pr-fail' }],
+    },
+    compares: {},
+  })
+  const gateRecovered = await reviewer('gate', { number: 1578 })
+  assert.equal(gateRecovered.canMerge, false)
+  assert.equal(gateRecovered.inheritedFailure?.status, 'ready_to_reverify_after_main_recovery')
+  assert.equal(gateRecovered.inheritedFailure?.doNotDuplicateFixOnPull, false)
+
+  const infRetry = await reviewer('finish_pull', {
+    number: 1578,
+    fence: infClaim.fence,
+    stopped: true,
+    outcome: 'blocked',
+    evidence: 'Verified inherited main failure matching #1668/#1673',
+    inheritedFailure: validInherited,
+  })
+  assert.equal(infRetry.outcome, 'blocked')
+  assert.equal(infRetry.inheritedFailure?.blobSha, blobSha)
+  assert.equal('fence' in infRetry, false)
+  assert.equal('request' in infRetry, false)
+  assert.ok(lead)
+})
+
+test('bakery_candidate_renew succeeds end-to-end through coordinator.ts without stopped and fails closed on superseded batch', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { fleetSlots } = await import('../fleet.ts')
+  const { candidates } = await import('../candidates.ts')
+  const { reservations } = await import('../queue.ts')
+  const { row } = await import('../src/mobileData.ts')
+
+  const repo = 'org/repo'
+  const { home, connect } = workspace(t, repo)
+  const data = join(
+    home,
+    ...(process.platform === 'win32' ? [] : ['Library', 'Application Support']),
+    'Bakery Preview',
+  )
+  const fleetFile = join(home, 'fleet.json')
+  writeFileSync(
+    fleetFile,
+    JSON.stringify({
+      repo,
+      directory: join(home, 'unused.git'),
+      remote: 'https://github.com/org/repo.git',
+      target: 'main',
+      gates: ['macos'],
+    }),
+  )
+  const db = new DatabaseSync(join(data, 'coordination.sqlite'))
+  t.after(() => db.close())
+  const slots = fleetSlots(db, repo)
+  const bSlot = slots.enroll({ name: 'mini-1', roles: ['build', 'macos'] })
+  const vSlot = slots.enroll({ name: 'mini-2', roles: ['macos'] })
+  const jobs = reservations(db, repo)
+  const queue = candidates(db, repo, { gates: ['macos'] })
+  const issueRow = row({
+    number: 1,
+    title: 'Heavy build',
+    state: 'open',
+    status: { name: 'Todo' },
+    updated_at: 'r1',
+    repository_url: 'https://api.github.com/repos/' + repo,
+    labels: [{ name: 'bakery:ready' }],
+    assignees: [],
+    sub_issues_summary: { total: 0 },
+    body: '```bakery\n{"paths":["docs"]}\n```',
+  })
+  const base = '0'.repeat(40)
+  const head = 'a'.repeat(40)
+  const claim = jobs.claim([issueRow], 1, bSlot.slot, randomUUID(), 'r1', issueRow.scope!)
+  const cid = queue.submit(claim, head, base)
+  queue.stageBatch({ candidateIds: [cid], parent: base, head, commits: { [cid]: head }, core: false })
+  const chk = queue.take(vSlot.slot, randomUUID(), ['macos'])!
+
+  // Connect real stdio MCP server as the enrolled verifier slot with BAKERY_FLEET_FILE set.
+  const client = new Client({ name: 'verifier', version: '1' })
+  t.after(() => client.close())
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [
+        '--import',
+        new URL('./fixtures/github.ts', import.meta.url).href,
+        fileURLToPath(new URL('../cli/main.ts', import.meta.url)),
+        'mcp',
+        '--agent',
+        vSlot.slot,
+      ],
+      env: {
+        HOME: home,
+        LOCALAPPDATA: home,
+        BAKERY_COORDINATOR: repo,
+        BAKERY_FLEET_FILE: fleetFile,
+        BAKERY_FLEET_SLOT: vSlot.slot,
+      },
+    }),
+  )
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const res = await client.callTool({ name, arguments: args })
+    const text = (res.content[0] as { text: string }).text
+    if (res.isError) throw Error(text)
+    return JSON.parse(text)
+  }
+
+  // Real coordinator.ts path: candidate_renew MUST succeed without `stopped`!
+  const renewed = await call('bakery_candidate_renew', { repo, fence: chk.fence, head })
+  assert.equal(renewed.renewed, true)
+  assert.notEqual(renewed.fence, chk.fence)
+  assert.ok(renewed.expires >= chk.expires)
+  // Old fence fails closed after rotation.
+  await assert.rejects(call('bakery_candidate_renew', { repo, fence: chk.fence, head }), /Wrong worker or candidate/)
+  // Superseded batch fails closed through real coordinator.ts.
+  queue.supersedeStale('f'.repeat(40))
+  await assert.rejects(
+    call('bakery_candidate_renew', { repo, fence: renewed.fence, head }),
+    /Batch changed or blocked/,
+  )
+  assert.ok(connect)
+})
+
+test('isolated repair PR reservations work end-to-end through real MCP claim, take, accept, renew, and swarm while blocking normal/duplicate/direct paths', async (t) => {
+  const { home, connect } = workspace(t, 'org/repo')
+  const failingSha = 'b'.repeat(40)
+  const movedSha = 'c'.repeat(40)
+  const stateFile = join(home, 'repair-pr.json')
+  const makeGhIssue = (number: number, path: string, labels: string[], repair?: { failingSha: string; repro: string; verify: string }) => ({
+    number,
+    title: 'Issue #' + number,
+    state: 'open',
+    updated_at: 'r1',
+    repository_url: 'https://api.github.com/repos/org/repo',
+    labels: labels.map((name) => ({ name })),
+    assignees: [],
+    sub_issues_summary: { total: 0 },
+    body:
+      '```bakery\n' +
+      JSON.stringify({ paths: [path], devices: [], dependsOn: [], ...(repair ? { repair } : {}) }) +
+      '\n```',
+  })
+  const repairContract = {
+    failingSha,
+    repro: 'pnpm test -- svg',
+    verify: 'Scaffold smoke + Linux CI + independent review',
+  }
+  const writeState = (patch: Record<string, unknown> = {}) =>
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        mainSha: failingSha,
+        mainConclusion: 'failure',
+        openPulls: [],
+        issues: [
+          makeGhIssue(10, 'src/normal.ts', ['bakery:ready']),
+          makeGhIssue(11, 'src/r-nocontract.ts', ['bakery:ready', 'bakery:repair']),
+          makeGhIssue(13, 'src/r1.ts', ['bakery:ready', 'bakery:repair'], repairContract),
+          makeGhIssue(14, 'src/r2.ts', ['bakery:ready', 'bakery:repair'], repairContract),
+        ],
+        ...patch,
+      }),
+    )
+  writeState()
+
+  const b1 = await connect('builder-1', 'implement')
+  const b2 = await connect('builder-2', 'implement')
+
+  // 1. Direct bakery_claim on failing main (even with NO explicit policy.repairMode on PR-only repo!)
+  //    rejects normal issue #10 and contractless repair #11, and rejects action_required!
+  await assert.rejects(
+    b1('claim', {
+      number: 10,
+      revision: 'r1',
+      scope: { paths: ['src/normal.ts'], devices: [], dependsOn: [] },
+      owner: 'builder-1',
+      requestId: randomUUID(),
+    }),
+    /Main CI is failing; normal work is held/,
+  )
+  await assert.rejects(
+    b1('claim', {
+      number: 11,
+      revision: 'r1',
+      scope: { paths: ['src/r-nocontract.ts'], devices: [], dependsOn: [] },
+      owner: 'builder-1',
+      requestId: randomUUID(),
+    }),
+    /Isolated repair PR reservation requires/,
+  )
+  writeState({ mainConclusion: 'action_required' })
+  await assert.rejects(
+    b1('claim', {
+      number: 13,
+      revision: 'r1',
+      scope: { paths: ['src/r1.ts'], devices: [], dependsOn: [], repair: repairContract },
+      owner: 'builder-1',
+      requestId: randomUUID(),
+    }),
+    /action_required/,
+  )
+  writeState()
+
+  // 2. Open repair PR on GitHub causes bakery_take to return clean { next: 'wait' } (via findOpenRepairPull)
+  //    without breaking lean openPullLinks GraphQL!
+  writeState({ openPulls: [{ number: 99, labels: [{ name: 'queue: repair' }] }] })
+  const waitOnOpenPr = await b1('take', { requestId: randomUUID() })
+  assert.equal(waitOnOpenPr.next, 'wait')
+  assert.ok(waitOnOpenPr.reason.includes('Repair PR #99'))
+  writeState()
+
+  // 3. MCP bakery_claim schema preserves scope.repair and reserves #13 cleanly!
+  const claimReq = randomUUID()
+  const directClaim = await b1('claim', {
+    number: 13,
+    revision: 'r1',
+    scope: { paths: ['src/r1.ts'], devices: [], dependsOn: [], repair: repairContract },
+    owner: 'builder-1',
+    requestId: claimReq,
+    repairBase: failingSha,
+  })
+  assert.equal(directClaim.number, 13)
+  assert.equal(directClaim.repairBase, failingSha)
+  assert.equal(directClaim.delivery, 'pull_request')
+  await b1('release', { number: 13, fence: directClaim.fence, stopped: true })
+
+  // 4. Competing builders racing via bakery_take on #13 & #14: winner gets implement_repair_pr,
+  //    loser gets clean { next: 'wait' } (NOT an unhandled throw!).
+  const [r1, r2] = await Promise.all([
+    b1('take', { requestId: randomUUID() }),
+    b2('take', { requestId: randomUUID() }),
+  ])
+  const winner = [r1, r2].find((r) => r.next === 'implement_repair_pr')
+  const loser = [r1, r2].find((r) => r.next === 'wait')
+  assert.ok(winner, 'expected one builder to win implement_repair_pr')
+  assert.ok(loser, 'expected competing builder to receive clean wait')
+  assert.equal(winner.delivery, 'pull_request')
+  assert.equal(winner.directLandingBlocked, true)
+  assert.equal(winner.repairBase, failingSha)
+  assert.equal(winner.repro, repairContract.repro)
+  assert.equal(winner.verify, repairContract.verify)
+
+  // 5. Moving main SHA invalidates renew on the active repair reservation fail-closed!
+  writeState({ mainSha: movedSha })
+  const winnerClient = winner === r1 ? b1 : b2
+  await assert.rejects(
+    winnerClient('renew', { number: winner.claim.number, revision: 'r1', fence: winner.claim.fence }),
+    /Failing main SHA changed or recovered/,
+  )
+  await winnerClient('release', { number: winner.claim.number, fence: winner.claim.fence, stopped: true })
+
+  // 6. bakery_accept preserves implement_repair_pr, delivery='pull_request', directLandingBlocked=true!
+  writeState()
+  const accepted = await b1('accept', { requestId: randomUUID() })
+  assert.equal(accepted.next, 'implement_repair_pr')
+  assert.equal(accepted.delivery, 'pull_request')
+  assert.equal(accepted.directLandingBlocked, true)
+  assert.equal(accepted.repairBase, failingSha)
+  assert.equal(accepted.repro, repairContract.repro)
+  assert.ok(accepted.instructions.includes('bakery_submit'))
+
+  // 7. Verified isolated repair PR handoff via bakery_submit:
+  //    enforces author, head, base, issue link, declared scope, and bakery:repair label (forbidding queue: repair),
+  //    atomically releases the active claim, and replays idempotently on retry while rejecting mutated replays.
+  const repairHead = 'f'.repeat(40)
+  const validPr = {
+    number: 200,
+    state: 'open',
+    user: { login: 'org' },
+    assignees: [],
+    body: 'Fixes #13\nMinimal repair for failing main.',
+    head: { sha: repairHead, ref: 'fix/repair-13', repo: { full_name: 'org/repo' } },
+    base: { ref: 'main', sha: failingSha },
+    labels: [{ name: 'bakery:repair' }],
+    changed_files: 1,
+  }
+  const validFiles = [{ filename: 'src/r1.ts' }]
+  const validCompare = { status: 'ahead', merge_base_commit: { sha: failingSha } }
+  const submitArgs = {
+    number: 13,
+    pull: 200,
+    head: repairHead,
+    base: failingSha,
+    fence: accepted.claim.fence,
+    author: 'org',
+    evidence: 'repro reproduced on failingSha; pnpm test src/r1.test.ts passed (4/4)',
+    stopped: true as const,
+  }
+
+  // 7a. Wrong PR author rejected fail-closed.
+  writeState({
+    openPulls: [validPr],
+    pullDetails: { 200: { ...validPr, user: { login: 'intruder' } } },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+  })
+  await assert.rejects(b1('submit', submitArgs), /author/i)
+
+  // 7b. Missing Fixes #13 issue link rejected fail-closed.
+  writeState({
+    openPulls: [validPr],
+    pullDetails: { 200: { ...validPr, body: 'No issue reference here' } },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+  })
+  await assert.rejects(b1('submit', submitArgs), /explicitly link issue #13/i)
+
+  // 7c. Audit-only queue: repair label rejected fail-closed; missing bakery:repair rejected fail-closed.
+  writeState({
+    openPulls: [validPr],
+    pullDetails: { 200: { ...validPr, labels: [{ name: 'bakery:repair' }, { name: 'queue: repair' }] } },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+  })
+  await assert.rejects(b1('submit', submitArgs), /audit-only label "queue: repair"/i)
+
+  writeState({
+    openPulls: [validPr],
+    pullDetails: { 200: { ...validPr, labels: [] } },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+  })
+  await assert.rejects(b1('submit', submitArgs), /must carry the "bakery:repair" label/i)
+
+  // 7d. Out-of-scope file rejected fail-closed.
+  writeState({
+    openPulls: [validPr],
+    pullDetails: { 200: { ...validPr, changed_files: 2 } },
+    pullFiles: { 200: [{ filename: 'src/r1.ts' }, { filename: 'src/unrelated.ts' }] },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+  })
+  await assert.rejects(b1('submit', submitArgs), /outside declared scope.*src\/unrelated\.ts/i)
+
+  // 7e. Duplicate open repair PR #201 rejected fail-closed.
+  writeState({
+    openPulls: [validPr, { number: 201, labels: [{ name: 'bakery:repair' }] }],
+    pullDetails: { 200: validPr },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+  })
+  await assert.rejects(b1('submit', submitArgs), /Duplicate repair PR #201/i)
+
+  // 7e2. Out-of-scope rename (previous_filename), fork PR (and deleted-fork head.repo:null),
+  //      foreign assignee, moved main, readOnly:true/directLanding:false, and TOCTOU mutation mid-handoff ALL fail closed!
+  writeState({
+    openPulls: [validPr],
+    pullDetails: { 200: validPr },
+    pullFiles: { 200: [{ filename: 'src/r1.ts', previous_filename: 'src/outside-old.ts' }] },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+  })
+  await assert.rejects(b1('submit', submitArgs), /outside declared scope.*src\/outside-old\.ts/i)
+
+  writeState({
+    openPulls: [validPr],
+    pullDetails: { 200: { ...validPr, head: { sha: repairHead, ref: 'fix', repo: { full_name: 'fork/repo' } } } },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+  })
+  await assert.rejects(b1('submit', submitArgs), /same-repository branch/i)
+
+  writeState({
+    openPulls: [validPr],
+    pullDetails: { 200: { ...validPr, head: { sha: repairHead, ref: 'fix', repo: null } } },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+  })
+  await assert.rejects(b1('submit', submitArgs), /same-repository branch/i)
+
+  writeState({
+    openPulls: [validPr],
+    pullDetails: { 200: { ...validPr, assignees: [{ login: 'someone-else' }] } },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+  })
+  await assert.rejects(b1('submit', submitArgs), /assigned to another owner/i)
+
+  writeState({
+    mainSha: movedSha,
+    openPulls: [validPr],
+    pullDetails: { 200: validPr },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+  })
+  await assert.rejects(b1('submit', submitArgs), /Failing main SHA changed before PR handoff/i)
+
+  // Read-only non-directLanding installation refuses submit fail-closed.
+  writeState({
+    authOverride: { id: 'fixture', login: 'GitHub App', readOnly: true },
+    openPulls: [validPr],
+    pullDetails: { 200: validPr },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+  })
+  await assert.rejects(b1('submit', submitArgs), /Read-only installation/i)
+
+  // TOCTOU: foreign assignee added mid-handoff (between initial pr read and prAfter) fails closed!
+  const toctouMarker = join(home, 'repair-toctou-armed')
+  rmSync(toctouMarker, { force: true })
+  writeState({
+    openPulls: [validPr],
+    pullDetails: { 200: validPr },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+    toctouAfterFiles: true,
+    toctouPrAfter: { ...validPr, assignees: [{ login: 'late-owner' }] },
+  })
+  await assert.rejects(b1('submit', submitArgs), /PR changed during handoff verification/i)
+  rmSync(toctouMarker, { force: true })
+
+  // TOCTOU: main tip moves mid-handoff (between initial branchTip and tipAfter) fails closed!
+  writeState({
+    openPulls: [validPr],
+    pullDetails: { 200: validPr },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+    toctouAfterFiles: true,
+    toctouMovedMain: movedSha,
+  })
+  await assert.rejects(b1('submit', submitArgs), /PR changed during handoff verification/i)
+  rmSync(toctouMarker, { force: true })
+
+  // 7f. readOnly:true + directLanding:true (GitHub App fleet coordinator) + GraphQL closingIssuesReferences fallback
+  //     (when PR body omits Fixes #13) succeeds with zero GitHub mutations, atomically releases active claim,
+  //     and preserves independent review/CI/approval!
+  const gqlLinkedPr = { ...validPr, body: 'Linked via GitHub Development panel only.' }
+  writeState({
+    authOverride: { id: 'fixture', login: 'GitHub App', readOnly: true, directLanding: true },
+    openPulls: [gqlLinkedPr],
+    pullDetails: { 200: gqlLinkedPr },
+    pullFiles: { 200: validFiles },
+    compares: { [`${failingSha}...${repairHead}`]: validCompare },
+    gqlLinkedIssues: [{ number: 13, repository: { nameWithOwner: 'org/repo' } }],
+  })
+  const handedOff = await b1('submit', submitArgs)
+  assert.equal(handedOff.released, true)
+  assert.equal(handedOff.number, 200)
+  assert.equal(handedOff.issue, 13)
+  assert.equal(handedOff.head, repairHead)
+  assert.equal(handedOff.base, failingSha)
+  assert.equal(handedOff.author, 'org')
+  assert.equal(handedOff.repair, true)
+  assert.equal(handedOff.next, 'await_pr_review_and_ci')
+  assert.equal(handedOff.requiresIndependentReview, true)
+  assert.equal(handedOff.requiresFreshCi, true)
+  assert.equal(handedOff.requiresApproval, true)
+
+  // 7g. Exact retry after release is 100% idempotent, while mutating head/evidence on same fence fails closed.
+  const replayed = await b1('submit', submitArgs)
+  assert.equal(replayed.idempotent, true)
+  assert.equal(replayed.released, true)
+  assert.equal(replayed.number, 200)
+  await assert.rejects(
+    b1('submit', { ...submitArgs, evidence: 'different evidence' }),
+    /Report changed/i,
+  )
 })

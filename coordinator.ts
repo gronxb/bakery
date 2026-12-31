@@ -1,36 +1,126 @@
 import { CandidateInvalidError, type candidates as createCandidates } from './candidates.ts'
 import type { fleetSlots as createFleetSlots } from './fleet.ts'
 import { advance, boundRead, completeDelivery } from './lifecycle.ts'
-import { verificationSlices } from './triage.ts'
+import {
+  buildPullToolPreflight,
+  checkScopeCompanions,
+  issueTrack,
+  requiredConsumersFor,
+  verificationSlices,
+} from './triage.ts'
 import { capacityFull, team, type Member } from './team.ts'
-import { issueTrack } from './triage.ts'
-import { bakeNative } from './bakeNative.ts'
-import { planTrains } from './train.ts'
+import {
+  effectiveRepairMode,
+  isExcludedPull,
+  isProtectedPullBranch,
+  repoPolicy,
+  type RepairAfterShaLineage,
+  type RepairMode,
+  type RepoPolicy,
+} from './repoPolicy.ts'
+import {
+  approval,
+  diagnoseTrainExecutor,
+  planTrains,
+  readTrainAuthority,
+  repairAudit,
+  sameDualControlHostOrDevice,
+  WRITER_HEARTBEAT_STALE_MS,
+  type ObservedWriterHeartbeat,
+  type TrainExecutorDiagnosis,
+  type WriterLiveness,
+} from './train.ts'
+import {
+  activeTrainRun,
+  inspectLocalGhTrainWriter,
+  landedRiderHeadSet,
+  listLandedTrainRiders,
+  localGhTrainWriter,
+  stepTrain,
+  type LandedTrainRider,
+  type LocalGhWriterReport,
+  type TrainRun,
+} from './trainWriter.ts'
+import {
+  evaluateBakeryPullAuthority,
+  readEffectiveTrainAuthority,
+  readEnrolledSlotsReadOnly,
+  recordPullVerdict,
+  summarizeIndependentSlotAuthority,
+  type PullVerdictInput,
+} from './pullAuthority.ts'
+import {
+  inspectInstallationPermissions,
+  installationReviewerAttestor,
+  installationSupportsTrainExecution,
+  installationTrainWriter,
+  type InstallationPermissionsReport,
+  type ReviewerAttestationLabel,
+} from './installation.ts'
+import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { moveStage, type StageIO } from './stage.ts'
 import { auth, api, createLabel, patchStatus, removeStage } from './auth.ts'
-import { repository, publicGet } from './github.ts'
+import { GitHubRateLimitError, GitHubTransientError, repository, publicGet } from './github.ts'
 import type { Ticket } from './src/issues.ts'
 import { overlayFromLiveState, type LiveIssueOverlay } from './src/issues.ts'
 import { row } from './src/mobileData.ts'
-import { inspections, type Inspection } from './inspection.ts'
+import {
+  inheritedFailureSchema,
+  inspections,
+  MAX_PULL_RENEWALS,
+  type InheritedFailureAttestation,
+  type Inspection,
+} from './inspection.ts'
+import {
+  readLocalOrchestratorConsumerHeartbeat,
+  recordObservedAuthorityEvents,
+  recordWakeEvent,
+  WAKE_CONSUMER_STALE_MS,
+  WAKE_EVENT_KINDS,
+  type ExternalOrchestratorState,
+  type ObservedOrchestratorConsumer,
+} from './telemetry.ts'
 import { frame } from './swarm.ts'
 import { runtimeStatus, type RuntimeInfo } from './runtime.ts'
 import { WORKER_FEATURES } from './worker.ts'
 import { database } from './engine.ts'
 import { dataDir } from './paths.ts'
-import { plan, reservations, pullLinks, validClaim, matchesTask, type Claim } from './queue.ts'
 import {
+  classifyLeaseLiveness,
+  diagnoseInvalidClaim,
+  plan,
+  reservations,
+  pullLinks,
+  describePullOverlaps,
+  validClaim,
+  matchesTask,
+  normalizeEditPaths,
+  pathWithinScope,
+  progressReportSchema,
+  type Claim,
+  type LeaseLiveness,
+  type LeaseProgress,
+  type ProgressInput,
+  type PullOverlapDetail,
+  type ReservationConflictReason,
+} from './queue.ts'
+import {
+  PR_EDIT_MAX_COMPARE_FILES,
+  assessPullEditPath,
   branchTip,
   checks,
   mainChecks,
   mainPushQueue,
   overview,
   gate,
-  openPulls,
+  openPullLinks,
+  verifyDirectRepairAfterShaLineage,
   type MainPushQueueStatus,
+  type PullEditPath,
 } from './delivery.ts'
 import { coordinatorLabel, configuredFor } from './setup.ts'
 import { ensureLabels, designated } from './labels.ts'
@@ -117,13 +207,263 @@ export function isRepairLabels(labels: readonly string[]): boolean {
   return labels.some((l) => /^(?:bakery:repair|queue:\s*repair)$/i.test(l.trim()))
 }
 
+function hasLocalDirectFleet(db: DatabaseSync, repo: string, directLanding: boolean): boolean {
+  if (directLanding) return true
+  const tables = new Set(
+    (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((r) => r.name),
+  )
+  if (
+    tables.has('fleet_slots') &&
+    Boolean(db.prepare('SELECT 1 FROM fleet_slots WHERE repo=? AND revoked=0 LIMIT 1').get(repo))
+  )
+    return true
+  if (
+    tables.has('candidate_batches') &&
+    Boolean(
+      db
+        .prepare(
+          "SELECT 1 FROM candidate_batches WHERE repo=? AND json_extract(payload,'$.state') IN ('checking','publishing') LIMIT 1",
+        )
+        .get(repo),
+    )
+  )
+    return true
+  if (
+    tables.has('candidates') &&
+    Boolean(
+      db
+        .prepare(
+          "SELECT 1 FROM candidates WHERE repo=? AND json_extract(payload,'$.state') NOT IN ('withdrawn','complete') LIMIT 1",
+        )
+        .get(repo),
+    )
+  )
+    return true
+  return false
+}
+
+async function findOpenRepairPull(
+  get: (path: string) => Promise<any>,
+  root: string,
+  excludeNumber?: number,
+): Promise<{ number: number } | undefined> {
+  for (let page = 1; page <= 5; page++) {
+    const batch = (await get(root + '/pulls?state=open&per_page=100&page=' + page)) as {
+      number: number
+      labels?: { name: string }[]
+    }[]
+    if (!Array.isArray(batch)) throw Error('Malformed open pull requests response.')
+    const match = batch.find(
+      (p) => p.number !== excludeNumber && isRepairLabels((p.labels ?? []).map((l) => l.name)),
+    )
+    if (match) return { number: match.number }
+    if (batch.length < 100) return undefined
+  }
+  throw Error('Incomplete open pull request list while verifying repair exclusivity.')
+}
+
+export function extractClosingIssueNumbers(body: string | null | undefined, repo: string): number[] {
+  if (!body) return []
+  const targetRepo = repo.toLowerCase()
+  const out = new Set<number>()
+  const re = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*(?:([a-z0-9_.-]+\/[a-z0-9_.-]+))?#([1-9][0-9]*)\b/gi
+  for (const m of body.matchAll(re)) {
+    const refRepo = m[1]?.toLowerCase()
+    if (refRepo && refRepo !== targetRepo) continue
+    out.add(Number(m[2]))
+  }
+  return [...out]
+}
+
+export function isEligibleRepairIssue(
+  issue: Pick<Ticket, 'labels' | 'scope'>,
+  failingSha: string,
+  _mode: RepairMode,
+): boolean {
+  if (!isRepairLabels(issue.labels) || !issue.scope?.paths.length) return false
+  const contract = issue.scope.repair
+  // Both isolated PR repair and direct repair require an explicit repair contract pinned to the exact failing SHA.
+  return Boolean(
+    contract &&
+      contract.failingSha.toLowerCase() === failingSha.toLowerCase() &&
+      contract.repro?.trim() &&
+      contract.verify?.trim(),
+  )
+}
+
+export type AttestPullKind = 'approve' | 'repair_audit' | 'repair_audit_and_approve'
+
+export type PullAttestationEvaluation = {
+  eligible: boolean
+  labelsToApply: ReviewerAttestationLabel[]
+  blockingReasons: string[]
+  checksVerified: boolean
+  independenceVerified: boolean
+  reviewerSlot: string
+  botLogin?: string
+}
+
+const slotStem = (id: string) => id.trim().toLowerCase().split('@', 1)[0]
+
+// Pure, fail-closed evaluation connecting an independent subagent's completed review/audit evidence
+// to a separate authorized GitHub App/bot identity without self-approval, same-device review, or forgery.
+export function evaluatePullAttestation(input: {
+  kind: AttestPullKind
+  pr: {
+    number: number
+    state?: string
+    draft: boolean
+    head: string
+    base: string
+    target: string
+    author?: string
+    labels: readonly string[]
+    mergeable?: string
+    review?: string
+    train?: { fast: string; scope: string; previousFailure: unknown }
+  }
+  expected: { head: string; base: string; target: string }
+  main: { branch: string; sha: string; state: string }
+  policy: Partial<Pick<RepoPolicy, 'excludePullLabels' | 'trainAuthorizedActors' | 'repairAuditors'>>
+  reviewerSlot: string
+  reviewerEnrolledOrRegistered?: boolean
+  reviewerDevice?: string
+  hasRecordedEvidence: boolean
+  authorIdentities: readonly string[]
+  authorDevices: readonly string[]
+  reviewerApp: InstallationPermissionsReport
+  writerBotLogin?: string
+}): PullAttestationEvaluation {
+  const blockingReasons: string[] = []
+  const labelsToApply: ReviewerAttestationLabel[] = []
+  if (input.kind === 'repair_audit' || input.kind === 'repair_audit_and_approve') {
+    labelsToApply.push('queue: repair')
+  }
+  if (input.kind === 'approve' || input.kind === 'repair_audit_and_approve') {
+    labelsToApply.push('queue: approved')
+  }
+
+  const { pr, expected, main, policy, reviewerApp } = input
+  if (pr.state && pr.state !== 'open') blockingReasons.push('pr_not_open')
+  if (pr.draft) blockingReasons.push('pr_is_draft')
+  if (isExcludedPull(pr.labels, policy)) blockingReasons.push('pr_excluded_by_label')
+  if (pr.mergeable !== 'MERGEABLE') {
+    blockingReasons.push(pr.mergeable === 'CONFLICTING' ? 'pr_has_merge_conflicts' : 'pr_mergeability_unverified')
+  }
+  if (pr.review?.toUpperCase() === 'CHANGES_REQUESTED') {
+    blockingReasons.push('pr_has_changes_requested')
+  }
+  if (pr.head.toLowerCase() !== expected.head.toLowerCase()) blockingReasons.push('pr_head_mismatch')
+  if (pr.base.toLowerCase() !== expected.base.toLowerCase()) blockingReasons.push('pr_base_mismatch')
+  if (pr.target !== expected.target) blockingReasons.push('pr_target_mismatch')
+
+  const mainFailing = main.state === 'failed' || main.state === 'cancelled'
+  const isRepairPr = isRepairLabels(pr.labels)
+  const needsRepairAudit = labelsToApply.includes('queue: repair')
+  const fastPassed = pr.train?.fast === 'passed' && !pr.train.previousFailure
+  const fullCiPassed = fastPassed && pr.train?.scope === 'full'
+  let checksVerified = fastPassed
+  if (needsRepairAudit || (mainFailing && isRepairPr)) {
+    if (!isRepairPr) blockingReasons.push('pr_missing_repair_label')
+    if (pr.target !== main.branch) blockingReasons.push('repair_pr_wrong_target_branch')
+    if (pr.base.toLowerCase() !== main.sha.toLowerCase()) blockingReasons.push('repair_pr_stale_base')
+    checksVerified = fullCiPassed
+    if (!fullCiPassed) blockingReasons.push('repair_full_ci_required')
+  } else if (!fastPassed) {
+    blockingReasons.push('pr_checks_not_passed')
+  }
+
+  if (!input.hasRecordedEvidence) blockingReasons.push('missing_recorded_independent_verification_evidence')
+  if (input.reviewerEnrolledOrRegistered === false) {
+    blockingReasons.push('reviewer_slot_not_enrolled_or_registered')
+  }
+
+  const reviewerNorm = input.reviewerSlot.trim().toLowerCase()
+  const reviewerStem = slotStem(input.reviewerSlot)
+  const authorSet = new Set(input.authorIdentities.map((a) => a.trim().toLowerCase()).filter(Boolean))
+  const authorStems = new Set(input.authorIdentities.map((a) => slotStem(a)).filter(Boolean))
+  const authorDeviceSet = new Set(input.authorDevices.map((d) => d.trim().toLowerCase()).filter(Boolean))
+  const reviewerDeviceNorm = input.reviewerDevice?.trim().toLowerCase()
+  if (authorDeviceSet.size > 0 && !reviewerDeviceNorm) {
+    blockingReasons.push('reviewer_device_unverifiable_for_independence')
+  }
+  const sameAuthorOrSlot =
+    !reviewerNorm ||
+    authorSet.has(reviewerNorm) ||
+    (Boolean(reviewerStem) && authorStems.has(reviewerStem)) ||
+    (Boolean(reviewerDeviceNorm) && authorDeviceSet.has(reviewerDeviceNorm))
+  if (sameAuthorOrSlot) blockingReasons.push('reviewer_matches_author_slot_or_device')
+
+  if (!reviewerApp.configured) {
+    blockingReasons.push('reviewer_app_not_configured')
+  } else if (!reviewerApp.verified || !reviewerApp.repoMatch) {
+    blockingReasons.push(reviewerApp.error ?? 'reviewer_app_unverified')
+  } else if (reviewerApp.suspended) {
+    blockingReasons.push('reviewer_app_suspended')
+  } else {
+    if (!reviewerApp.botLogin) blockingReasons.push('reviewer_app_bot_login_unknown')
+    if (reviewerApp.missingForReviewerAttestation.length) {
+      for (const perm of reviewerApp.missingForReviewerAttestation) {
+        blockingReasons.push('reviewer_app_missing_permission:' + perm)
+      }
+    }
+    if (labelsToApply.includes('queue: approved') && !reviewerApp.capabilities.independentReview) {
+      blockingReasons.push('reviewer_app_not_opted_in_for_independentReview')
+    }
+    if (labelsToApply.includes('queue: repair') && !reviewerApp.capabilities.repairAudit) {
+      blockingReasons.push('reviewer_app_not_opted_in_for_repairAudit')
+    }
+    const botLc = reviewerApp.botLogin?.toLowerCase()
+    const prAuthorLc = pr.author?.trim().toLowerCase()
+    if (botLc && prAuthorLc && botLc === prAuthorLc) {
+      blockingReasons.push('reviewer_app_matches_pr_author')
+    }
+    const writerBotLc = input.writerBotLogin?.trim().toLowerCase()
+    if (botLc && writerBotLc && botLc === writerBotLc) {
+      blockingReasons.push('reviewer_app_same_as_writer_app')
+    }
+    const authorizedActors = new Set(
+      (policy.trainAuthorizedActors ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean),
+    )
+    const repairAuditors = new Set(
+      (policy.repairAuditors ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean),
+    )
+    const effectiveAuditors = repairAuditors.size ? repairAuditors : authorizedActors
+    if (labelsToApply.includes('queue: approved') && (!botLc || !authorizedActors.has(botLc))) {
+      blockingReasons.push('reviewer_app_not_in_trainAuthorizedActors')
+    }
+    if (labelsToApply.includes('queue: repair') && (!botLc || !effectiveAuditors.has(botLc))) {
+      blockingReasons.push('reviewer_app_not_in_repairAuditors')
+    }
+  }
+
+  const independenceVerified =
+    !sameAuthorOrSlot &&
+    input.reviewerEnrolledOrRegistered !== false &&
+    !(authorDeviceSet.size > 0 && !reviewerDeviceNorm) &&
+    !blockingReasons.includes('reviewer_app_matches_pr_author') &&
+    !blockingReasons.includes('reviewer_app_same_as_writer_app') &&
+    input.hasRecordedEvidence
+  return {
+    eligible: blockingReasons.length === 0,
+    labelsToApply,
+    blockingReasons,
+    checksVerified,
+    independenceVerified,
+    reviewerSlot: input.reviewerSlot,
+    ...(reviewerApp.botLogin ? { botLogin: reviewerApp.botLogin } : {}),
+  }
+}
+
 type Args = {
   repo: string
   issueDigest?: string
   revalidate?: boolean
   repair?: boolean
   repairOnly?: boolean
-  gates?: ('review' | 'linux' | 'macos' | 'windows')[]
+  repairBase?: string
+  delivery?: RepairMode
+  gates?: string[]
   waitSeconds?: number
   signal?: AbortSignal
   wakeFile?: string
@@ -142,12 +482,16 @@ type Args = {
   pull?: number
   ifApproved?: readonly number[]
   account?: string
-  mode?: 'cache' | 'live'
+  mode?: 'cache' | 'live' | 'auto' | 'build_only' | 'inspect' | 'edit'
+  dispatchedAt?: number
   capability?: string
   number?: number
   maxActive?: number | null
   limit?: number
   owner?: string
+  author?: string
+  paths?: string[]
+  newHead?: string
   scope?: Ticket['scope']
   requestId?: string
   revision?: string
@@ -156,16 +500,53 @@ type Args = {
   stopped?: boolean
   head?: string
   base?: string
-  outcome?: 'inspected' | 'blocked' | 'released'
+  outcome?: 'inspected' | 'updated' | 'blocked' | 'released'
   evidence?: string
+  timings?: Record<string, number>
+  cache?: { status: 'hit' | 'miss' | 'partial' | 'unknown'; isolatedOutput?: boolean }
+  failure?: import('./candidates.ts').FailureDiagnostic
+  verifiedConsumers?: string[]
+  reverifyOnDescendant?: boolean
+  progress?: ProgressInput
+  inheritedFailure?: InheritedFailureAttestation
+  watch?: boolean
+  writerInstanceId?: string
+  pauseObserved?: boolean
+  callCancelled?: boolean
+  orchestratorState?: ExternalOrchestratorState
+  afterEventId?: number
+  consumerId?: string
+  attestKind?: AttestPullKind
+  target?: string
+  reviewerSlot?: string
+  summary?: string
+  verifiedFiles?: string[]
+  checksObserved?: string[]
+  failingSha?: string
+  rootCauseVerified?: boolean
+  scopeBounded?: boolean
+  fullCiVerified?: boolean
 }
 let db: DatabaseSync
+// Strictly in-flight coalescing (deleted immediately on settle, never cached) to avoid parallel
+// worker/dashboard calls firing duplicate GraphQL queries and tripping GitHub secondary rate limits.
+const inFlightOverviews = new Map<string, Promise<Awaited<ReturnType<typeof overview>>>>()
+const writerProbeCache = new Map<
+  string,
+  {
+    at: number
+    appReport?: InstallationPermissionsReport
+    localGhReport?: LocalGhWriterReport
+  }
+>()
+const WRITER_PROBE_CACHE_MS = 5 * 60_000
 function coordinator(repo: string, account: string) {
   if (!configuredFor(repo, account)) return null
   if (!db) {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 })
     db = new DatabaseSync(join(dataDir, 'coordination.sqlite'))
-    db.exec('PRAGMA busy_timeout=5000')
+    db.exec('PRAGMA busy_timeout=15000')
+    db.exec('PRAGMA journal_mode=WAL')
   }
   return reservations(db, repo)
 }
@@ -205,14 +586,115 @@ export function implementationStep(readOnly: boolean) {
     : { next: 'implement' }
 }
 
+type InheritedFailureProjection = InheritedFailureAttestation & {
+  advisoryOnly: true
+  status: 'waiting_for_main_recovery' | 'ready_to_reverify_after_main_recovery'
+  additionalNonInheritedFailures: string[]
+  doNotDuplicateFixOnPull: boolean
+  nextAdvisory: string
+}
+
+const isHardCheckFailureResult = (result: string) =>
+  !['pending', 'cancelled', 'success', 'neutral', 'skipped'].includes(result.toLowerCase())
+
+function projectInheritedFailure(input: {
+  attestation: InheritedFailureAttestation | undefined
+  stale: boolean
+  targetBranch: string
+  defaultBranch: string
+  mainSha: string
+  mainState: string
+  mainProblems: readonly { name: string; result: string }[]
+  prFailedChecks: readonly string[]
+  deferredPolicyCheckName?: string
+  deferred?: boolean
+  conflicting?: boolean
+  review?: string
+}): InheritedFailureProjection | undefined {
+  const { attestation: inf, stale, targetBranch, defaultBranch, mainSha, mainState, mainProblems, prFailedChecks } = input
+  if (!inf || stale || !targetBranch || !defaultBranch || targetBranch !== defaultBranch) return undefined
+  const checkFailingOnPr = prFailedChecks.some((c) => c.toLowerCase() === inf.checkName.toLowerCase())
+  if (!checkFailingOnPr) return undefined
+  const mainFailing = mainState === 'failed' || mainState === 'cancelled'
+  const mainMatchesFailing = mainSha.toLowerCase() === inf.failingMainSha.toLowerCase() && mainFailing
+  const checkFailingOnMain = mainProblems.some(
+    (prob) => prob.name.toLowerCase() === inf.checkName.toLowerCase() && isHardCheckFailureResult(prob.result),
+  )
+  const mainRecovered = mainSha.toLowerCase() !== inf.failingMainSha.toLowerCase() && mainState === 'passed'
+  if (!(mainMatchesFailing && checkFailingOnMain) && !mainRecovered) return undefined
+  const status = mainMatchesFailing
+    ? ('waiting_for_main_recovery' as const)
+    : ('ready_to_reverify_after_main_recovery' as const)
+  const policyCheckLc = input.deferredPolicyCheckName?.toLowerCase()
+  const additionalNonInheritedFailures = prFailedChecks.filter((c) => {
+    const lc = c.toLowerCase()
+    if (lc === inf.checkName.toLowerCase()) return false
+    if (input.deferred && policyCheckLc && lc === policyCheckLc) return false
+    return true
+  })
+  const reviewBlocked = input.review?.toUpperCase() === 'CHANGES_REQUESTED'
+  const doNotDuplicateFixOnPull =
+    status === 'waiting_for_main_recovery' &&
+    additionalNonInheritedFailures.length === 0 &&
+    !input.conflicting &&
+    !reviewBlocked
+  const nextAdvisory =
+    status === 'waiting_for_main_recovery'
+      ? doNotDuplicateFixOnPull
+        ? 'Advisory only (does not relax checks or approval): verified inherited failure from failing ' +
+          defaultBranch +
+          ' ' +
+          inf.failingMainSha.slice(0, 7) +
+          '; wait for main recovery and re-verify on the updated target branch instead of duplicating the repair on this PR.'
+        : 'Advisory only (does not relax checks or approval): ' +
+          inf.checkName +
+          ' is inherited from failing ' +
+          defaultBranch +
+          ' ' +
+          inf.failingMainSha.slice(0, 7) +
+          (additionalNonInheritedFailures.length
+            ? ', but this PR also has non-inherited failure(s): ' + additionalNonInheritedFailures.join(', ') + '.'
+            : ', but this PR still has its own merge conflict or requested review changes to address.')
+      : 'Advisory only (does not relax checks or approval): ' +
+        defaultBranch +
+        ' recovered at ' +
+        mainSha.slice(0, 7) +
+        '; re-verify this PR against the recovered target branch.'
+  return {
+    ...inf,
+    advisoryOnly: true,
+    status,
+    additionalNonInheritedFailures,
+    doNotDuplicateFixOnPull,
+    nextAdvisory,
+  }
+}
+
 export async function coordinate(action: string, args: Args, slot?: string): Promise<unknown> {
   const repo = args.repo.toLowerCase()
   repository(repo)
   const statusInfo = await auth('status', repo)
   const { id, readOnly } = statusInfo
   const directLanding = Boolean(statusInfo.directLanding)
-  const directAction = ['candidate_submit', 'integrate'].includes(action)
-  if (readOnly && (args.apply || ['start', 'submit', 'verify_main'].includes(action) || (directAction && !directLanding)))
+  const trainExecutionAuth = Boolean(statusInfo.trainExecution)
+  const canEditPull = !readOnly || directLanding
+  const directAction =
+    ['candidate_submit', 'submit'].includes(action) ||
+    (action === 'claim_pull' && args.mode === 'edit') ||
+    (action === 'finish_pull' && args.outcome === 'updated')
+  const policy = repoPolicy(repo)
+  const localGhTrainAuthorized =
+    policy.trainExecution === true &&
+    policy.trainWriterAuth === 'local_gh' &&
+    process.env.BAKERY_WRITER_REPO?.toLowerCase() === repo
+  const integrateAuthorized = !readOnly || directLanding || trainExecutionAuth || localGhTrainAuthorized
+  if (
+    readOnly &&
+    ((args.apply && action !== 'attest_pull') ||
+      ['start', 'verify_main'].includes(action) ||
+      (action === 'integrate' && !integrateAuthorized) ||
+      (directAction && !directLanding))
+  )
     throw Error('Read-only installation. Use reservations and planning only.')
   if (args.account && args.account !== (id || 'public')) throw Error('Account changed. Reopen Bakery.')
   const get = (path: string) => (id ? api(id, path) : publicGet(path))
@@ -243,25 +725,638 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       throw Error('Assignment not confirmed. Refresh the issue.')
     return { intent: args.capability, number: args.number, dispatched: false }
   }
+  if (action === 'preflight') {
+    let fleetCfg
+    if (process.env.BAKERY_FLEET_FILE) {
+      try {
+        const { fleetConfig } = await import('./landing.ts')
+        fleetCfg = fleetConfig(repo)
+      } catch {
+        // Ignore unrelated fleet file.
+      }
+    }
+    const effectivePolicy = repoPolicy(repo, fleetCfg)
+    const localConf = coordinator(repo, id)
+    const { readLocalWriterHeartbeat } = await import('./fleet.ts')
+    const writerHeartbeat = readLocalWriterHeartbeat(repo, { db: localConf ? db : null })
+    const writerConfiguredHere =
+      Boolean(fleetCfg) || process.env.BAKERY_WRITER_REPO?.toLowerCase() === repo
+    const trainWriterAuth = effectivePolicy.trainWriterAuth ?? 'installation'
+    const expectedGhAccount =
+      effectivePolicy.trainWriterAccount ?? process.env.BAKERY_TRAIN_WRITER_ACCOUNT?.trim() ?? undefined
+    const [repoMeta, snapshot, writerApp, reviewerApp, localGhWriter] = await Promise.all([
+      get(root).catch(() => null),
+      id ? overview(get, repo, repository(repo, id), { policy: effectivePolicy }).catch(() => null) : Promise.resolve(null),
+      inspectInstallationPermissions(process.env.BAKERY_INSTALLATION_FILE, repo),
+      inspectInstallationPermissions(process.env.BAKERY_REVIEWER_INSTALLATION_FILE, repo),
+      trainWriterAuth === 'local_gh' || writerConfiguredHere
+        ? inspectLocalGhTrainWriter(repo, { expectedAccount: expectedGhAccount })
+        : Promise.resolve(null),
+    ])
+    const allowedMergeMethods: ('merge' | 'squash' | 'rebase')[] = []
+    if (repoMeta) {
+      if (repoMeta.allow_merge_commit === true) allowedMergeMethods.push('merge')
+      if (repoMeta.allow_squash_merge === true) allowedMergeMethods.push('squash')
+      if (repoMeta.allow_rebase_merge === true) allowedMergeMethods.push('rebase')
+    } else if (localGhWriter?.verified && localGhWriter.allowedMergeMethods.length) {
+      allowedMergeMethods.push(...localGhWriter.allowedMergeMethods)
+    }
+    const repoMetaVerified = Boolean(repoMeta) || Boolean(localGhWriter?.verified && allowedMergeMethods.length > 0)
+    const snapshotVerified = Boolean(snapshot && !snapshot.truncated)
+    const openRepairRawPulls = (snapshot?.pulls ?? []).filter((p) => isRepairLabels(p.labels))
+    const enrolledSlots = readEnrolledSlotsReadOnly(localConf ? db : null, repo, fleetCfg)
+    const trainApprovalMode = effectivePolicy.trainApprovalMode ?? 'github_labels'
+    const independentReviewAuthority =
+      trainApprovalMode === 'independent_subagent'
+        ? summarizeIndependentSlotAuthority(
+            localConf ? db : null,
+            repo,
+            effectivePolicy,
+            enrolledSlots,
+            openRepairRawPulls,
+          )
+        : undefined
+    const bakeryAuthForPreflight =
+      trainApprovalMode === 'independent_subagent' && localConf && snapshotVerified
+        ? evaluateBakeryPullAuthority(db, repo, openRepairRawPulls, effectivePolicy, enrolledSlots)
+        : { approvals: [], repairAudits: [] }
+    const openRepairPulls = openRepairRawPulls.map((p) => {
+      const verifiedAppr = approval(p, bakeryAuthForPreflight.approvals)
+      const verifiedAudit = repairAudit(p, bakeryAuthForPreflight.repairAudits)
+      const dualConflict = Boolean(
+        verifiedAppr && verifiedAudit && sameDualControlHostOrDevice(verifiedAppr, verifiedAudit),
+      )
+      const hasBakeryApproval = Boolean(verifiedAppr && !dualConflict)
+      const hasBakeryRepairAudit = Boolean(verifiedAudit && !dualConflict)
+      return {
+        number: p.number,
+        head: p.head,
+        base: p.base,
+        ...(p.author ? { author: p.author } : {}),
+        fullCiPassed: Boolean(p.train?.fast === 'passed' && !p.train.previousFailure && p.train.scope === 'full'),
+        hasAuditRepairLabel: p.labels.includes('queue: repair'),
+        ...(trainApprovalMode === 'independent_subagent'
+          ? {
+              hasBakeryApproval,
+              hasBakeryRepairAudit,
+              ...(dualConflict ? { dualControlConflict: true } : {}),
+            }
+          : {}),
+      }
+    })
+    const trainExecutor = diagnoseTrainExecutor({
+      policy: effectivePolicy,
+      writerConfiguredHere,
+      writerHeartbeat,
+      installationTrainEnabled: writerApp.capabilities.trainExecution,
+      localGhTrainVerified: localGhWriter?.capabilities.trainExecution ?? false,
+      ...(allowedMergeMethods.length ? { allowedMergeMethods } : {}),
+      repairPullAuthors: openRepairPulls,
+      ...(independentReviewAuthority ? { independentSlotAuthority: independentReviewAuthority } : {}),
+    })
+    const configuredMergeMethod = effectivePolicy.trainMergeMethod ?? 'merge'
+    const mergeMethodAllowed =
+      repoMetaVerified && allowedMergeMethods.includes(configuredMergeMethod)
+    const directRepairAfterShaLineage = snapshotVerified
+      ? await verifyDirectRepairAfterShaLineage(get, root, effectivePolicy, snapshot?.main.sha)
+      : effectivePolicy.repairMode !== 'pull_request' && effectivePolicy.directRepairAfterSha
+        ? ('unknown' as const)
+        : undefined
+    const effectiveRepairForCurrentMain = effectiveRepairMode(effectivePolicy, directLanding, {
+      failingSha: snapshotVerified ? snapshot?.main.sha : undefined,
+      hasOpenRepairPull: openRepairPulls.length > 0,
+      directRepairAfterShaLineage,
+    })
+    const blockingGaps: string[] = [...trainExecutor.missingPrerequisites]
+    if (!repoMetaVerified) blockingGaps.push('github_repo_metadata_unverifiable')
+    if (!snapshotVerified) blockingGaps.push('github_board_snapshot_unverifiable')
+    if (
+      writerApp.botLogin &&
+      reviewerApp.botLogin &&
+      writerApp.botLogin.toLowerCase() === reviewerApp.botLogin.toLowerCase()
+    ) {
+      blockingGaps.push('reviewer_app_same_as_writer_app')
+    }
+    if (trainWriterAuth === 'installation' && writerApp.verified && writerApp.missingForTrainExecution.length) {
+      for (const p of writerApp.missingForTrainExecution) {
+        const code = `writer_app_missing_permission:${p}`
+        if (!blockingGaps.includes(code)) blockingGaps.push(code)
+      }
+    }
+    if (trainWriterAuth === 'local_gh' && localGhWriter && !localGhWriter.capabilities.trainExecution) {
+      for (const p of localGhWriter.missingPermissions) {
+        const code = `local_gh_writer:${p}`
+        if (!blockingGaps.includes(code)) blockingGaps.push(code)
+      }
+    }
+    const reviewerDistinctFromWriterApp =
+      !writerApp.botLogin ||
+      !reviewerApp.botLogin ||
+      writerApp.botLogin.toLowerCase() !== reviewerApp.botLogin.toLowerCase()
+    const reviewerBotAuthorized = Boolean(
+      snapshotVerified &&
+        reviewerDistinctFromWriterApp &&
+        reviewerApp.capabilities.independentReview &&
+        reviewerApp.botLogin &&
+        (effectivePolicy.trainAuthorizedActors ?? []).some(
+          (a) => a.trim().toLowerCase() === reviewerApp.botLogin!.toLowerCase(),
+        ) &&
+        openRepairPulls.every(
+          (p) => !p.author || p.author.trim().toLowerCase() !== reviewerApp.botLogin!.toLowerCase(),
+        ),
+    )
+    const readyForAutoTrain = Boolean(
+      repoMetaVerified &&
+        snapshotVerified &&
+        trainExecutor.active &&
+        mergeMethodAllowed &&
+        trainExecutor.hasEligibleNonAuthorApprover !== false &&
+        trainExecutor.hasEligibleNonAuthorRepairAuditor !== false,
+    )
+    const readyForIndependentSubagentAttestation =
+      trainApprovalMode === 'independent_subagent'
+        ? Boolean(
+            snapshotVerified &&
+              independentReviewAuthority?.hasEligibleReviewerSlot &&
+              independentReviewAuthority?.hasEligibleRepairAuditorSlot &&
+              independentReviewAuthority?.hasDistinctReviewerAndAuditorPair,
+          )
+        : reviewerBotAuthorized
+    const directRepairLineageValidForFuture =
+      !effectivePolicy.directRepairAfterSha ||
+      (snapshotVerified &&
+        (directRepairAfterShaLineage === 'same' || directRepairAfterShaLineage === 'descendant'))
+    if (
+      effectivePolicy.repairMode !== 'pull_request' &&
+      effectivePolicy.directRepairAfterSha &&
+      snapshotVerified &&
+      !directRepairLineageValidForFuture &&
+      directRepairAfterShaLineage
+    ) {
+      blockingGaps.push(`direct_repair_after_sha_lineage:${directRepairAfterShaLineage}`)
+    }
+    const readyForFutureDirectRepair = Boolean(
+      (directLanding ||
+        writerApp.capabilities.directLanding ||
+        (writerHeartbeat.liveness === 'live' && writerHeartbeat.heartbeat?.directLanding)) &&
+        effectivePolicy.repairMode === 'direct' &&
+        directRepairLineageValidForFuture,
+    )
+    const nextSteps: string[] = []
+    if (!effectivePolicy.trainExecution) {
+      nextSteps.push('Keep PR write authority separate from independent non-author approval; opt in with trainExecution: true only after verifying prerequisites.')
+    }
+    if (trainWriterAuth === 'installation' && writerApp.missingForTrainExecution.length) {
+      nextSteps.push(
+        `Writer GitHub App lacks ${writerApp.missingForTrainExecution.join(', ')}. Either update App permissions & accept on installation, OR set trainWriterAuth: "local_gh" in per-repo policy to use the single coordinator host's authenticated gh account without expanding App permissions.`,
+      )
+    }
+    if (trainWriterAuth === 'local_gh' && localGhWriter && !localGhWriter.capabilities.trainExecution) {
+      nextSteps.push(
+        `Verify local gh authentication and repository push/PR write access on the single integrate writer (${localGhWriter.missingPermissions.join(', ')}). Never switch accounts implicitly.`,
+      )
+    }
+    if (
+      trainExecutor.hasEligibleNonAuthorApprover === false ||
+      trainExecutor.hasEligibleNonAuthorRepairAuditor === false
+    ) {
+      nextSteps.push(
+        trainApprovalMode === 'independent_subagent'
+          ? 'Configure designated independent repair auditor slot(s) via repairAuditorSlots (or enroll an audit role) and ensure at least two distinct active enrolled non-implementer slots exist for bakery_pull_verdict(kind="repair_audit") and bakery_pull_verdict(kind="approve"). Never self-approve or spoof GitHub labels.'
+          : 'Configure an authorized GitHub identity distinct from PR authors in trainAuthorizedActors / repairAuditors (either a separate human/service account or an optional separate Reviewer GitHub App via BAKERY_REVIEWER_INSTALLATION_FILE + bakery_attest_pull), OR opt into trainApprovalMode: "independent_subagent" with repairAuditorSlots for Bakery-verified independent subagent verdicts. Never self-approve.',
+      )
+    }
+    if (openRepairPulls.length && effectivePolicy.repairMode === 'direct') {
+      nextSteps.push(
+        `Open repair PR(s) (${openRepairPulls.map((p) => '#' + p.number).join(', ')}) are preserved under PR audit/approval; direct repair applies only to future strict-descendant failing SHAs (set directRepairAfterSha to pin the transition explicitly).`,
+      )
+    }
+    if (
+      effectivePolicy.repairMode !== 'pull_request' &&
+      effectivePolicy.directRepairAfterSha &&
+      (directRepairAfterShaLineage === 'ancestor' ||
+        directRepairAfterShaLineage === 'diverged' ||
+        directRepairAfterShaLineage === 'unknown')
+    ) {
+      nextSteps.push(
+        `directRepairAfterSha (${effectivePolicy.directRepairAfterSha.slice(0, 7)}) lineage is "${directRepairAfterShaLineage}" relative to current ${effectivePolicy.branch ?? snapshot?.branch ?? 'main'}${snapshot?.main.sha ? ' ' + snapshot.main.sha.slice(0, 7) : ''}; failing-main repairs stay fail-closed on isolated PR mode until the target branch advances to a verified strict descendant.`,
+      )
+    }
+    return {
+      repo,
+      policy: {
+        branch: effectivePolicy.branch ?? snapshot?.branch ?? 'main',
+        trainPolicy: Boolean(effectivePolicy.trainPolicy),
+        trainExecution: Boolean(effectivePolicy.trainExecution),
+        trainApprovalMode,
+        ...(effectivePolicy.trainReviewerSlots?.length ? { trainReviewerSlots: effectivePolicy.trainReviewerSlots } : {}),
+        ...(effectivePolicy.repairAuditorSlots?.length ? { repairAuditorSlots: effectivePolicy.repairAuditorSlots } : {}),
+        trainWriterAuth,
+        ...(effectivePolicy.trainWriterAccount ? { trainWriterAccount: effectivePolicy.trainWriterAccount } : {}),
+        trainMergeMethod: configuredMergeMethod,
+        allowedMergeMethods,
+        mergeMethodAllowed,
+        repairMode: effectivePolicy.repairMode ?? null,
+        ...(effectivePolicy.directRepairAfterSha ? { directRepairAfterSha: effectivePolicy.directRepairAfterSha } : {}),
+        ...(directRepairAfterShaLineage ? { directRepairAfterShaLineage } : {}),
+        effectiveRepairModeForCurrentMain: effectiveRepairForCurrentMain,
+      },
+      writerApp,
+      ...(localGhWriter ? { localGhWriter } : {}),
+      reviewerApp,
+      writer: writerHeartbeat,
+      authority: {
+        trainApprovalMode,
+        configuredAuthorizedActorsCount: trainExecutor.configuredAuthorizedActorsCount,
+        configuredRepairAuditorsCount: trainExecutor.configuredRepairAuditorsCount,
+        hasEligibleNonAuthorApprover: trainExecutor.hasEligibleNonAuthorApprover,
+        hasEligibleNonAuthorRepairAuditor: trainExecutor.hasEligibleNonAuthorRepairAuditor,
+        ...(independentReviewAuthority ? { independentReviewAuthority } : {}),
+        openRepairPulls,
+      },
+      trainExecutor,
+      readyForAutoTrain,
+      readyForIndependentSubagentAttestation,
+      readyForFutureDirectRepair,
+      blockingGaps,
+      nextSteps,
+      runtime: runtimeStatus(),
+    }
+  }
+  if (action === 'attest_pull') {
+    const localConf = coordinator(repo, id)
+    if (!localConf || !id || !(await designated(repo, get, coordinatorLabel())))
+      throw Error('Use the designated BAKERY_COORDINATOR and sign in to attest a pull request.')
+    const number = args.number
+    const head = args.head?.trim()
+    const base = args.base?.trim()
+    const target = args.target?.trim()
+    const reviewerSlot = (args.reviewerSlot ?? slot ?? process.env.BAKERY_AGENT)?.trim()
+    const attestKind: AttestPullKind = args.attestKind ?? 'approve'
+    if (!number || !head || !base || !target || !reviewerSlot || !args.evidence?.trim()) {
+      throw Error('attest_pull requires number, head, base, target, reviewerSlot, and evidence.')
+    }
+    let fleetCfg
+    if (process.env.BAKERY_FLEET_FILE) {
+      try {
+        const { fleetConfig } = await import('./landing.ts')
+        fleetCfg = fleetConfig(repo)
+      } catch {
+        // Ignore unrelated fleet file.
+      }
+    }
+    const effectivePolicy = repoPolicy(repo, fleetCfg)
+    const [snapshot, reviewerApp, writerApp] = await Promise.all([
+      overview(get, repo, repository(repo, id), { policy: effectivePolicy }),
+      inspectInstallationPermissions(process.env.BAKERY_REVIEWER_INSTALLATION_FILE, repo),
+      inspectInstallationPermissions(process.env.BAKERY_INSTALLATION_FILE, repo),
+    ])
+    if (snapshot.truncated || (await auth('status')).id !== id)
+      throw Error('Refresh the live PR snapshot before attesting.')
+    const livePr = snapshot.pulls.find((p) => p.number === number)
+    if (!livePr) throw Error(`Open PR #${number} not found in live snapshot.`)
+    const inspLedger = inspections(db, repo)
+    const inspRecord = inspLedger.peek(number)
+    const hasInspectedRecord = Boolean(
+      inspRecord &&
+        inspRecord.outcome === 'inspected' &&
+        !inspRecord.inheritedFailure &&
+        inspRecord.owner.trim().toLowerCase() === reviewerSlot.toLowerCase() &&
+        inspRecord.head.toLowerCase() === head.toLowerCase() &&
+        inspRecord.base.toLowerCase() === base.toLowerCase() &&
+        (!inspRecord.target || inspRecord.target === target),
+    )
+    const teamSummary = team(db, repo).summary(snapshot.pulls)
+    const matchingTeamChecks = teamSummary.checks.filter(
+      (c) =>
+        c.number === number &&
+        c.head.toLowerCase() === head.toLowerCase() &&
+        c.base.toLowerCase() === base.toLowerCase(),
+    )
+    const requiredSlices = livePr.profile?.slices?.length ? livePr.profile.slices : ['inspect']
+    const hasTeamPass = Boolean(
+      livePr.target === target &&
+        !matchingTeamChecks.some((c) => c.outcome === 'blocked') &&
+        matchingTeamChecks.some(
+          (c) => c.outcome === 'pass' && c.agent.trim().toLowerCase() === reviewerSlot.toLowerCase(),
+        ) &&
+        requiredSlices.every((slice) =>
+          matchingTeamChecks.some((c) => c.outcome === 'pass' && c.check === slice),
+        ),
+    )
+    const authorIdentities: string[] = []
+    if (livePr.author) authorIdentities.push(livePr.author)
+    for (const ed of inspLedger.updatedEditors()) {
+      if (ed.number === number && ed.newHead.toLowerCase() === head.toLowerCase()) {
+        authorIdentities.push(ed.owner)
+      }
+    }
+    for (const rep of teamSummary.work) {
+      if (rep.number === number || livePr.issues.includes(rep.issue)) {
+        authorIdentities.push(rep.agent)
+      }
+    }
+    for (const cl of localConf.list()) {
+      if (livePr.issues.includes(cl.number)) authorIdentities.push(cl.owner)
+    }
+    const { candidates: createQueue } = await import('./candidates.ts')
+    for (const cand of createQueue(db, repo, { gates: effectivePolicy.gates }).list()) {
+      if (livePr.issues.includes(cand.claim.number)) authorIdentities.push(cand.claim.owner)
+    }
+    const { fleetSlots } = await import('./fleet.ts')
+    const allSlots = fleetSlots(db, repo).list(fleetCfg)
+    const enrolledReviewer = allSlots.find(
+      (s) =>
+        !s.revoked &&
+        s.roles.some((r) => r !== 'build') &&
+        (s.slot.toLowerCase() === reviewerSlot.toLowerCase() || slotStem(s.slot) === slotStem(reviewerSlot)),
+    )
+    const registeredTeamVerifier = teamSummary.roster.some(
+      (m) => m.role === 'verify' && m.agent.toLowerCase() === reviewerSlot.toLowerCase(),
+    )
+    const reviewerEnrolledOrRegistered = Boolean(enrolledReviewer || registeredTeamVerifier)
+    const deviceFor = (ident: string) =>
+      allSlots.find((s) => s.slot.toLowerCase() === ident.toLowerCase() || slotStem(s.slot) === slotStem(ident))
+        ?.device
+    const reviewerDevice = enrolledReviewer?.device ?? deviceFor(reviewerSlot)
+    const authorDevices = authorIdentities
+      .map((a) => deviceFor(a))
+      .filter((d): d is string => Boolean(d))
+
+    const evalResult = evaluatePullAttestation({
+      kind: attestKind,
+      pr: {
+        number: livePr.number,
+        state: 'open',
+        draft: livePr.draft,
+        head: livePr.head,
+        base: livePr.base,
+        target: livePr.target,
+        author: livePr.author,
+        labels: livePr.labels,
+        mergeable: livePr.mergeable,
+        review: livePr.review,
+        train: livePr.train,
+      },
+      expected: { head, base, target },
+      main: { branch: snapshot.branch, sha: snapshot.main.sha, state: snapshot.main.state },
+      policy: effectivePolicy,
+      reviewerSlot,
+      reviewerEnrolledOrRegistered,
+      reviewerDevice,
+      hasRecordedEvidence: hasInspectedRecord || hasTeamPass,
+      authorIdentities,
+      authorDevices,
+      reviewerApp,
+      ...(writerApp.botLogin ? { writerBotLogin: writerApp.botLogin } : {}),
+    })
+    const evidenceSummary = args.evidence.trim().slice(0, 500)
+    if (!args.apply) {
+      return {
+        dryRun: true as const,
+        applied: false as const,
+        number,
+        head,
+        base,
+        target,
+        kind: attestKind,
+        evidenceSummary,
+        ...evalResult,
+      }
+    }
+    if (!evalResult.eligible) {
+      throw Error('Pull attestation refused: ' + evalResult.blockingReasons.join(', '))
+    }
+    const prRecheck = await get(root + '/pulls/' + number)
+    if (
+      prRecheck.state !== 'open' ||
+      prRecheck.draft ||
+      String(prRecheck.head?.sha ?? '').toLowerCase() !== head.toLowerCase() ||
+      String(prRecheck.base?.ref ?? '') !== target ||
+      (await auth('status')).id !== id ||
+      !(await designated(repo, get, coordinatorLabel()))
+    ) {
+      throw Error('PR changed before attestation label write. Re-verify on the new head.')
+    }
+    const attestor = installationReviewerAttestor(process.env.BAKERY_REVIEWER_INSTALLATION_FILE!, repo)
+    const applied = await attestor.applyLabels(number, evalResult.labelsToApply)
+    const refreshed = await overview(get, repo, repository(repo, id), { policy: effectivePolicy })
+    const refreshedPr = refreshed.pulls.find((p) => p.number === number)
+    if (!refreshedPr || refreshedPr.head.toLowerCase() !== head.toLowerCase()) {
+      throw Error('PR head changed during attestation. Re-verify on GitHub.')
+    }
+    const verifiedAuth = await readTrainAuthority(get, root, [refreshedPr], effectivePolicy)
+    const botLc = evalResult.botLogin!.toLowerCase()
+    const approvedVerified =
+      !applied.labels.includes('queue: approved') ||
+      verifiedAuth.approvals.some(
+        (e) =>
+          e.number === number &&
+          e.action === 'approve' &&
+          e.authorized &&
+          e.head.toLowerCase() === head.toLowerCase() &&
+          e.actor.toLowerCase() === botLc,
+      )
+    const repairAuditVerified =
+      !applied.labels.includes('queue: repair') ||
+      verifiedAuth.repairAudits.some(
+        (e) =>
+          e.number === number &&
+          e.action === 'designate' &&
+          e.authorized &&
+          e.head.toLowerCase() === head.toLowerCase() &&
+          e.actor.toLowerCase() === botLc,
+      )
+    if (!approvedVerified || !repairAuditVerified) {
+      throw Error(
+        `Attestation label write could not be verified on live GitHub PR #${number} timeline for ${evalResult.botLogin} on head ${head.slice(0, 7)} (pre-existing label by another actor, unauthorized actor, or truncated timeline).`,
+      )
+    }
+    try {
+      recordObservedAuthorityEvents(db, repo, {
+        approvals: applied.labels.includes('queue: approved')
+          ? [{ number, head, actor: evalResult.botLogin! }]
+          : [],
+        repairAudits: applied.labels.includes('queue: repair')
+          ? [{ number, head, actor: evalResult.botLogin! }]
+          : [],
+      })
+    } catch {
+      // Best-effort authority wake event recording.
+    }
+    return {
+      applied: true as const,
+      verifiedOnGitHubTimeline: true as const,
+      number,
+      head,
+      base,
+      target,
+      kind: attestKind,
+      botLogin: evalResult.botLogin,
+      labelsApplied: applied.labels,
+      reviewerSlot,
+      evidenceSummary,
+    }
+  }
   if (action === 'train') {
-    if (repo !== bakeNative || !id) throw Error('Sign in and select a repository with a train policy.')
-    const snapshot = await overview(get, repo, repository(repo, id))
+    let fleetCfg
+    if (process.env.BAKERY_FLEET_FILE) {
+      try {
+        const { fleetConfig } = await import('./landing.ts')
+        fleetCfg = fleetConfig(repo)
+      } catch {
+        // Ignore unrelated fleet file when previewing another repository.
+      }
+    }
+    const effectivePolicy = repoPolicy(repo, fleetCfg)
+    if (!effectivePolicy.trainPolicy || !id)
+      throw Error('Sign in and select a repository with a train policy.')
+    const [snapshot, repoMeta] = await Promise.all([
+      overview(get, repo, repository(repo, id), { policy: effectivePolicy }),
+      get(root).catch(() => null),
+    ])
     if (snapshot.truncated || (await auth('status')).id !== id) throw Error('Refresh the train snapshot.')
     const { branch, main, pulls } = snapshot
     if (args.ifApproved?.some((n) => !pulls.some((p) => p.number === n))) throw Error('Refresh open PRs.')
-    return planTrains(pulls, { branch, sha: main.sha, state: main.state }, [], args.ifApproved)
+    const allowedMergeMethods: ('merge' | 'squash' | 'rebase')[] = []
+    if (repoMeta) {
+      if (repoMeta.allow_merge_commit === true) allowedMergeMethods.push('merge')
+      if (repoMeta.allow_squash_merge === true) allowedMergeMethods.push('squash')
+      if (repoMeta.allow_rebase_merge === true) allowedMergeMethods.push('rebase')
+    }
+    const localConf = coordinator(repo, id)
+    const landedRiders = localConf ? listLandedTrainRiders(db, repo) : []
+    const landedHeads = localConf ? landedRiderHeadSet(db, repo) : undefined
+    const trainSlots = readEnrolledSlotsReadOnly(localConf ? db : null, repo, fleetCfg)
+    const authority = await readEffectiveTrainAuthority(
+      localConf ? db : null,
+      get,
+      root,
+      repo,
+      pulls,
+      effectivePolicy,
+      trainSlots,
+    )
+    const planned = planTrains(
+      pulls,
+      { branch, sha: main.sha, state: main.state },
+      authority.approvals,
+      args.ifApproved,
+      {
+        deviceRules: effectivePolicy.deviceRules,
+        excludePullLabels: effectivePolicy.excludePullLabels,
+        repairAudits: authority.repairAudits,
+        landedRiderHeads: landedHeads,
+        trainApprovalMode: effectivePolicy.trainApprovalMode,
+      },
+    )
+    if (localConf && !args.ifApproved?.length) {
+      try {
+        recordObservedAuthorityEvents(db, repo, {
+          approvals: planned.verifiedApprovals,
+          repairAudits: planned.verifiedRepairAudits,
+        })
+      } catch {
+        // Best-effort authority wake event recording.
+      }
+    }
+    const activeTrain = localConf ? activeTrainRun(db, repo) : null
+    const writerConfiguredHere =
+      Boolean(fleetCfg) || process.env.BAKERY_WRITER_REPO?.toLowerCase() === repo
+    const { readLocalWriterHeartbeat } = await import('./fleet.ts')
+    const writerHeartbeat = readLocalWriterHeartbeat(repo, { db: localConf ? db : null })
+    const installationTrainEnabled = installationSupportsTrainExecution(
+      process.env.BAKERY_INSTALLATION_FILE,
+      repo,
+    )
+    const openRepairRawForTrain = pulls.filter((p) => isRepairLabels(p.labels))
+    const repairPullAuthors = openRepairRawForTrain.map((p) => ({
+      number: p.number,
+      ...(p.author ? { author: p.author } : {}),
+    }))
+    const trainIndSlotAuth =
+      effectivePolicy.trainApprovalMode === 'independent_subagent'
+        ? summarizeIndependentSlotAuthority(
+            localConf ? db : null,
+            repo,
+            effectivePolicy,
+            trainSlots,
+            openRepairRawForTrain,
+          )
+        : undefined
+    const executor = diagnoseTrainExecutor({
+      policy: effectivePolicy,
+      writerConfiguredHere,
+      writerHeartbeat,
+      installationTrainEnabled,
+      ...(allowedMergeMethods.length ? { allowedMergeMethods } : {}),
+      unverifiableActors: authority.unverifiableActors,
+      repairPullAuthors,
+      ...(trainIndSlotAuth ? { independentSlotAuthority: trainIndSlotAuth } : {}),
+    })
+    const openLandedProofs = landedRiders.filter((lr) =>
+      pulls.some((p) => p.number === lr.number && p.head.toLowerCase() === lr.head.toLowerCase()),
+    )
+    return {
+      ...planned,
+      executor,
+      ...(activeTrain ? { activeTrain } : {}),
+      ...(openLandedProofs.length ? { landedTrainRiders: openLandedProofs } : {}),
+      ...(authority.unverifiableActors.length ? { unverifiableActors: authority.unverifiableActors } : {}),
+      ...(authority.truncatedPulls.length ? { truncatedAuthorityPulls: authority.truncatedPulls } : {}),
+    }
   }
-  if (action === 'gate') return gate(get, repo, args.number, id ? repository(repo, id) : undefined)
+  if (action === 'gate') {
+    const result = await gate(get, repo, args.number, id ? repository(repo, id) : undefined, { policy })
+    const localConf = coordinator(repo, id)
+    let inheritedFailure: InheritedFailureProjection | undefined
+    if (localConf && result.head?.sha) {
+      const rec = inspections(db, repo).peek(args.number)
+      if (
+        rec?.inheritedFailure &&
+        (rec.outcome === 'blocked' || rec.outcome === 'inspected') &&
+        rec.head === result.head.sha &&
+        (!rec.target || rec.target === result.target.branch)
+      ) {
+        const prFailedChecks = result.head.problems
+          .filter((c) => isHardCheckFailureResult(c.result))
+          .map((c) => c.name)
+        inheritedFailure = projectInheritedFailure({
+          attestation: rec.inheritedFailure,
+          stale: result.stale,
+          targetBranch: result.target.branch,
+          defaultBranch: result.defaultBranch,
+          mainSha: result.main.sha,
+          mainState: result.main.state,
+          mainProblems: result.main.problems,
+          prFailedChecks,
+          deferredPolicyCheckName: policy.deferredCheckPolicy?.checkName,
+          deferred: Boolean(result.train?.deferred),
+          conflicting: result.next === 'resolve_conflicts',
+          review: result.review,
+        })
+      }
+    }
+    return { ...result, ...(inheritedFailure ? { inheritedFailure } : {}), runtime: runtimeStatus() }
+  }
   const configured = coordinator(repo, id)
   if (action === 'wait') {
     if (!configured) throw Error('Connect to the designated coordinator.')
-    return team(db, repo).wait(args.cursor, args.seconds ?? 20)
+    return team(db, repo).wait(args.cursor, args.seconds ?? 20, args.signal, {
+      afterEventId: args.afterEventId,
+      consumerId: args.consumerId,
+      wakeFile: args.wakeFile,
+    })
   }
   if (action === 'metrics') {
     if (!configured) throw Error('Connect to the designated coordinator.')
     const { summarizeTelemetry } = await import('./telemetry.ts')
     return {
-      ...summarizeTelemetry(db, repo, { sinceHours: args.hours ?? 24, limit: args.limit ?? 20 }),
+      ...summarizeTelemetry(db, repo, {
+        sinceHours: args.hours ?? 24,
+        limit: args.limit ?? 20,
+        gates: policy.gates,
+      }),
       runtime: runtimeStatus(),
     }
   }
@@ -270,12 +1365,29 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     const actor = slot ?? process.env.BAKERY_AGENT
     if (!actor) throw Error('Worker slot required.')
     const { candidates } = await import('./candidates.ts')
-    return candidates(db, repo).inspectRequest(actor, args.requestId)
+    return candidates(db, repo, { gates: policy.gates }).inspectRequest(actor, args.requestId)
   }
   let local: ReturnType<typeof coordinator> = null
-  async function readDirectSnapshot(liveMain?: { sha: string; branch: string }) {
-    const { candidates } = await import('./candidates.ts')
+  async function readDirectSnapshot(
+    liveMain?: {
+      sha: string
+      branch: string
+      state?: string
+      failingChecks?: string[]
+    },
+    extra?: {
+      repairPulls?: readonly { number: number; author?: string }[]
+      trainExecutor?: TrainExecutorDiagnosis
+      writerHeartbeat?: ObservedWriterHeartbeat
+      contextSource?: 'live' | 'cached_board' | 'local_queue_only'
+      contextStale?: boolean
+      contextSyncedAt?: number
+      directRepairAfterShaLineage?: RepairAfterShaLineage
+    },
+  ) {
+    const { buildQueueMetricsContext, candidates } = await import('./candidates.ts')
     const { fleetSlots } = await import('./fleet.ts')
+    const { resolveGates } = await import('./repoPolicy.ts')
     let config
     if (process.env.BAKERY_FLEET_FILE) {
       try {
@@ -285,13 +1397,40 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         // Never block opening or viewing a repository because of an unrelated fleet file.
       }
     }
-    const queue = candidates(db, repo)
+    const effectivePolicy = repoPolicy(repo, config)
+    const queue = candidates(db, repo, {
+      gates: effectivePolicy.gates,
+      consumerRules: effectivePolicy.consumerVerificationRules,
+    })
+    const isLiveMain = Boolean(liveMain && (extra?.contextSource ?? 'live') === 'live')
+    if (isLiveMain && liveMain && (liveMain.state === 'failed' || liveMain.state === 'cancelled')) {
+      const landedBatches = queue.batches().filter((b) => b.state === 'landed')
+      for (const c of queue.list()) {
+        if ((c.state !== 'landed' && c.state !== 'complete') || !c.landedSha) continue
+        const matchesBatchTip = landedBatches.some(
+          (b) => b.head === liveMain.sha && b.candidateIds.includes(c.id),
+        )
+        if (c.landedSha === liveMain.sha || matchesBatchTip) {
+          queue.recordOriginalShaFailure(c.id, c.landedSha, liveMain.state, liveMain.failingChecks)
+        }
+      }
+    }
     const slots = fleetSlots(db, repo)
       .list(config)
       .map(({ device, ...visible }) => visible)
     const activeCaps = slots.filter((s) => !s.revoked).map((s) => s.roles)
     let pushQueue: MainPushQueueStatus | undefined
-    if (liveMain && repo === bakeNative && liveMain.branch === 'main') {
+    const targetBranch = config?.target ?? effectivePolicy.branch ?? liveMain?.branch
+    const watchMainPushQueue = Boolean(
+      (effectivePolicy.requiredMainWorkflows?.length ?? 0) > 0 ||
+        (effectivePolicy.requiredMainChecks?.length ?? 0) > 0 ||
+        (effectivePolicy.serialMainWorkflows?.length ?? 0) > 0 ||
+        effectivePolicy.requireMainChecks ||
+        effectivePolicy.directVerify ||
+        effectivePolicy.workflowLifecycle ||
+        config?.continuousLanding,
+    )
+    if (isLiveMain && liveMain && watchMainPushQueue && liveMain.branch === targetBranch) {
       const recentLanded = queue
         .batches()
         .filter((b) => b.state === 'landed')
@@ -301,6 +1440,10 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       try {
         pushQueue = await mainPushQueue(get, root, liveMain.sha, repo, liveMain.branch, recentLanded, {
           maxConcurrentMainRuns: config?.maxConcurrentMainRuns,
+          requiredMainWorkflows: effectivePolicy.requiredMainWorkflows,
+          requiredMainChecks: effectivePolicy.requiredMainChecks,
+          serialMainWorkflows: effectivePolicy.serialMainWorkflows,
+          discoverProtection: true,
         })
       } catch {
         pushQueue = {
@@ -311,10 +1454,42 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         }
       }
     }
-    return {
-      ...queue.status(),
-      metrics: queue.metrics(activeCaps),
+    const { summarizeHostContention } = await import('./telemetry.ts')
+    const hostContention = summarizeHostContention(
       slots,
+      (local ?? configured)?.list() ?? [],
+      queue.receipts(),
+      queue.batches(),
+      queue.list(),
+      effectivePolicy.deviceRules,
+    )
+    const status = queue.status()
+    const metricsCtx = buildQueueMetricsContext({
+      batches: queue.batches(),
+      records: queue.receipts(),
+      gates: resolveGates(effectivePolicy.gates),
+      policy: effectivePolicy,
+      repairMode: effectiveRepairMode(effectivePolicy, true, {
+        failingSha: liveMain?.sha,
+        hasOpenRepairPull: Boolean(extra?.repairPulls?.length),
+        directRepairAfterShaLineage: extra?.directRepairAfterShaLineage,
+      }),
+      main: liveMain,
+      repairPulls: extra?.repairPulls,
+      writer: extra?.writerHeartbeat,
+      trainExecutor: extra?.trainExecutor,
+      pushQueue,
+      lastLandedHead: status.lastLandedHead,
+      continuousLanding: config?.continuousLanding,
+      contextSource: extra?.contextSource ?? (liveMain ? 'live' : 'local_queue_only'),
+      contextStale: extra?.contextStale,
+      contextSyncedAt: extra?.contextSyncedAt,
+    })
+    return {
+      ...status,
+      metrics: queue.metrics(activeCaps, metricsCtx),
+      slots,
+      hostContention,
       ...(config?.continuousLanding ? { continuousLanding: true } : {}),
       ...(pushQueue ? { pushQueue } : {}),
     } as DirectSnapshot
@@ -332,8 +1507,93 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     const cache = store.cached(key)
     if (!cache?.data?.delivery || !Array.isArray(cache.data.rows)) return null
     const useLocal = Boolean(configured && cache.data.designated !== false)
-    const direct = useLocal ? await readDirectSnapshot() : null
+    let fleetCfgForCache
+    if (process.env.BAKERY_FLEET_FILE) {
+      try {
+        const { fleetConfig } = await import('./landing.ts')
+        fleetCfgForCache = fleetConfig(repo)
+      } catch {
+        // Ignore unrelated fleet file.
+      }
+    }
+    const writerConfiguredHere =
+      Boolean(fleetCfgForCache) || process.env.BAKERY_WRITER_REPO?.toLowerCase() === repo
+    const {
+      isObservedTimestampStale,
+      OBSERVED_BOARD_STALE_MS,
+      observedRepairAfterShaLineage,
+      readLocalWriterHeartbeat,
+      readObservedBoardContext,
+    } = await import('./fleet.ts')
+    const writerHeartbeat = readLocalWriterHeartbeat(repo, { db: useLocal ? db : null })
+    const orchestratorConsumer = readLocalOrchestratorConsumerHeartbeat(repo, { db: useLocal ? db : null })
+    const cachedSyncedAt = Number(cache.synced)
+    const cacheStale = isObservedTimestampStale(cachedSyncedAt, Date.now(), OBSERVED_BOARD_STALE_MS)
+    const cachedRepairPulls = Array.isArray(cache.data.delivery.pulls)
+      ? cache.data.delivery.pulls
+          .filter((p: { labels?: string[] }) => Array.isArray(p.labels) && isRepairLabels(p.labels))
+          .map((p: { number: number; author?: string }) => ({
+            number: p.number,
+            ...(p.author ? { author: p.author } : {}),
+          }))
+      : []
+    const cacheEffectivePolicy = repoPolicy(repo, fleetCfgForCache)
+    const cacheRepairLineage = observedRepairAfterShaLineage(
+      useLocal ? readObservedBoardContext(db, repo) : { stale: true },
+      cacheEffectivePolicy,
+      cache.data.delivery.main?.sha,
+    )
+    const cacheIndSlotAuth =
+      !cacheStale &&
+      cacheEffectivePolicy.trainPolicy &&
+      cacheEffectivePolicy.trainApprovalMode === 'independent_subagent'
+        ? summarizeIndependentSlotAuthority(
+            useLocal ? db : null,
+            repo,
+            cacheEffectivePolicy,
+            readEnrolledSlotsReadOnly(useLocal ? db : null, repo, fleetCfgForCache),
+            Array.isArray(cache.data.delivery.pulls)
+              ? cache.data.delivery.pulls.filter(
+                  (p: { labels?: string[] }) => Array.isArray(p.labels) && isRepairLabels(p.labels),
+                )
+              : [],
+          )
+        : undefined
+    const cacheTrainExecutor = cacheEffectivePolicy.trainPolicy
+      ? diagnoseTrainExecutor({
+          policy: cacheEffectivePolicy,
+          writerConfiguredHere,
+          writerHeartbeat,
+          installationTrainEnabled: installationSupportsTrainExecution(
+            process.env.BAKERY_INSTALLATION_FILE,
+            repo,
+          ),
+          repairPullAuthors: cacheStale ? [] : cachedRepairPulls,
+          ...(cacheIndSlotAuth ? { independentSlotAuthority: cacheIndSlotAuth } : {}),
+        })
+      : undefined
+    const direct = useLocal
+      ? await readDirectSnapshot(
+          cache.data.delivery.main?.sha
+            ? {
+                sha: cache.data.delivery.main.sha,
+                branch: cache.data.delivery.branch,
+                state: cache.data.delivery.main.state,
+              }
+            : undefined,
+          {
+            repairPulls: cachedRepairPulls,
+            trainExecutor: cacheTrainExecutor,
+            writerHeartbeat,
+            contextSource: 'cached_board',
+            contextStale: cacheStale,
+            contextSyncedAt: cachedSyncedAt,
+            directRepairAfterShaLineage: cacheRepairLineage,
+          },
+        )
+      : null
     const enrolledDefault = direct ? direct.slots.filter((s) => !s.revoked).length : 0
+    const inspLedger = useLocal ? inspections(db, repo) : null
     const board = dashboard(
       repo,
       useLocal ? 'local-coordinator-only' : 'recommendation-only',
@@ -341,25 +1601,56 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       cache.data.rows,
       useLocal ? configured.list() : [],
       args.limit ?? (enrolledDefault > 8 ? Math.min(32, enrolledDefault) : 8),
-      useLocal ? inspections(db, repo).list() : [],
+      inspLedger ? inspLedger.list() : [],
       useLocal ? team(db, repo).summary(cache.data.delivery.pulls) : null,
       cache.data.approvals,
       direct,
+      {
+        canEditPull,
+        updatedEditors: inspLedger ? inspLedger.updatedEditors() : [],
+        trainExecutor: cacheTrainExecutor,
+        writerConfiguredHere,
+        writerHeartbeat,
+        orchestratorConsumer,
+        orchestratorState: args.orchestratorState,
+        directRepairAfterShaLineage: cacheRepairLineage,
+        pauseObserved: args.pauseObserved,
+        callCancelled: args.callCancelled,
+      },
     )
     return { ...board, synced: Number(cache.synced), cached: true as const }
   }
   // Never select work from a local draft or a stale search result.
-  async function loadBoard(maxActive?: number | null): Promise<Dashboard> {
+  async function loadBoard(maxActive?: number | null, options?: { linksOnly?: boolean }): Promise<Dashboard> {
     const store = database(id)
     const key = repo + '/coordination'
     const started = Date.now()
+    const linksOnly = Boolean(options?.linksOnly)
     let snapshot: { rows: Ticket[]; delivery: Awaited<ReturnType<typeof overview>> }
     try {
-      const held = configured?.list().filter((c) => c.candidate).map((c) => c.number) ?? []
+      const heldSet = new Set(configured?.list().filter((c) => c.candidate).map((c) => c.number) ?? [])
+      if (configured) {
+        const { candidates } = await import('./candidates.ts')
+        for (const c of candidates(db, repo, { gates: policy.gates }).list()) {
+          if (c.postMergeAudit && !c.postMergeAudit.reverification) heldSet.add(c.claim.number)
+        }
+      }
+      const held = [...heldSet]
+      const overviewKey = `${id || 'public'}:${repo}:${linksOnly ? 'links' : 'full'}`
+      let overviewPromise = inFlightOverviews.get(overviewKey)
+      if (!overviewPromise) {
+        overviewPromise = overview(get, repo, id ? repository(repo, id) : undefined, {
+          policy,
+          linksOnly,
+        }).finally(() => {
+          if (inFlightOverviews.get(overviewKey) === overviewPromise) inFlightOverviews.delete(overviewKey)
+        })
+        inFlightOverviews.set(overviewKey, overviewPromise)
+      }
       const [isDesignated, rows, delivery] = await Promise.all([
         configured ? designated(repo, get, coordinatorLabel()) : Promise.resolve(false),
         liveIssues(root, get, held),
-        overview(get, repo, id ? repository(repo, id) : undefined),
+        overviewPromise,
       ])
       local = configured && isDesignated ? configured : null
       if (local && held.length) local.reconcileClosed(rows)
@@ -379,9 +1670,13 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       const cache = store.cached(key)
       const prior = cache ?? store.cached(repo + '/issues')
       const rows: Ticket[] = cache?.data.rows ?? prior?.data ?? []
+      const rateLimited = error instanceof GitHubRateLimitError
+      const transient = error instanceof GitHubTransientError
       return {
         repo,
         stale: true as const,
+        ...(rateLimited ? { rateLimited: true as const, retryAfterSec: error.retryAfterSec } : {}),
+        ...(transient ? { transient: true as const, retryAfterSec: error.retryAfterSec } : {}),
         truncated: false,
         synced: prior ? Number(prior.synced) : null,
         authority: 'offline',
@@ -399,11 +1694,103 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if ((await auth('status')).id !== id) throw Error('Account changed')
     if (local && !snapshot.delivery.truncated && maxActive !== undefined)
       team(db, repo).setCapacity(maxActive)
+    let fleetCfgForBoard
+    if (process.env.BAKERY_FLEET_FILE) {
+      try {
+        const { fleetConfig } = await import('./landing.ts')
+        fleetCfgForBoard = fleetConfig(repo)
+      } catch {
+        // Ignore unrelated fleet file.
+      }
+    }
+    const boardEffectivePolicy = repoPolicy(repo, fleetCfgForBoard)
+    const writerConfiguredHere =
+      Boolean(fleetCfgForBoard) || process.env.BAKERY_WRITER_REPO?.toLowerCase() === repo
+    const { readLocalWriterHeartbeat, recordObservedBoardContext } = await import('./fleet.ts')
+    const writerHeartbeat = readLocalWriterHeartbeat(repo, { db: local ? db : null })
+    const orchestratorConsumer = readLocalOrchestratorConsumerHeartbeat(repo, { db: local ? db : null })
+    const liveRepairRawPulls = snapshot.delivery.pulls.filter((p) => isRepairLabels(p.labels))
+    const liveRepairPulls = liveRepairRawPulls.map((p) => ({
+      number: p.number,
+      ...(p.author ? { author: p.author } : {}),
+      fullCiPassed: Boolean(p.train?.fast === 'passed' && !p.train.previousFailure && p.train.scope === 'full'),
+      hasAuditRepairLabel: p.labels.includes('queue: repair'),
+    }))
+    const boardIndSlotAuth =
+      boardEffectivePolicy.trainPolicy && boardEffectivePolicy.trainApprovalMode === 'independent_subagent'
+        ? summarizeIndependentSlotAuthority(
+            local ? db : null,
+            repo,
+            boardEffectivePolicy,
+            readEnrolledSlotsReadOnly(local ? db : null, repo, fleetCfgForBoard),
+            liveRepairRawPulls,
+          )
+        : undefined
+    const trainExecutor = boardEffectivePolicy.trainPolicy
+      ? diagnoseTrainExecutor({
+          policy: boardEffectivePolicy,
+          writerConfiguredHere,
+          writerHeartbeat,
+          installationTrainEnabled: installationSupportsTrainExecution(
+            process.env.BAKERY_INSTALLATION_FILE,
+            repo,
+          ),
+          repairPullAuthors: liveRepairPulls,
+          ...(boardIndSlotAuth ? { independentSlotAuthority: boardIndSlotAuth } : {}),
+        })
+      : undefined
+    const boardRepairLineage =
+      !snapshot.delivery.truncated &&
+      snapshot.delivery.main.sha &&
+      (snapshot.delivery.main.state === 'failed' || snapshot.delivery.main.state === 'cancelled')
+        ? await verifyDirectRepairAfterShaLineage(get, root, boardEffectivePolicy, snapshot.delivery.main.sha)
+        : boardEffectivePolicy.repairMode !== 'pull_request' && boardEffectivePolicy.directRepairAfterSha
+          ? snapshot.delivery.main.sha?.toLowerCase() === boardEffectivePolicy.directRepairAfterSha.toLowerCase()
+            ? ('same' as const)
+            : ('unknown' as const)
+          : undefined
+    if (local && !snapshot.delivery.truncated && snapshot.delivery.main.sha) {
+      try {
+        recordObservedBoardContext(db, repo, {
+          branch: snapshot.delivery.branch,
+          mainSha: snapshot.delivery.main.sha,
+          mainState: snapshot.delivery.main.state,
+          repairPulls: liveRepairPulls,
+          ...(boardEffectivePolicy.directRepairAfterSha && boardRepairLineage
+            ? {
+                directRepairAfterSha: boardEffectivePolicy.directRepairAfterSha,
+                directRepairAfterShaLineage: boardRepairLineage,
+              }
+            : {}),
+        })
+      } catch {
+        // Best-effort advisory context persistence.
+      }
+    }
     const direct = local
-      ? await readDirectSnapshot({ sha: snapshot.delivery.main.sha, branch: snapshot.delivery.branch })
+      ? await readDirectSnapshot(
+          {
+            sha: snapshot.delivery.main.sha,
+            branch: snapshot.delivery.branch,
+            state: snapshot.delivery.main.state,
+            failingChecks: snapshot.delivery.main.problems
+              .filter((p) => p.result !== 'pending')
+              .map((p) => p.name),
+          },
+          {
+            repairPulls: liveRepairPulls,
+            trainExecutor,
+            writerHeartbeat,
+            contextSource: 'live',
+            contextSyncedAt: Date.now(),
+            directRepairAfterShaLineage: boardRepairLineage,
+          },
+        )
       : null
     const previous = store.cached(key)?.data.approvals
     const enrolledDefault = direct ? direct.slots.filter((s) => !s.revoked).length : 0
+    const inspLedger = local ? inspections(db, repo) : null
+    const activeTrain = local && boardEffectivePolicy.trainPolicy ? activeTrainRun(db, repo) : null
     const board = dashboard(
       repo,
       local ? 'local-coordinator-only' : 'recommendation-only',
@@ -413,12 +1800,27 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       action === 'take'
         ? snapshot.rows.length
         : (args.limit ?? (enrolledDefault > 8 ? Math.min(32, enrolledDefault) : 8)),
-      local ? inspections(db, repo).list() : [],
+      inspLedger ? inspLedger.list() : [],
       local ? team(db, repo).summary(snapshot.delivery.pulls) : null,
       previous,
       direct,
+      {
+        canEditPull,
+        updatedEditors: inspLedger ? inspLedger.updatedEditors() : [],
+        trainExecutor,
+        activeTrain,
+        writerConfiguredHere,
+        writerHeartbeat,
+        orchestratorConsumer,
+        orchestratorState: args.orchestratorState,
+        directRepairAfterShaLineage: boardRepairLineage,
+        pauseObserved: args.pauseObserved,
+        callCancelled: args.callCancelled,
+      },
     )
-    store.remember(key, board.synced, { ...snapshot, approvals: board.approvals, designated: Boolean(local) })
+    if (!linksOnly) {
+      store.remember(key, board.synced, { ...snapshot, approvals: board.approvals, designated: Boolean(local) })
+    }
     return board
   }
   if (action === 'next' || action === 'swarm') {
@@ -426,7 +1828,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     const enrolledDefault =
       board.stale === false && board.direct ? board.direct.slots.filter((s) => !s.revoked).length : 0
     const frameLimit = args.limit ?? (enrolledDefault > 6 ? Math.min(32, enrolledDefault) : 6)
-    return action === 'next' ? board : frame(board, frameLimit, readOnly)
+    return action === 'next' ? board : frame(board, frameLimit, readOnly, { canEditPull })
   }
   const stopping = action === 'candidate_recover' || (action === 'candidate_report' && args.verdict === 'released') || action === 'recover' || (action === 'report_check' && args.verdict === 'released')
   const releasingPull = action === 'finish_pull' && args.outcome === 'released'
@@ -437,102 +1839,514 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       : null
   if (!local) throw Error('Use the designated BAKERY_COORDINATOR for this repository.')
   if (action === 'verify_direct') {
-    if (repo !== bakeNative || !id || readOnly || slot || process.env.BAKERY_AGENT)
-      throw Error('Use the signed-in BakeNative coordinator.')
+    if ((!policy.directVerify && !policy.workflowLifecycle) || !id || readOnly || slot || process.env.BAKERY_AGENT)
+      throw Error('Use the signed-in coordinator on a direct-verification repository.')
     const { candidates } = await import('./candidates.ts')
     const { verifyDirect } = await import('./direct.ts')
-    return verifyDirect(candidates(db, repo), { number: args.number!, landed: args.landed!, head: args.head! }, {
-      get,
-      guard: async () => {
-        if ((await auth('status', repo)).id !== id || !(await designated(repo, get, coordinatorLabel())))
-          throw Error('Coordinator changed.')
+    return verifyDirect(
+      candidates(db, repo, { gates: policy.gates, consumerRules: policy.consumerVerificationRules }),
+      {
+        number: args.number!,
+        landed: args.landed!,
+        head: args.head!,
+        reverifyOnDescendant: args.reverifyOnDescendant,
       },
-      add: (path, name) => createLabel(id, path, { labels: [name] }),
-      remove: (path, name) => removeStage(id, path, name),
-    })
+      {
+        get,
+        guard: async () => {
+          if ((await auth('status', repo)).id !== id || !(await designated(repo, get, coordinatorLabel())))
+            throw Error('Coordinator changed.')
+        },
+        add: (path, name) => createLabel(id, path, { labels: [name] }),
+        remove: (path, name) => removeStage(id, path, name),
+      },
+      {
+        repo,
+        branch: policy.branch,
+        requiredMainWorkflows: policy.requiredMainWorkflows,
+        requiredMainChecks: policy.requiredMainChecks,
+      },
+    )
   }
-  if (action === 'integrate' || action === 'work' || action.startsWith('candidate_')) {
+  if (action === 'integrate' || action === 'work' || action === 'pull_verdict' || action.startsWith('candidate_')) {
     const { candidates, takeCandidate, takeWork } = await import('./candidates.ts')
     const { fleetConfig, isCoreScope, landingGit, integrate } = await import('./landing.ts')
     const { fleetSlots } = await import('./fleet.ts')
     const config = fleetConfig(repo)
-    const queue = candidates(db, repo)
+    const fleetPolicy = repoPolicy(repo, config)
+    const queue = candidates(db, repo, {
+      gates: fleetPolicy.gates,
+      consumerRules: fleetPolicy.consumerVerificationRules,
+    })
     const slotsStore = fleetSlots(db, repo)
     if (action === 'candidate_status') {
+      const { buildQueueMetricsContext } = await import('./candidates.ts')
+      const { observedRepairAfterShaLineage, readObservedBoardContext, readWriterHeartbeat } = await import('./fleet.ts')
+      const { resolveGates } = await import('./repoPolicy.ts')
       const activeCaps = slotsStore
         .list(config)
         .filter((s) => !s.revoked)
         .map((s) => s.roles)
+      const status = queue.status()
+      const writer = readWriterHeartbeat(db, repo)
+      const observedBoard = readObservedBoardContext(db, repo)
+      const repairModeForStatus = effectiveRepairMode(fleetPolicy, true, {
+        failingSha: observedBoard.context?.mainSha,
+        hasOpenRepairPull: Boolean(observedBoard.context?.repairPulls?.length),
+        directRepairAfterShaLineage: observedRepairAfterShaLineage(
+          observedBoard,
+          fleetPolicy,
+          observedBoard.context?.mainSha,
+        ),
+      })
+      const metricsCtx = buildQueueMetricsContext({
+        batches: queue.batches(),
+        records: queue.receipts(),
+        gates: resolveGates(fleetPolicy.gates),
+        policy: fleetPolicy,
+        repairMode: repairModeForStatus,
+        main: observedBoard.context
+          ? {
+              branch: observedBoard.context.branch,
+              sha: observedBoard.context.mainSha,
+              state: observedBoard.context.mainState,
+            }
+          : undefined,
+        repairPulls: observedBoard.context?.repairPulls,
+        writer,
+        lastLandedHead: status.lastLandedHead,
+        continuousLanding: config.continuousLanding,
+        contextSource: observedBoard.context ? 'cached_board' : 'local_queue_only',
+        contextStale: observedBoard.context ? observedBoard.stale : undefined,
+        contextSyncedAt: observedBoard.context?.observedAt,
+      })
       return {
-        ...queue.status(),
-        metrics: queue.metrics(activeCaps),
+        ...status,
+        metrics: queue.metrics(activeCaps, metricsCtx),
         telemetry: queue.telemetry({ sinceHours: 24, limit: 0 }),
+        writer,
         runtime: runtimeStatus(),
       }
     }
     if (action === 'integrate') {
       if (process.env.BAKERY_WRITER_REPO?.toLowerCase() !== repo) throw Error('Dedicated writer required.')
-      let extraEnv: Record<string, string> = {}
-      if (
-        directLanding &&
-        process.env.BAKERY_INSTALLATION_FILE &&
-        config.remote === 'https://github.com/' + config.repo + '.git'
-      ) {
-        const { installationWriterGitEnv } = await import('./installation.ts')
-        extraEnv = await installationWriterGitEnv(process.env.BAKERY_INSTALLATION_FILE, repo)
+      const { markWriterStopped, recordWriterHeartbeat } = await import('./fleet.ts')
+      const writerInstanceId = args.writerInstanceId || randomUUID()
+      const watchMode = Boolean(args.watch)
+      const trainWriterAuth = fleetPolicy.trainWriterAuth ?? 'installation'
+      const expectedGhAccount =
+        fleetPolicy.trainWriterAccount ?? process.env.BAKERY_TRAIN_WRITER_ACCOUNT?.trim() ?? undefined
+      const probeKey = `${repo}:${trainWriterAuth}:${process.env.BAKERY_INSTALLATION_FILE ?? ''}:${expectedGhAccount ?? ''}`
+      let cachedProbe = writerProbeCache.get(probeKey)
+      if (!cachedProbe || Date.now() - cachedProbe.at > WRITER_PROBE_CACHE_MS) {
+        const appReport = process.env.BAKERY_INSTALLATION_FILE
+          ? await inspectInstallationPermissions(process.env.BAKERY_INSTALLATION_FILE, repo)
+          : undefined
+        const localGhReport =
+          trainWriterAuth === 'local_gh'
+            ? await inspectLocalGhTrainWriter(repo, { expectedAccount: expectedGhAccount })
+            : undefined
+        cachedProbe = { at: Date.now(), appReport, localGhReport }
+        const probeVerified =
+          trainWriterAuth === 'local_gh'
+            ? Boolean(localGhReport?.verified)
+            : !appReport || appReport.verified
+        if (probeVerified) writerProbeCache.set(probeKey, cachedProbe)
+        else writerProbeCache.delete(probeKey)
       }
-      const activeSlots = slotsStore
-        .list(config)
-        .filter((s) => !s.revoked)
-        .map((s) => ({ slot: s.slot, roles: s.roles }))
-      return integrate(
-        queue,
-        landingGit(config, extraEnv),
-        async (c) => {
-          await coordinate('validate_candidate', {
-            repo,
-            account: id,
-            number: c.claim.number,
-            revision: c.claim.revision,
-            candidate: c.head,
+      const writerInstallationOptedIn = installationSupportsTrainExecution(
+        process.env.BAKERY_INSTALLATION_FILE,
+        repo,
+      )
+      const appPermissionsVerified = cachedProbe.appReport?.verified
+      const missingAppPermissions =
+        trainWriterAuth === 'installation' && cachedProbe.appReport?.verified
+          ? cachedProbe.appReport.missingForTrainExecution
+          : undefined
+      const writerInstallationTrainEnabled =
+        trainWriterAuth === 'installation'
+          ? Boolean(
+              writerInstallationOptedIn &&
+                (cachedProbe.appReport
+                  ? cachedProbe.appReport.capabilities.trainExecution
+                  : true),
+            )
+          : false
+      const localGhTrainVerified =
+        trainWriterAuth === 'local_gh'
+          ? Boolean(cachedProbe.localGhReport?.capabilities.trainExecution)
+          : undefined
+      const resolveTrainWriter = async () => {
+        if (trainWriterAuth === 'local_gh') {
+          if (expectedGhAccount && !config.remote.startsWith('https://github.com/')) {
+            return {
+              ok: false as const,
+              reason:
+                'Pinned trainWriterAccount with trainWriterAuth="local_gh" requires an HTTPS GitHub remote so git push cannot silently use a different SSH key.',
+            }
+          }
+          if (!localGhTrainVerified) {
+            return {
+              ok: false as const,
+              reason:
+                'Local gh train writer is not verified (' +
+                (cachedProbe?.localGhReport?.missingPermissions.join(', ') || 'unauthenticated') +
+                ').',
+            }
+          }
+          const writer = localGhTrainWriter(repo, { expectedAccount: expectedGhAccount })
+          const gitEnv = await writer.gitEnv()
+          return { ok: true as const, writer, gitEnv }
+        }
+        if (!writerInstallationTrainEnabled) {
+          return {
+            ok: false as const,
+            reason: missingAppPermissions?.length
+              ? `Installation GitHub App lacks required train permissions (${missingAppPermissions.join(', ')}).`
+              : 'Installation config is not opted into trainExecution for this repository.',
+          }
+        }
+        const writer = installationTrainWriter(process.env.BAKERY_INSTALLATION_FILE!, repo)
+        const gitEnv =
+          config.remote === 'https://github.com/' + config.repo + '.git' ? await writer.gitEnv() : {}
+        return { ok: true as const, writer, gitEnv }
+      }
+      const beatWriter = (outcome: string) => {
+        try {
+          if (watchMode) {
+            recordWriterHeartbeat(db, repo, {
+              instanceId: writerInstanceId,
+              state: 'running',
+              watch: true,
+              directLanding,
+              trainPolicy: Boolean(fleetPolicy.trainPolicy),
+              trainExecution: fleetPolicy.trainExecution === true,
+              trainWriterAuth,
+              ...(localGhTrainVerified !== undefined ? { trainWriterVerified: localGhTrainVerified } : {}),
+              installationTrainEnabled: writerInstallationTrainEnabled,
+              ...(appPermissionsVerified !== undefined ? { appPermissionsVerified } : {}),
+              ...(missingAppPermissions?.length ? { missingAppPermissions } : {}),
+              lastOutcome: outcome,
+            })
+          } else {
+            markWriterStopped(db, repo, writerInstanceId, outcome)
+          }
+        } catch {
+          // Never allow heartbeat telemetry writes to mask integration outcomes.
+        }
+      }
+      try {
+        recordWriterHeartbeat(db, repo, {
+          instanceId: writerInstanceId,
+          state: 'running',
+          watch: watchMode,
+          directLanding,
+          trainPolicy: Boolean(fleetPolicy.trainPolicy),
+          trainExecution: fleetPolicy.trainExecution === true,
+          trainWriterAuth,
+          ...(localGhTrainVerified !== undefined ? { trainWriterVerified: localGhTrainVerified } : {}),
+          installationTrainEnabled: writerInstallationTrainEnabled,
+          ...(appPermissionsVerified !== undefined ? { appPermissionsVerified } : {}),
+          ...(missingAppPermissions?.length ? { missingAppPermissions } : {}),
+          lastOutcome: 'running',
+        })
+      } catch {
+        // Best-effort heartbeat start marker.
+      }
+      try {
+        let extraEnv: Record<string, string> = {}
+        if (
+          directLanding &&
+          process.env.BAKERY_INSTALLATION_FILE &&
+          config.remote === 'https://github.com/' + config.repo + '.git'
+        ) {
+          const { installationWriterGitEnv } = await import('./installation.ts')
+          extraEnv = await installationWriterGitEnv(process.env.BAKERY_INSTALLATION_FILE, repo)
+        }
+        const activeSlots = slotsStore
+          .list(config)
+          .filter((s) => !s.revoked)
+          .map((s) => ({ slot: s.slot, roles: s.roles }))
+        const requireTargetChecks = Boolean(
+          (fleetPolicy.requiredMainWorkflows?.length ?? 0) > 0 ||
+            (fleetPolicy.requiredMainChecks?.length ?? 0) > 0 ||
+            (fleetPolicy.serialMainWorkflows?.length ?? 0) > 0 ||
+            fleetPolicy.requireMainChecks ||
+            fleetPolicy.directVerify ||
+            fleetPolicy.workflowLifecycle,
+        )
+        const pendingAdvanceCheck =
+          requireTargetChecks || config.continuousLanding
+            ? async (tip: string, opts?: { repair?: boolean }) => {
+                try {
+                  return await mainPushQueue(get, root, tip, repo, config.target, [], {
+                    maxConcurrentMainRuns: config.maxConcurrentMainRuns,
+                    requiredMainWorkflows: fleetPolicy.requiredMainWorkflows,
+                    requiredMainChecks: fleetPolicy.requiredMainChecks,
+                    serialMainWorkflows: fleetPolicy.serialMainWorkflows,
+                    discoverProtection: true,
+                    allowFailedTip: Boolean(opts?.repair),
+                  })
+                } catch {
+                  return { safeToAdvance: false, reason: 'target_ci_concurrency_unknown' }
+                }
+              }
+            : undefined
+        if (readOnly && !directLanding) {
+          if (!fleetPolicy.trainPolicy || fleetPolicy.trainExecution !== true) {
+            beatWriter('disabled')
+            return {
+              next: 'idle' as const,
+              train: {
+                action: 'disabled' as const,
+                reason: 'trainExecution is not opted in for this repository.',
+              },
+            }
+          }
+          const resolvedTrain = await resolveTrainWriter()
+          if (!resolvedTrain.ok) {
+            beatWriter('disabled')
+            return {
+              next: 'idle' as const,
+              train: {
+                action: 'disabled' as const,
+                reason: resolvedTrain.reason,
+              },
+            }
+          }
+          const trainResult = await stepTrain(db, repo, {
+            get,
+            root,
+            policy: fleetPolicy,
+            git: landingGit(config, resolvedTrain.gitEnv),
+            writer: resolvedTrain.writer,
+            readOverview: () => overview(get, repo, repository(repo, id), { policy: fleetPolicy }),
+            readHeadChecks: (headSha) => checks(get, root, headSha),
+            readAuthority: (pulls) =>
+              readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config)),
+            pendingAdvanceCheck,
           })
-        },
-        {
-          maxBatchSize: config.maxBatchSize,
-          pipelineDepth: config.pipelineDepth,
-          continuousLanding: config.continuousLanding,
-          autoReapExpiredChecks: config.autoReapExpiredChecks,
-          maxAutoRework: config.maxAutoRework,
-          activeSlots,
-          targetChecks: repo === bakeNative && config.target === 'main'
-            ? (tip) => mainChecks(get, root, tip, repo, config.target)
-            : undefined,
-          pendingAdvanceCheck:
-            repo === bakeNative && config.target === 'main'
+          const next =
+            trainResult.action === 'landed_train'
+              ? ('continue' as const)
+              : trainResult.action === 'staged_train' ||
+                  trainResult.action === 'waiting_train_ci' ||
+                  trainResult.action === 'held_train_concurrency'
+                ? ('wait' as const)
+                : ('idle' as const)
+          beatWriter(trainResult.action)
+          return { next, train: trainResult }
+        }
+        // Dynamically check activeTrainRun inside git.exclusive() before any direct advance (including direct repair)
+        // so direct landings never advance main out from under an in-flight official train while speculative staging continues.
+        const activeTrainHold =
+          fleetPolicy.trainPolicy && fleetPolicy.trainExecution === true
+            ? () => {
+                const active = activeTrainRun(db, repo)
+                return active ? { reason: 'active_train_in_flight:' + active.trainBranch } : null
+              }
+            : undefined
+        const hasRepairInQueue =
+          queue.list().some((c) => c.repair && (c.state === 'queued' || c.state === 'batched')) ||
+          queue.batches().some((b) => b.repair && (b.state === 'checking' || b.state === 'publishing'))
+        let openRepairPrForIntegrate: { number: number } | null | undefined = undefined
+        if (hasRepairInQueue) {
+          try {
+            openRepairPrForIntegrate = await findOpenRepairPull(get, root)
+          } catch {
+            // Transient GitHub error while checking open repair PRs: hold fail-closed without destructively pruning in-flight repairs.
+            beatWriter('wait')
+            return { next: 'wait' as const, reason: 'open_repair_pr_check_unavailable' }
+          }
+        }
+        const currentTipForMode =
+          fleetPolicy.directRepairAfterSha && fleetPolicy.repairMode !== 'pull_request'
+            ? await branchTip(get, root, config.target).catch(() => undefined)
+            : undefined
+        const integrateLineage = await verifyDirectRepairAfterShaLineage(
+          get,
+          root,
+          fleetPolicy,
+          currentTipForMode,
+        )
+        if (hasRepairInQueue && fleetPolicy.directRepairAfterSha && integrateLineage === 'unknown') {
+          // Transient compare/tip outage must hold fail-closed WITHOUT destructively blocking/pruning valid in-flight direct repairs.
+          beatWriter('wait')
+          return { next: 'wait' as const, reason: 'direct_repair_lineage_unknown' }
+        }
+        const integrateRepairMode = effectiveRepairMode(fleetPolicy, true, {
+          failingSha: currentTipForMode,
+          hasOpenRepairPull: Boolean(openRepairPrForIntegrate),
+          directRepairAfterShaLineage: integrateLineage,
+        })
+        const directResult = await integrate(
+          queue,
+          landingGit(config, extraEnv),
+          async (c) => {
+            await coordinate('validate_candidate', {
+              repo,
+              account: id,
+              number: c.claim.number,
+              revision: c.claim.revision,
+              candidate: c.head,
+              ...(c.repairBase ? { repairBase: c.repairBase } : {}),
+            })
+          },
+          {
+            maxBatchSize: config.maxBatchSize,
+            pipelineDepth: config.pipelineDepth,
+            continuousLanding: config.continuousLanding,
+            autoReapExpiredChecks: config.autoReapExpiredChecks,
+            maxAutoRework: config.maxAutoRework,
+            repairMode: integrateRepairMode,
+            activeSlots,
+            targetChecks: requireTargetChecks
               ? async (tip) => {
-                  try {
-                    return await mainPushQueue(get, root, tip, repo, config.target, [], {
-                      maxConcurrentMainRuns: config.maxConcurrentMainRuns,
-                    })
-                  } catch {
-                    return { safeToAdvance: false, reason: 'target_ci_concurrency_unknown' }
+                  const checked = await mainChecks(get, root, tip, repo, config.target, {
+                    requiredMainWorkflows: fleetPolicy.requiredMainWorkflows,
+                    requiredMainChecks: fleetPolicy.requiredMainChecks,
+                    serialMainWorkflows: fleetPolicy.serialMainWorkflows,
+                    inspectPushRuns: true,
+                  })
+                  if (checked.sha && checked.state && checked.state !== 'unknown') {
+                    try {
+                      const { recordObservedBoardContext } = await import('./fleet.ts')
+                      const checkedLineage =
+                        checked.state === 'failed' || checked.state === 'cancelled'
+                          ? await verifyDirectRepairAfterShaLineage(get, root, fleetPolicy, checked.sha)
+                          : undefined
+                      recordObservedBoardContext(db, repo, {
+                        branch: config.target,
+                        mainSha: checked.sha,
+                        mainState: checked.state,
+                        preserveRepairPullsOnSameSha: true,
+                        ...(fleetPolicy.directRepairAfterSha && checkedLineage
+                          ? {
+                              directRepairAfterSha: fleetPolicy.directRepairAfterSha,
+                              directRepairAfterShaLineage: checkedLineage,
+                            }
+                          : {}),
+                      })
+                    } catch {
+                      // Best-effort advisory main-status observation.
+                    }
                   }
+                  return checked
                 }
               : undefined,
-        },
-      )
+            pendingAdvanceCheck,
+            activeTrainHold,
+          },
+        )
+        const directJustMovedMain =
+          directResult.next === 'landed' || directResult.next === 'recovered'
+        if (
+          fleetPolicy.trainPolicy &&
+          fleetPolicy.trainExecution === true &&
+          !directJustMovedMain &&
+          !queue.batches().some((b) => b.state === 'publishing')
+        ) {
+          const resolvedTrain = await resolveTrainWriter()
+          if (!resolvedTrain.ok) {
+            beatWriter(directResult.next)
+            return {
+              ...directResult,
+              train: {
+                action: 'disabled' as const,
+                reason: resolvedTrain.reason,
+              },
+            }
+          }
+          const trainGitEnv =
+            trainWriterAuth === 'local_gh'
+              ? resolvedTrain.gitEnv
+              : config.remote === 'https://github.com/' + config.repo + '.git'
+                ? resolvedTrain.gitEnv
+                : extraEnv
+          const trainResult = await stepTrain(db, repo, {
+            get,
+            root,
+            policy: fleetPolicy,
+            git: landingGit(config, trainGitEnv),
+            writer: resolvedTrain.writer,
+            readOverview: () => overview(get, repo, repository(repo, id), { policy: fleetPolicy }),
+            readHeadChecks: (headSha) => checks(get, root, headSha),
+            readAuthority: (pulls) =>
+              readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config)),
+            pendingAdvanceCheck,
+          })
+          beatWriter(trainResult.action === 'idle' ? directResult.next : trainResult.action)
+          return { ...directResult, train: trainResult }
+        }
+        beatWriter(directResult.next)
+        return directResult
+      } catch (error) {
+        writerProbeCache.delete(probeKey)
+        beatWriter('error')
+        throw error
+      }
     }
     const agent = slot ?? process.env.BAKERY_FLEET_SLOT
     const resolved = agent ? slotsStore.resolve(agent, config) : null
     if (!agent || (!slot && process.env.BAKERY_AGENT !== agent) || resolved?.status !== 'active')
       throw Error('Use an operator-pinned worker connection.')
+    if (action === 'pull_verdict') {
+      if (!slot) {
+        throw Error(
+          'pull_verdict requires an authenticated enrolled worker slot connection; caller-supplied reviewer identities are rejected.',
+        )
+      }
+      if (!id) throw Error('Sign in on the designated coordinator to record pull verdicts.')
+      const allSlots = slotsStore.list(config)
+      const authSlot = allSlots.find((s) => s.slot.toLowerCase() === slot.toLowerCase())
+      if (!authSlot || authSlot.revoked) {
+        throw Error('Authenticated worker slot is not active in the coordinator registry.')
+      }
+      const snapshot = await overview(get, repo, repository(repo, id), { policy: fleetPolicy })
+      if (
+        snapshot.truncated ||
+        (await auth('status')).id !== id ||
+        !(await designated(repo, get, coordinatorLabel()))
+      ) {
+        throw Error('Refresh the live PR snapshot before recording a pull verdict.')
+      }
+      const livePr = snapshot.pulls.find((p) => p.number === args.number)
+      if (!livePr) throw Error(`Open PR #${args.number} not found in live snapshot.`)
+      return recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: authSlot,
+        allSlots,
+        policy: fleetPolicy,
+        main: { branch: snapshot.branch, sha: snapshot.main.sha, state: snapshot.main.state },
+        pr: livePr,
+        args: {
+          requestId: args.requestId!,
+          number: args.number!,
+          kind: args.kind as PullVerdictInput['kind'],
+          verdict: args.verdict as PullVerdictInput['verdict'],
+          head: args.head!,
+          base: args.base!,
+          target: args.target!,
+          summary: args.summary!,
+          verifiedFiles: args.verifiedFiles!,
+          checksObserved: args.checksObserved!,
+          ...(args.failingSha ? { failingSha: args.failingSha } : {}),
+          ...(args.rootCauseVerified !== undefined ? { rootCauseVerified: args.rootCauseVerified } : {}),
+          ...(args.scopeBounded !== undefined ? { scopeBounded: args.scopeBounded } : {}),
+          ...(args.fullCiVerified !== undefined ? { fullCiVerified: args.fullCiVerified } : {}),
+          stopped: args.stopped as true,
+        },
+        wakeFile: args.wakeFile,
+      })
+    }
     const allowed = resolved.roles
     const effectiveGates = args.gates?.length
-      ? allowed.filter((r) => r !== 'build' && args.gates!.includes(r as 'review' | 'linux' | 'macos' | 'windows'))
+      ? allowed.filter((r) => r !== 'build' && args.gates!.includes(r))
       : allowed
     // Guard legacy workers lacking the `gates` filter (for NEW claims only; idempotent active retries stay intact):
-    // if a multi-gate legacy slot has a sole OS gate (e.g. windows + review), restrict new claims to that OS gate
-    // instead of misassigning review; if it has multiple OS gates, allow only unambiguous sole matching gates.
+    // if a multi-gate legacy slot has a sole specialized gate (e.g. windows + review), restrict new claims to that gate
+    // instead of misassigning review; if it has multiple specialized gates, allow only unambiguous sole matching gates.
     const legacyNoGatesFilter = Boolean(
       slot &&
         resolved.lastSeenAt != null &&
@@ -545,20 +2359,43 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         ? (_b: unknown, gate: string) => gate === legacyOsGates[0]
         : legacyOsGates.length > 1
           ? (_b: unknown, gate: string, unclaimed: readonly string[]) => {
-              const matching = unclaimed.filter((u) => allowed.includes(u as 'review' | 'linux' | 'macos' | 'windows'))
+              const matching = unclaimed.filter((u) => allowed.includes(u))
               return matching.length === 1 && matching[0] === gate
             }
           : undefined
       : undefined
     const mainBatchFilter = async () => {
-      if (repo !== bakeNative || config.target !== 'main') return undefined
+      const checkMain = Boolean(
+        (fleetPolicy.requiredMainWorkflows?.length ?? 0) > 0 ||
+          (fleetPolicy.requiredMainChecks?.length ?? 0) > 0 ||
+          (fleetPolicy.serialMainWorkflows?.length ?? 0) > 0 ||
+          fleetPolicy.requireMainChecks ||
+          fleetPolicy.directVerify ||
+          fleetPolicy.workflowLifecycle,
+      )
+      if (!checkMain) return undefined
       if (!queue.batches().some((b) => b.state === 'checking' && !b.blockReason)) return undefined
       const tip = await branchTip(get, root, config.target)
-      const tipChecks = await mainChecks(get, root, tip, repo, config.target)
+      const tipChecks = await mainChecks(get, root, tip, repo, config.target, {
+        requiredMainWorkflows: fleetPolicy.requiredMainWorkflows,
+        requiredMainChecks: fleetPolicy.requiredMainChecks,
+        serialMainWorkflows: fleetPolicy.serialMainWorkflows,
+        inspectPushRuns: true,
+      })
       if (tipChecks.sha !== tip || tipChecks.state === 'unknown') {
         return () => false
       }
       if (tipChecks.state === 'failed' || tipChecks.state === 'cancelled') {
+        const hasOpenRepairPr = Boolean(await findOpenRepairPull(get, root).catch(() => ({ number: -1 })))
+        const filterLineage = await verifyDirectRepairAfterShaLineage(get, root, fleetPolicy, tip)
+        if (
+          effectiveRepairMode(fleetPolicy, true, {
+            failingSha: tip,
+            hasOpenRepairPull: hasOpenRepairPr,
+            directRepairAfterShaLineage: filterLineage,
+          }) === 'pull_request'
+        )
+          return () => false
         return (b: { repair?: boolean; repairBase?: string; parent: string }) =>
           Boolean(b.repair && b.repairBase === tip && b.parent === tip)
       }
@@ -575,7 +2412,15 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       // passed: allow normal batches, hold obsolete repairs until integrate retires them.
       return (b: { repair?: boolean }) => !b.repair
     }
+    const cancelledWait = () => ({
+      next: 'wait' as const,
+      aborted: true as const,
+      callCancelled: true as const,
+      workersAffected: false as const,
+      autoResume: false as const,
+    })
     const runWithWait = async (step: () => Promise<unknown>) => {
+      if (args.signal?.aborted) return cancelledWait()
       const waitSec = typeof args.waitSeconds === 'number' && args.waitSeconds > 0 ? Math.min(args.waitSeconds, 25) : 0
       const { readWakeToken, waitForWake } = await import('./telemetry.ts')
       let tokenBefore = waitSec ? readWakeToken(args.wakeFile) : ''
@@ -592,53 +2437,110 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         res = await step()
         if (!res || typeof res !== 'object' || (res as { next?: unknown }).next !== 'wait') return res
       }
-      return { ...(res as Record<string, unknown>), waitedMs: Math.max(0, Date.now() - started) }
+      return {
+        ...(res as Record<string, unknown>),
+        waitedMs: Math.max(0, Date.now() - started),
+        ...(args.signal?.aborted
+          ? { aborted: true as const, callCancelled: true as const, workersAffected: false as const, autoResume: false as const }
+          : {}),
+      }
     }
     if (action === 'work') {
+      const workMode = args.mode === 'build_only' ? 'build_only' : 'auto'
       const maxPending =
         config.maxPendingCandidates ?? (config.pipelineDepth ?? 3) * (config.maxBatchSize ?? 3) * 2
       const members = team(db, repo)
       return runWithWait(async () => {
-        const batchFilter = await mainBatchFilter()
+        const batchFilter = workMode === 'build_only' ? undefined : await mainBatchFilter()
+        if (args.signal?.aborted) return cancelledWait()
         return takeWork({
           queue,
           agent,
           requestId: args.requestId,
           allowed,
           maxPending,
-          hasActiveReservation: () => Boolean(local.request(agent, args.requestId)),
+          hasActiveReservation: () =>
+            Boolean(local.request(agent, args.requestId, { allowRenewed: Boolean(slot && agent === slot) })),
           registerRole: (role) => {
             members.register({ agent, role, capabilities: allowed })
           },
-          takeBuild: () => coordinate('take_build', { repo, account: id, requestId: args.requestId }, agent),
+          takeBuild: () =>
+            coordinate(
+              'take_build',
+              { repo, account: id, requestId: args.requestId, dispatchedAt: args.dispatchedAt, signal: args.signal },
+              agent,
+            ),
           takeRepair: () =>
-            coordinate('take_build', { repo, account: id, requestId: args.requestId, repairOnly: true }, agent),
+            coordinate(
+              'take_build',
+              {
+                repo,
+                account: id,
+                requestId: args.requestId,
+                repairOnly: true,
+                dispatchedAt: args.dispatchedAt,
+                signal: args.signal,
+              },
+              agent,
+            ),
           batchFilter,
           gateFilter: legacyGateFilter,
           requestedGates: args.gates,
+          mode: workMode,
+          targetHead: args.head,
+          dispatchedAt: args.dispatchedAt,
         })
       })
     }
     if (action === 'candidate_take') {
       return runWithWait(async () => {
         const batchFilter = await mainBatchFilter()
-        return takeCandidate(queue, agent, args.requestId, effectiveGates, batchFilter, legacyGateFilter)
+        if (args.signal?.aborted) return cancelledWait()
+        return takeCandidate(queue, agent, args.requestId, effectiveGates, batchFilter, legacyGateFilter, {
+          targetHead: args.head,
+          dispatchedAt: args.dispatchedAt,
+        })
       })
     }
+    if (action === 'candidate_renew') return queue.renew(agent, args.fence, args.head, args.progress)
     if (!args.stopped) throw Error('Confirm the worker stopped.')
     if (action === 'candidate_acceptance') {
-      if (!slot || repo !== bakeNative || config.target !== 'main') throw Error('Use an authenticated BakeNative verifier.')
+      if (!slot || (!fleetPolicy.directVerify && !fleetPolicy.workflowLifecycle))
+        throw Error('Use an authenticated verifier on a direct-verification repository.')
       const { acceptDirect } = await import('./direct.ts')
-      return acceptDirect(queue, {
-        number: args.number!, head: args.head!, landed: args.landed!, count: args.count!, evidence: args.evidence!,
-        issueDigest: args.issueDigest!, revalidate: args.revalidate,
-      }, slot, get)
+      return acceptDirect(
+        queue,
+        {
+          number: args.number!,
+          head: args.head!,
+          landed: args.landed!,
+          count: args.count!,
+          evidence: args.evidence!,
+          issueDigest: args.issueDigest!,
+          revalidate: args.revalidate,
+          reverifyOnDescendant: args.reverifyOnDescendant,
+        },
+        slot,
+        get,
+        {
+          repo,
+          branch: fleetPolicy.branch,
+          requiredMainWorkflows: fleetPolicy.requiredMainWorkflows,
+          requiredMainChecks: fleetPolicy.requiredMainChecks,
+        },
+      )
     }
     if (action === 'candidate_recover') return queue.recover(agent, args.requestId)
     if (action === 'candidate_report')
-      return queue.report(agent, args.fence, args.head, args.verdict, args.count, args.evidence)
+      return queue.report(agent, args.fence, args.head, args.verdict, args.count, args.evidence, {
+        timings: args.timings,
+        cache: args.cache,
+        failure: args.failure,
+        verifiedConsumers: args.verifiedConsumers,
+      })
     if (action === 'candidate_withdraw') {
       queue.withdraw(args.candidate, agent)
+      recordWakeEvent(db, repo, 'slot_released', { slot: agent, reason: 'candidate_withdraw' }, { wakeFile: args.wakeFile })
       return { withdrawn: true }
     }
     if (action !== 'candidate_submit' || !allowed.includes('build')) throw Error('Builder required.')
@@ -649,6 +2551,11 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     }
     const claim = (await coordinate('validate_start', { ...args, account: id })) as Claim
     if (claim.owner !== agent || claim.started || claim.starting) throw Error('Use your direct build reservation.')
+    if (claim.delivery === 'pull_request') {
+      throw Error(
+        'This repair reservation is restricted to an isolated PR (repairMode="pull_request"). Open a PR for independent review, CI, and approval instead of calling candidate_submit.',
+      )
+    }
     let readerEnv: Record<string, string> = {}
     if (
       directLanding &&
@@ -659,32 +2566,55 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       readerEnv = await installationReaderGitEnv(process.env.BAKERY_INSTALLATION_FILE, repo)
     }
     const git = landingGit(config, readerEnv)
-    let tip = ''
-    await git.exclusive(async () => {
-      git.inspect(args.head, claim, args.base)
-      tip = git.tip()
-      git.fetchCommit(tip)
-      git.isAncestor(args.base, tip)
-    })
+    // Read-only candidate object fetch and inspection run asynchronously outside the single-writer
+    // SQLite lock so slow remote fetches never block bakery-host HTTP requests or trigger
+    // `database is locked` in bakery integrate. Anchor local negotiation ref to live tip BEFORE
+    // fetching the candidate commit so git advertises `have <tip>` and fetches only a small delta pack.
+    const tip = await git.tipAsync()
+    await git.ensureLocalCommitAsync(tip, 'fetch_target')
+    await git.anchorTipIfNewerAsync(tip)
+    const inspectedFiles = await git.inspectAsync(args.head, claim, args.base)
+    await git.isAncestorAsync(args.base, tip)
     const liveIssue = row(await get(root + '/issues/' + args.number))
     const repairLabel = isRepairLabels(liveIssue.labels)
     if (args.repair && !repairLabel)
-      throw Error('Repair submissions require a queue: repair or bakery:repair issue.')
+      throw Error('Repair submissions require a bakery:repair issue (never apply audit-only labels like queue: repair).')
+    const submitLineage =
+      args.repair || repairLabel
+        ? await verifyDirectRepairAfterShaLineage(get, root, fleetPolicy, tip)
+        : undefined
+    const submitRepairMode = effectiveRepairMode(fleetPolicy, true, {
+      failingSha: tip,
+      hasOpenRepairPull: Boolean(args.repair || repairLabel ? await findOpenRepairPull(get, root) : false),
+      directRepairAfterShaLineage: submitLineage,
+    })
+    if (submitRepairMode === 'pull_request' && (args.repair || repairLabel)) {
+      throw Error(
+        'Repository policy requires failing-main repairs to land via an isolated PR (repairMode="pull_request", directRepairAfterSha' +
+          (submitLineage ? ` lineage=${submitLineage}` : '') +
+          ', or open repair PR). Direct candidate_submit is blocked.',
+      )
+    }
     let repair = false
     let repairBase: string | undefined
     if (args.repair || repairLabel) {
-      const tipChecks = await mainChecks(get, root, tip, repo, config.target)
+      const tipChecks = await mainChecks(get, root, tip, repo, config.target, {
+        requiredMainWorkflows: fleetPolicy.requiredMainWorkflows,
+        requiredMainChecks: fleetPolicy.requiredMainChecks,
+      })
       if (tipChecks.sha === tip && (tipChecks.state === 'failed' || tipChecks.state === 'cancelled')) {
         if (args.base !== tip) throw Error('Repair candidate must be based on the failing main SHA.')
+        if (!isEligibleRepairIssue(liveIssue, tip, 'direct'))
+          throw Error('Direct repair candidate requires a bakery:repair issue declaring repair { failingSha, repro, verify } matching failing ' + config.target + ' ' + tip.slice(0, 7) + '.')
         repair = true
         repairBase = tip
       } else if (args.repair) {
         throw Error('Main CI is not failing; submit without repair mode.')
       }
     }
-    const core = repair || isCoreScope(claim.scope.paths, claim.scope.devices, config.corePaths)
+    const core = repair || isCoreScope(claim.scope.paths, claim.scope.devices, fleetPolicy.corePaths)
     return {
-      id: queue.submit(claim, args.head, args.base, { core, repair, repairBase }),
+      id: queue.submit(claim, args.head, args.base, { core, repair, repairBase, files: inspectedFiles }),
       state: 'queued',
       core,
       ...(repair ? { repair: true, repairBase } : {}),
@@ -711,27 +2641,20 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if (action === 'team') {
       const cursor = members.cursor()
       const board = await loadBoard()
-      if (board.stale === true || board.truncated || !board.team)
-        throw Error('Refresh the designated coordinator.')
-      return {
-        ...board.team,
-        cursor,
-        approvals: board.approvals,
-        progress: board.progress,
-        next: board.next,
-        reservations: board.reservations,
-        main: board.main,
-        work: board.team.work.map((w) => ({
-          ...w,
-          gate: board.pulls.find((p) => p.number === w.number)?.nextAction,
-        })),
-      }
+      if (board.stale === true && board.rateLimited)
+        throw new GitHubRateLimitError(board.error, board.retryAfterSec)
+      if (board.stale === true && board.transient)
+        throw new GitHubTransientError(board.error, board.retryAfterSec)
+      return buildTeamView(board, cursor)
     }
     if (!agent || !id) throw Error('Use bakery agent NAME and sign in on the coordinator.')
     if (action === 'register')
       return members.register({ agent, role: args.role, capabilities: args.capabilities })
-    const worker = members.member(agent)
-    if (action === 'recover' && args.stopped) return members.recover(agent, args.requestId, args.kind)
+    if (action === 'recover' && args.stopped) {
+      const recovered = members.recover(agent, args.requestId, args.kind)
+      recordWakeEvent(db, repo, 'slot_released', { slot: agent, reason: 'recover' }, { wakeFile: args.wakeFile })
+      return recovered
+    }
     const owned = () =>
       local
         .list()
@@ -742,17 +2665,280 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     const io: StageIO = {
       get,
       guard: async () => {
-        if (repo !== bakeNative || !(await designated(repo, get, coordinatorLabel())) || !owned())
+        if (!policy.workflowLifecycle || !(await designated(repo, get, coordinatorLabel())) || !owned())
           throw Error('Worker changed.')
       },
       add: (path, name) => createLabel(id, path, { labels: [name] }),
       remove: (path, name) => removeStage(id, path, name),
     }
     const patch = async (path, status) => {
-      if (repo !== bakeNative || !(await designated(repo, get, coordinatorLabel())) || !owned())
+      if (!policy.workflowLifecycle || !(await designated(repo, get, coordinatorLabel())) || !owned())
         throw Error('Worker changed.')
       return patchStatus(id, path, status)
     }
+    if (action === 'submit') {
+      if (!args.stopped) throw Error('Confirm the worker stopped.')
+      if (!args.evidence?.trim()) throw Error('Evidence is required before handing off.')
+      const pullNumber = args.pull ?? args.number
+      if (
+        !Number.isSafeInteger(pullNumber) ||
+        pullNumber < 1 ||
+        !Number.isSafeInteger(args.number) ||
+        args.number < 1 ||
+        !args.fence ||
+        !args.head ||
+        !args.base
+      )
+        throw Error('Submit requires number, pull, head, base, fence, evidence, and stopped: true.')
+      const replayed = members.replaySubmit(
+        agent,
+        args.number,
+        args.fence,
+        pullNumber,
+        args.head,
+        args.base,
+        args.evidence,
+        args.author,
+      )
+      if (replayed) {
+        return {
+          ...replayed,
+          released: true as const,
+          idempotent: true as const,
+          ...(replayed.repair || replayed.delivery === 'pull_request' || Boolean(slot)
+            ? {
+                next: 'await_pr_review_and_ci' as const,
+                requiresIndependentReview: true as const,
+                requiresFreshCi: true as const,
+                requiresApproval: true as const,
+              }
+            : {}),
+        }
+      }
+      if (!slot) members.member(agent)
+      const claim = owned()
+      if (!claim || claim.expires <= Date.now())
+        throw Error('An active reservation and an explicitly linked PR are required.')
+      const isVerifiedPrHandoff = Boolean(claim.repairBase || claim.delivery === 'pull_request' || slot)
+      if (isVerifiedPrHandoff) {
+        if (
+          (await auth('status')).id !== id ||
+          !(await designated(repo, get, coordinatorLabel()))
+        )
+          throw Error('Refresh the coordinator and PR evidence.')
+        const [pr, repoMeta] = await Promise.all([
+          get(root + '/pulls/' + pullNumber),
+          claim.repairBase && !policy.branch ? get(root) : Promise.resolve(null),
+        ])
+        if (!pr || pr.state !== 'open' || pr.number !== pullNumber)
+          throw Error('PR #' + pullNumber + ' is not open. Refresh before handing off.')
+        const headRepo = String(pr.head?.repo?.full_name ?? '').toLowerCase()
+        if (headRepo !== repo)
+          throw Error('PR handoff requires a same-repository branch.')
+        const prAuthor = String(pr.user?.login ?? '').trim()
+        if (!prAuthor) throw Error('PR author could not be verified.')
+        if (args.author?.trim() && prAuthor.toLowerCase() !== args.author.trim().toLowerCase())
+          throw Error('PR author mismatch. Verify PR ownership before handing off.')
+        const configuredAuthors = (policy.allowedPullEditAuthors ?? [])
+          .map((a) => a.trim().toLowerCase())
+          .filter(Boolean)
+        const allowedAuthors =
+          !readOnly && statusInfo.login
+            ? new Set([String(statusInfo.login).toLowerCase(), ...configuredAuthors])
+            : new Set(configuredAuthors.length ? configuredAuthors : [repo.split('/')[0].toLowerCase()])
+        if (!allowedAuthors.has(prAuthor.toLowerCase()))
+          throw Error(
+            'PR author (' +
+              prAuthor +
+              ') is not authorized for this worker handoff. Configure allowedPullEditAuthors if a distinct bot/login opens PRs.',
+          )
+        const assignees: { login?: string }[] = Array.isArray(pr.assignees) ? pr.assignees : []
+        const foreignAssignee = assignees.find(
+          (a) => a?.login && String(a.login).toLowerCase() !== prAuthor.toLowerCase(),
+        )
+        if (foreignAssignee)
+          throw Error('PR is assigned to another owner (' + foreignAssignee.login + '). Reconcile before handing off.')
+        if (pr.head?.sha !== args.head)
+          throw Error('PR head changed. Refresh before handing off.')
+        const targetBranch = String(pr.base?.ref ?? '')
+        const expectedBranch = policy.branch ?? String(repoMeta?.default_branch ?? 'main')
+        const targetTip = await branchTip(get, root, targetBranch)
+        if (claim.repairBase) {
+          if (targetBranch !== expectedBranch)
+            throw Error('Repair PR must target default branch ' + expectedBranch + '.')
+          if (args.base !== claim.repairBase || targetTip !== claim.repairBase)
+            throw Error('Failing main SHA changed before PR handoff. Reconcile before submitting.')
+          if (args.head === args.base)
+            throw Error('Repair PR must contain at least one commit ahead of ' + args.base.slice(0, 7) + '.')
+          const cmp = await get(
+            root + '/compare/' + encodeURIComponent(args.base) + '...' + encodeURIComponent(args.head) + '?per_page=1',
+          )
+          if (cmp?.status !== 'ahead' || cmp?.merge_base_commit?.sha !== args.base)
+            throw Error('Repair PR head must be strictly based on failing main ' + args.base.slice(0, 7) + '.')
+        } else if (args.base !== targetTip && args.base !== pr.base?.sha) {
+          throw Error('PR base changed. Refresh before handing off.')
+        }
+        // Issue link proof: match explicit closing keyword in PR body first, falling back to GraphQL closingIssuesReferences.
+        let linkedIssues = extractClosingIssueNumbers(pr.body, repo)
+        if (!linkedIssues.includes(args.number)) {
+          try {
+            const linkedGql = await repository(repo, id)(
+              'pullRequest(number:' +
+                pullNumber +
+                '){closingIssuesReferences(first:50){nodes{number repository{nameWithOwner}}}}',
+            )
+            const nodes: { number: number; repository?: { nameWithOwner?: string } }[] =
+              linkedGql?.pullRequest?.closingIssuesReferences?.nodes ?? []
+            linkedIssues = [
+              ...new Set([
+                ...linkedIssues,
+                ...nodes
+                  .filter((n) => !n.repository?.nameWithOwner || n.repository.nameWithOwner.toLowerCase() === repo)
+                  .map((n) => n.number),
+              ]),
+            ]
+          } catch {
+            // Stay fail-closed when GraphQL fallback is unavailable and PR body lacks closing keyword.
+          }
+        }
+        if (!linkedIssues.includes(args.number))
+          throw Error(
+            'PR #' +
+              pullNumber +
+              ' must explicitly link issue #' +
+              args.number +
+              ' (for example "Fixes #' +
+              args.number +
+              '") before handoff.',
+          )
+        // Label proof (repair PRs must carry bakery:repair, never audit-only queue: repair, and never excluded labels).
+        const prLabels: string[] = Array.isArray(pr.labels)
+          ? pr.labels.map((l: { name?: unknown }) => String(l?.name ?? '').trim()).filter(Boolean)
+          : []
+        if (isExcludedPull(prLabels, policy))
+          throw Error('PR #' + pullNumber + ' carries an excluded label and cannot be handed off.')
+        if (claim.repairBase || claim.delivery === 'pull_request') {
+          if (prLabels.some((l) => /^queue:\s*repair$/i.test(l)))
+            throw Error('Remove audit-only label "queue: repair" from PR #' + pullNumber + '; use "bakery:repair" only.')
+          if (!prLabels.some((l) => l.toLowerCase() === 'bakery:repair'))
+            throw Error('Repair PR #' + pullNumber + ' must carry the "bakery:repair" label before handoff.')
+          const duplicateRepair = await findOpenRepairPull(get, root, pullNumber)
+          if (duplicateRepair)
+            throw Error('Duplicate repair PR #' + duplicateRepair.number + ' is already open.')
+        }
+        // Scope proof: every changed file (including renames) must lie inside declared claim.scope.paths.
+        const expectedFileCount = Number(pr.changed_files ?? 0)
+        if (!Number.isFinite(expectedFileCount) || expectedFileCount <= 0 || expectedFileCount > 300)
+          throw Error('Unable to verify PR changed files within declared scope (changed_files=' + expectedFileCount + ').')
+        const prFiles: { filename?: unknown; previous_filename?: unknown }[] = []
+        for (let page = 1; page <= 3; page++) {
+          const pageFiles = await get(root + '/pulls/' + pullNumber + '/files?per_page=100&page=' + page)
+          if (!Array.isArray(pageFiles)) throw Error('Malformed PR files response.')
+          prFiles.push(...pageFiles)
+          if (pageFiles.length < 100) break
+        }
+        if (prFiles.length !== expectedFileCount)
+          throw Error('Incomplete PR file list while verifying declared scope.')
+        const changedFiles: string[] = []
+        const outOfScope: string[] = []
+        for (const f of prFiles) {
+          if (typeof f?.filename !== 'string' || !f.filename.trim())
+            throw Error('Unable to verify PR changed files within declared scope.')
+          for (const name of [f.filename, f.previous_filename]) {
+            if (name == null) continue
+            if (typeof name !== 'string' || !name.trim())
+              throw Error('Unable to verify PR changed files within declared scope.')
+            changedFiles.push(name)
+            if (!pathWithinScope(name, claim.scope.paths)) outOfScope.push(name)
+          }
+        }
+        if (outOfScope.length)
+          throw Error(
+            'PR #' +
+              pullNumber +
+              ' modifies files outside declared scope: ' +
+              [...new Set(outOfScope)].slice(0, 8).join(', '),
+          )
+        // TOCTOU recheck immediately before recording handoff & releasing reservation.
+        const [prAfter, tipAfter] = await Promise.all([
+          get(root + '/pulls/' + pullNumber),
+          claim.repairBase ? branchTip(get, root, targetBranch) : Promise.resolve(targetTip),
+        ])
+        const prAfterLabels: string[] = Array.isArray(prAfter?.labels)
+          ? prAfter.labels.map((l: { name?: unknown }) => String(l?.name ?? '').trim()).filter(Boolean)
+          : []
+        const prAfterAssignees: { login?: string }[] = Array.isArray(prAfter?.assignees) ? prAfter.assignees : []
+        const prAfterForeignAssignee = prAfterAssignees.some(
+          (a) => a?.login && String(a.login).toLowerCase() !== prAuthor.toLowerCase(),
+        )
+        if (
+          !prAfter ||
+          prAfter.state !== 'open' ||
+          prAfter.head?.sha !== args.head ||
+          prAfter.base?.ref !== targetBranch ||
+          String(prAfter.head?.repo?.full_name ?? '').toLowerCase() !== repo ||
+          Number(prAfter.changed_files ?? 0) !== expectedFileCount ||
+          prAfterForeignAssignee ||
+          (claim.repairBase && tipAfter !== claim.repairBase) ||
+          String(prAfter.user?.login ?? '').trim().toLowerCase() !== prAuthor.toLowerCase() ||
+          String(prAfter.body ?? '') !== String(pr.body ?? '') ||
+          JSON.stringify([...prAfterLabels].sort()) !== JSON.stringify([...prLabels].sort()) ||
+          (await auth('status')).id !== id ||
+          !(await designated(repo, get, coordinatorLabel()))
+        )
+          throw Error('PR changed during handoff verification. Refresh and retry.')
+        if (!readOnly && policy.workflowLifecycle && claim.started) {
+          await advance(repo, claim, 'In review', get, patch)
+          await moveStage(repo, claim.number, 'running', 'review', io, claim)
+        }
+        const saved = members.submit(
+          agent,
+          args.number,
+          args.fence,
+          { number: pullNumber, head: args.head, base: args.base, issues: linkedIssues, labels: prLabels },
+          args.evidence,
+          {
+            author: prAuthor,
+            repair: Boolean(claim.repairBase),
+            repairBase: claim.repairBase,
+            delivery: claim.delivery,
+            files: [...new Set(changedFiles)],
+            labels: prLabels,
+          },
+        )
+        recordWakeEvent(db, repo, 'slot_released', { slot: agent, number: args.number, reason: 'submit' }, { wakeFile: args.wakeFile })
+        return {
+          ...saved,
+          released: true as const,
+          next: 'await_pr_review_and_ci' as const,
+          requiresIndependentReview: true as const,
+          requiresFreshCi: true as const,
+          requiresApproval: true as const,
+        }
+      }
+      // Legacy non-fleet, non-repair local MCP submit path.
+      const snapshot = await overview(get, repo, repository(repo, id))
+      if (
+        snapshot.truncated ||
+        (await auth('status')).id !== id ||
+        !(await designated(repo, get, coordinatorLabel()))
+      )
+        throw Error('Refresh the coordinator and PR evidence.')
+      const pull = snapshot.pulls.find((p) => p.number === pullNumber)
+      if (!pull) throw Error('Refresh the linked PR.')
+      if (pull.head !== args.head || pull.base !== args.base)
+        throw Error('PR changed. Refresh before handing off.')
+      if (claim && policy.workflowLifecycle) {
+        if (!claim.started || !pull.issues.includes(args.number))
+          throw Error('Start work and link the PR before handoff.')
+        await advance(repo, claim, 'In review', get, patch)
+        await moveStage(repo, claim.number, 'running', 'review', io, claim)
+      }
+      const legacySaved = members.submit(agent, args.number, args.fence, pull, args.evidence)
+      recordWakeEvent(db, repo, 'slot_released', { slot: agent, number: args.number, reason: 'submit' }, { wakeFile: args.wakeFile })
+      return legacySaved
+    }
+    const worker = members.member(agent)
     if (action === 'start') {
       let claim = owned()
       if (!claim || worker.role !== 'implement') throw Error('Active worker reservation required.')
@@ -765,17 +2951,17 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           fence: claim.fence,
         })
       if (!claim.starting) await validate()
-      if (repo !== bakeNative || claim.started) return claim
+      if (!policy.workflowLifecycle || claim.started) return claim
       if (!claim.starting) claim = local.started(claim)
-      await advance(claim, 'In progress', get, patch)
-      const updated = await moveStage(claim.number, 'ready', 'running', io, claim)
+      await advance(repo, claim, 'In progress', get, patch)
+      const updated = await moveStage(repo, claim.number, 'ready', 'running', io, claim)
       claim = local.started(claim, updated.updated_at)
       await validate()
       return claim
     }
     if (action === 'verify_main') {
-      if (repo !== bakeNative || worker.role !== 'verify')
-        throw Error('Independent BakeNative verifier required.')
+      if (!policy.workflowLifecycle || worker.role !== 'verify')
+        throw Error('Independent verifier on a workflow-lifecycle repository required.')
       const { number: issue, pull: number, head, base, main, revision } = args
       const query = repository(repo, id)
       const refs =
@@ -801,19 +2987,30 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         )
       )
         throw Error('Check all closing links and independent verification results.')
+      const defaultBranch = policy.branch ?? (await get(root)).default_branch ?? 'main'
       const guard = async () => {
         if (
           !(await designated(repo, get, coordinatorLabel())) ||
-          (await get(root + '/branches/main')).commit.sha !== main
+          (await get(root + '/branches/' + encodeURIComponent(defaultBranch))).commit.sha !== main
         )
-          throw Error('Coordinator or main changed.')
+          throw Error('Coordinator or default branch changed.')
       }
-      const read = boundRead(get, members.task(issue))
-      await completeDelivery({ issue, number, head, base, main, revision }, read, async (path, value) => {
-        await guard()
-        return patchStatus(id, path, value)
-      })
-      const updated = await moveStage(issue, 'review', 'verified', { ...io, guard, get: read })
+      const read = boundRead(repo, get, members.task(issue))
+      await completeDelivery(
+        { repo, issue, number, head, base, main, revision },
+        read,
+        async (path, value) => {
+          await guard()
+          return patchStatus(id, path, value)
+        },
+        {
+          repo,
+          branch: defaultBranch,
+          requiredMainChecks: policy.requiredMainChecks,
+          trainBranchPattern: policy.trainBranchPattern,
+        },
+      )
+      const updated = await moveStage(repo, issue, 'review', 'verified', { ...io, guard, get: read })
       members.completed(issue, number, head, main)
       return {
         issue,
@@ -833,9 +3030,13 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         throw Error('Register an independent lead with main verification capability.')
       let cursor = members.cursor()
       let board = await loadBoard(args.maxActive)
+      if (board.stale === true && board.rateLimited)
+        throw new GitHubRateLimitError(board.error, board.retryAfterSec)
+      if (board.stale === true && board.transient)
+        throw new GitHubTransientError(board.error, board.retryAfterSec)
       if (board.stale === true || board.truncated || !board.team) throw Error('Refresh the live coordinator.')
       const deliveries: { issue: number; result?: unknown; blocked?: string }[] = []
-      if (repo === bakeNative && board.main.state === 'passed' && board.team.awaitingMain.length) {
+      if (!board.runtime.staleSession && policy.workflowLifecycle && board.main.state === 'passed' && board.team.awaitingMain.length) {
         const main = board.main.sha
         const base = (await get(root + '/commits/' + main)).parents[0]?.sha
         for (const landing of board.team.awaitingMain) {
@@ -862,13 +3063,17 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         }
         cursor = members.cursor()
         board = await loadBoard()
+        if (board.stale === true && board.rateLimited)
+          throw new GitHubRateLimitError(board.error, board.retryAfterSec)
+        if (board.stale === true && board.transient)
+          throw new GitHubTransientError(board.error, board.retryAfterSec)
         if (board.stale === true || board.truncated || !board.team)
           throw Error('Refresh after reconciliation.')
       }
       const enrolledDefault = board.direct ? board.direct.slots.filter((s) => !s.revoked).length : 0
       const frameLimit = args.limit ?? (enrolledDefault > 6 ? Math.min(32, enrolledDefault) : 6)
       return {
-        ...frame(board, frameLimit, readOnly),
+        ...frame(board, frameLimit, readOnly, { canEditPull }),
         cursor,
         deliveries,
         maxActive: board.team.maxActive,
@@ -900,6 +3105,8 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       const branch = (await get(root)).default_branch
       const base = (await get(root + '/branches/' + encodeURIComponent(branch))).commit.sha
       if (!(await designated(repo, get, coordinatorLabel()))) throw Error('Coordinator changed before execution.')
+      if (claim.repairBase && base !== claim.repairBase)
+        throw Error('Failing main SHA changed before execution. Stop repair worker and reconcile.')
       const issue = row(await get(root + '/issues/' + reserved.number))
       if (
         issue.repo.toLowerCase() !== repo ||
@@ -907,17 +3114,73 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         issue.revision !== claim.revision ||
         issue.group === 'Closed' ||
         issue.stage === 'Blocked' ||
-        issue.workflow !== (repo === bakeNative ? 'running' : 'ready') ||
+        issue.workflow !== (policy.workflowLifecycle ? 'running' : 'ready') ||
         !local.list().some((c) => c.owner === agent && c.fence === claim.fence && c.expires > Date.now())
       )
         throw Error('Assignment changed before execution.')
+      if (claim.delivery === 'pull_request' && claim.repairBase) {
+        return {
+          next: 'implement_repair_pr' as const,
+          delivery: 'pull_request' as const,
+          repair: true as const,
+          repairBase: claim.repairBase,
+          directLandingBlocked: true as const,
+          repo,
+          issue,
+          claim,
+          branch,
+          base,
+          ...(issue.scope?.repair ? { repro: issue.scope.repair.repro, verify: issue.scope.repair.verify } : {}),
+          instructions:
+            'Isolated repair PR only: branch from ' +
+            branch +
+            ' ' +
+            claim.repairBase.slice(0, 7) +
+            ', keep edits strictly inside declared scope paths, open a PR labeled bakery:repair referencing Fixes #' +
+            issue.number +
+            ' (never apply audit-only labels such as queue: repair) targeting ' +
+            branch +
+            ', stop work, and call bakery_submit({ number, pull, head, base, fence, evidence, stopped: true }) to idempotently hand off the PR and release your claim. Do NOT call bakery_candidate_submit or push directly to ' +
+            branch +
+            '. Existing independent PR review, CI, and approval remain required.',
+        }
+      }
       return { next: 'implement', issue, claim, branch, base }
     }
     if ((action === 'take' && worker.role === 'implement') || action === 'take_build') {
-      const board = await loadBoard()
-      if (board.stale === true || board.truncated || !board.team) throw Error('Refresh before taking work.')
+      const { candidates: createQueue } = await import('./candidates.ts')
+      const checkReceipts = createQueue(db, repo).receipts()
+      if (checkReceipts.some((r) => r.request === args.requestId))
+        throw Error('Reconcile the prior assignment.')
+      if (checkReceipts.some((r) => r.agent === agent && r.outcome === 'active'))
+        throw Error('Finish active work first.')
+      const board = await loadBoard(undefined, { linksOnly: true })
+      if (args.signal?.aborted) {
+        return {
+          next: 'wait' as const,
+          aborted: true as const,
+          callCancelled: true as const,
+          workersAffected: false as const,
+          autoResume: false as const,
+        }
+      }
+      if (board.stale === true) {
+        if (board.rateLimited) throw new GitHubRateLimitError(board.error, board.retryAfterSec)
+        if (board.transient) throw new GitHubTransientError(board.error, board.retryAfterSec)
+        throw Error('Refresh before taking work.')
+      }
+      if (board.truncated || !board.team) throw Error('Refresh before taking work.')
       const current = local.list().find((r) => r.owner === agent)
       const mainBroken = board.main.state === 'failed' || board.main.state === 'cancelled'
+      const hasOpenRepairPrOnBoard = board.pulls.some((p) => isRepairLabels(p.labels))
+      const takeBuildLineage = mainBroken
+        ? await verifyDirectRepairAfterShaLineage(get, root, policy, board.main.sha)
+        : undefined
+      const repairMode = effectiveRepairMode(policy, isDirectFleet(board.direct) || directLanding, {
+        failingSha: board.main.sha,
+        hasOpenRepairPull: hasOpenRepairPrOnBoard,
+        directRepairAfterShaLineage: takeBuildLineage,
+      })
       if (!current && board.main.state === 'action_required') {
         return {
           next: 'wait',
@@ -932,6 +3195,34 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       }
       if (!current && mainBroken) {
         const { candidates: createQueue } = await import('./candidates.ts')
+        const activeRepairRes = local.list().find((c) => !c.candidate && Boolean(c.repairBase))
+        if (activeRepairRes) {
+          return {
+            next: 'wait',
+            reason:
+              'Repair reservation already active on #' +
+              activeRepairRes.number +
+              ' for failing ' +
+              board.branch +
+              ' ' +
+              board.main.sha.slice(0, 7) +
+              '.',
+          }
+        }
+        const activeRepairPr = await findOpenRepairPull(get, root)
+        if (activeRepairPr) {
+          return {
+            next: 'wait',
+            reason:
+              'Repair PR #' +
+              activeRepairPr.number +
+              ' is already open for failing ' +
+              board.branch +
+              ' ' +
+              board.main.sha.slice(0, 7) +
+              '; preserve independent review, CI, and approval without duplicating.',
+          }
+        }
         if (createQueue(db, repo).hasActiveRepair(board.main.sha)) {
           return {
             next: 'wait',
@@ -946,7 +3237,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         ? board.held.filter((r) => r.number === current.number)
         : eligibleReady.filter(
             (r) =>
-              (!mainBroken || isRepairLabels(r.labels)) &&
+              (!mainBroken || isEligibleRepairIssue(r, board.main.sha, repairMode)) &&
               (!r.assign || worker.capabilities.includes(r.assign)) &&
               r.scope.devices.every((d) => worker.capabilities.includes(d)),
           )
@@ -954,28 +3245,76 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         return {
           next: 'wait',
           reason:
-            'Main CI is ' +
-            board.main.state +
-            ' on ' +
-            board.main.sha.slice(0, 7) +
-            '. Open a scoped bakery:repair issue before claiming normal work.',
+            repairMode === 'pull_request'
+              ? 'Main CI is ' +
+                board.main.state +
+                ' on ' +
+                board.main.sha.slice(0, 7) +
+                '. Open a single scoped bakery:repair issue declaring repair { failingSha, repro, verify } for ' +
+                board.main.sha.slice(0, 7) +
+                ' to reserve an isolated repair PR (normal work and direct integration remain blocked).'
+              : 'Main CI is ' +
+                board.main.state +
+                ' on ' +
+                board.main.sha.slice(0, 7) +
+                '. Open a scoped bakery:repair issue before claiming normal work.',
         }
       }
       for (const issue of candidates) {
         if (!current && local.list().some((c) => c.number === issue.number)) continue
+        const claimAsRepair = Boolean(current?.repairBase || mainBroken)
+        const claimRepairBase = current?.repairBase ?? (mainBroken ? board.main.sha : undefined)
+        const claimDelivery: RepairMode | undefined =
+          current?.delivery ?? (claimAsRepair ? repairMode : undefined)
         try {
-          const claim = await coordinate('claim', {
-            repo,
-            account: id,
-            number: issue.number,
-            revision: issue.revision,
-            scope: issue.scope,
-            owner: agent,
-            requestId: args.requestId,
-          })
+          const claim = await coordinate(
+            'claim',
+            {
+              repo,
+              account: id,
+              number: issue.number,
+              revision: issue.revision,
+              scope: issue.scope,
+              owner: agent,
+              requestId: args.requestId,
+              dispatchedAt: args.dispatchedAt,
+              ...(claimRepairBase ? { repairBase: claimRepairBase } : {}),
+              ...(claimDelivery ? { delivery: claimDelivery } : {}),
+            },
+            slot,
+          )
+          const resolvedDelivery = (claim as Claim).delivery ?? claimDelivery
+          const resolvedRepairBase = (claim as Claim).repairBase ?? claimRepairBase
+          if (resolvedDelivery === 'pull_request' && resolvedRepairBase) {
+            return {
+              next: 'implement_repair_pr' as const,
+              delivery: 'pull_request' as const,
+              repair: true as const,
+              repairBase: resolvedRepairBase,
+              directLandingBlocked: true as const,
+              repo,
+              issue,
+              claim,
+              base: resolvedRepairBase,
+              branch: board.branch,
+              ...(issue.scope?.repair ? { repro: issue.scope.repair.repro, verify: issue.scope.repair.verify } : {}),
+              instructions:
+                'Isolated repair PR only: branch from ' +
+                board.branch +
+                ' ' +
+                resolvedRepairBase.slice(0, 7) +
+                ', keep edits strictly inside declared scope paths, open a PR labeled bakery:repair referencing Fixes #' +
+                issue.number +
+                ' (never apply audit-only labels such as queue: repair) targeting ' +
+                board.branch +
+                ', stop work, and call bakery_submit({ number, pull, head, base, fence, evidence, stopped: true }) to idempotently hand off the PR and release your claim. Do NOT call bakery_candidate_submit or push directly to ' +
+                board.branch +
+                '. Existing independent PR review, CI, and approval remain required.',
+            }
+          }
           const rework =
             action === 'take_build'
-              ? (await import('./candidates.ts')).candidates(db, repo).reworkInfo(issue.number)
+              ? createQueue(db, repo).reworkInfo(issue.number)
               : null
           return {
             ...implementationStep(readOnly && !directLanding),
@@ -987,6 +3326,14 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           }
         } catch (error) {
           if (error.message === capacityFull) return { next: 'wait', reason: capacityFull }
+          if (
+            !current &&
+            typeof error?.message === 'string' &&
+            (error.message.startsWith('Repair reservation already active') ||
+              error.message.startsWith('Repair PR #') ||
+              error.message.startsWith('Repair candidate already active'))
+          )
+            return { next: 'wait', reason: error.message }
           if (current || !local.list().some((c) => c.number === issue.number && c.owner !== agent))
             throw error
         }
@@ -1003,7 +3350,17 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if (action === 'take') {
       try {
         const check = members.take(agent, args.requestId, snapshot.pulls)
-        return check ? { next: 'verify', readOnly: true, check } : { next: 'wait' }
+        if (!check) return { next: 'wait' }
+        const pull = snapshot.pulls.find((p) => p.number === check.number)
+        return {
+          next: 'verify',
+          readOnly: true,
+          check,
+          toolPreflight: buildPullToolPreflight(check.head, policy.toolCacheRules, {
+            prBaseSha: pull?.prBaseSha,
+            targetSha: pull?.base ?? check.base,
+          }),
+        }
       } catch (error) {
         if (error.message === capacityFull) return { next: 'wait', reason: capacityFull }
         throw error
@@ -1012,49 +3369,503 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if (!args.stopped) throw Error('Confirm the worker stopped.')
     const pull = snapshot.pulls.find((p) => p.number === (args.pull ?? args.number))
     if (!pull) throw Error('Refresh the linked PR.')
-    if (action === 'report_check') return members.finish(agent, args.fence, args.verdict, args.evidence, pull)
+    if (action === 'report_check') {
+      const reported = members.finish(agent, args.fence, args.verdict, args.evidence, pull)
+      recordWakeEvent(db, repo, 'slot_released', { slot: agent, number: pull.number, reason: 'report_check' }, { wakeFile: args.wakeFile })
+      return reported
+    }
     if (pull.head !== args.head || pull.base !== args.base)
       throw Error('PR changed. Refresh before handing off.')
     if (action === 'refresh_handoff')
       return members.refresh(agent, args.number, args.previousHead, pull, args.evidence)
-    const claim = owned()
-    if (claim && repo === bakeNative) {
-      if (!claim.started || !pull.issues.includes(args.number))
-        throw Error('Start work and link the PR before handoff.')
-      await advance(claim, 'In review', get, patch)
-      await moveStage(claim.number, 'running', 'review', io, claim)
-    }
-    return members.submit(agent, args.number, args.fence, pull, args.evidence)
+    throw Error('Unknown team action.')
   }
-  if (action === 'claim_pull' || action === 'finish_pull') {
+  if (action === 'claim_pull' || action === 'renew_pull' || action === 'finish_pull') {
     const ledger = inspections(db, repo)
-    const { number, fence, outcome, evidence, owner, requestId, head, base } = args
+    const { number, fence, outcome, evidence, owner, requestId, head, base, author, paths, newHead } = args
+    const pullMode = args.mode === 'edit' ? 'edit' : 'inspect'
     if (action === 'finish_pull' && !args.stopped) throw Error('Confirm the worker has stopped.')
-    if (releasingPull)
-      return ledger.finish({ number, fence, owner, requestId, stopped: true, outcome, evidence })
+    if (releasingPull) {
+      if (args.inheritedFailure !== undefined)
+        throw Error('inheritedFailure attestation is only valid for blocked or inspected PR outcomes.')
+      const finished = ledger.finish({ number, fence, owner, requestId, stopped: true, outcome, evidence })
+      recordWakeEvent(db, repo, 'slot_released', { number, reason: 'finish_pull_released' }, { wakeFile: args.wakeFile })
+      return finished
+    }
     if (!id) throw Error('Sign in to verify the pull request.')
+    if (action === 'renew_pull') {
+      const prior = ledger.peek(number)
+      if (!prior || prior.outcome !== 'active' || prior.expires <= Date.now())
+        throw Error('Stale PR reservation. Reconcile before renewing.')
+      if (prior.mode === 'edit' && readOnly && !directLanding)
+        throw Error('Read-only installation. Use reservations and planning only.')
+      if (!fence || prior.fence !== fence)
+        throw Error('Stale PR reservation fence. Reconcile before renewing.')
+      if (!owner || prior.owner !== owner)
+        throw Error('Owner does not hold this PR reservation.')
+      if (!args.progress)
+        throw Error('Sanitized progress evidence is required to renew a PR reservation.')
+      const cleanProgress = progressReportSchema.parse(args.progress)
+      if ((prior.renewals ?? 0) >= MAX_PULL_RENEWALS)
+        throw Error('PR reservation renewal limit reached. Finish or release and reconcile.')
+      if (prior.head !== head || prior.base !== base)
+        throw Error('PR changed. Refresh before renewing.')
+      if (prior.mode !== 'edit' && paths?.length)
+        throw Error('Read-only PR inspection renewal does not accept edit paths.')
+      const normalizedPaths = prior.mode === 'edit' ? normalizeEditPaths(paths) : undefined
+      if (
+        prior.mode === 'edit' &&
+        (!Array.isArray(prior.paths) ||
+          prior.paths.length !== normalizedPaths!.length ||
+          prior.paths.some((p, idx) => p !== normalizedPaths![idx]))
+      )
+        throw Error('PR edit paths mismatch. Refresh before renewing.')
+      const pr = await get(root + '/pulls/' + number)
+      if (pr.state !== 'open' || pr.number !== number || (await auth('status')).id !== id)
+        throw Error('PR or account changed. Reconcile before continuing.')
+      const [targetTip, repoInfo] = await Promise.all([
+        branchTip(get, root, pr.base.ref),
+        prior.mode === 'edit' ? get(root) : Promise.resolve(null),
+      ])
+      const prAfter = await get(root + '/pulls/' + number)
+      if (
+        prAfter.state !== 'open' ||
+        prAfter.head.sha !== pr.head.sha ||
+        prAfter.base.ref !== pr.base.ref ||
+        prAfter.head.ref !== pr.head.ref ||
+        (await auth('status')).id !== id ||
+        !(await designated(repo, get, coordinatorLabel()))
+      )
+        throw Error('PR or account changed. Reconcile before continuing.')
+      const liveLabels = (prAfter.labels ?? pr.labels ?? []).map((l: { name?: string }) => String(l?.name ?? ''))
+      if (isExcludedPull(liveLabels, policy))
+        throw Error('Pull request is excluded from agent assignment by label.')
+      if (prior.mode === 'edit') {
+        const headRepo = String(pr.head?.repo?.full_name ?? '').toLowerCase()
+        const headRef = String(pr.head?.ref ?? '')
+        const defaultBranch = String(repoInfo?.default_branch ?? policy.branch ?? 'main')
+        if (headRepo !== repo)
+          throw Error('PR edit reservations only support same-repository branches.')
+        if (isProtectedPullBranch(headRef, defaultBranch, policy))
+          throw Error('Cannot reserve edits against the default branch or a train branch.')
+        const prAuthor = String(prAfter.user?.login ?? pr.user?.login ?? '').trim()
+        if (!prAuthor || !prior.author || prAuthor.toLowerCase() !== prior.author.toLowerCase())
+          throw Error('PR author mismatch. Refresh and verify PR ownership before renewing.')
+        const configuredAuthors = (policy.allowedPullEditAuthors ?? [])
+          .map((a) => a.trim().toLowerCase())
+          .filter(Boolean)
+        const allowedAuthors =
+          !readOnly && statusInfo.login
+            ? new Set([String(statusInfo.login).toLowerCase(), ...configuredAuthors])
+            : new Set(configuredAuthors.length ? configuredAuthors : [repo.split('/')[0].toLowerCase()])
+        if (!allowedAuthors.has(prAuthor.toLowerCase()))
+          throw Error(
+            'Cross-owner PR edit refused. Only the authorized PR author or configured allowedPullEditAuthors may be edited.',
+          )
+        const assignees: { login?: string }[] = Array.isArray(prAfter.assignees ?? pr.assignees)
+          ? (prAfter.assignees ?? pr.assignees)
+          : []
+        const foreignAssignee = assignees.find(
+          (a) => a?.login && String(a.login).toLowerCase() !== prAuthor.toLowerCase(),
+        )
+        if (foreignAssignee)
+          throw Error('PR is assigned to another owner (' + foreignAssignee.login + '). Reconcile before renewing.')
+      }
+      const live = {
+        number,
+        head: pr.head.sha,
+        base: targetTip,
+        target: pr.base.ref,
+        headRef: pr.head.ref,
+        author: pr.user?.login,
+      }
+      const renewed = ledger.renew(
+        {
+          number,
+          fence,
+          owner,
+          head,
+          base,
+          ...(normalizedPaths ? { paths: normalizedPaths } : {}),
+          progress: cleanProgress,
+        },
+        live,
+      )
+      return {
+        ...renewed,
+        readOnly: renewed.mode !== 'edit',
+        toolPreflight: buildPullToolPreflight(live.head, policy.toolCacheRules, {
+          prBaseSha: pr.base.sha,
+          targetSha: live.base,
+        }),
+      }
+    }
+    if (action === 'finish_pull' && outcome === 'updated') {
+      if (args.inheritedFailure !== undefined)
+        throw Error('inheritedFailure attestation is only valid for blocked or inspected PR outcomes.')
+      const prior = ledger.peek(number)
+      if (!prior || prior.mode !== 'edit')
+        throw Error('PR edit reservation required before recording an update.')
+      if (
+        fence &&
+        prior.fence === fence &&
+        prior.outcome === 'updated' &&
+        prior.newHead === newHead?.trim() &&
+        prior.evidence === evidence?.trim()
+      ) {
+        const { fence: _fence, request: _request, ...saved } = prior
+        return {
+          ...saved,
+          baseMoved: Boolean(saved.updatedBase && saved.updatedBase !== saved.base),
+          currentBase: saved.updatedBase ?? saved.base,
+          next: 'reverify_updated_pull' as const,
+          requiresFreshCi: true as const,
+          requiresIndependentReview: true as const,
+          selfReviewBlockedFor: saved.owner,
+        }
+      }
+      if (!fence || prior.fence !== fence) throw Error('Confirm worker stop and current reservation.')
+      if (prior.outcome !== 'active' || prior.expires <= Date.now())
+        throw Error('Stale PR edit reservation. Reconcile before retrying.')
+      const nextSha = newHead?.trim()
+      if (!nextSha || !/^[0-9a-f]{40}$/i.test(nextSha) || nextSha === prior.head)
+        throw Error('Fresh fast-forward 40-character newHead SHA differing from reserved head is required.')
+      if (!evidence?.trim()) throw Error('Evidence is required when recording a PR update.')
+      const pr = await get(root + '/pulls/' + number)
+      if (pr.state !== 'open' || pr.number !== number || (await auth('status')).id !== id)
+        throw Error('PR or account changed. Reconcile before continuing.')
+      const [targetTip, cmp] = await Promise.all([
+        branchTip(get, root, pr.base.ref),
+        get(root + '/compare/' + encodeURIComponent(prior.head) + '...' + encodeURIComponent(nextSha)),
+      ])
+      const prAfter = await get(root + '/pulls/' + number)
+      if (
+        prAfter.state !== 'open' ||
+        prAfter.head.sha !== nextSha ||
+        pr.head.sha !== nextSha ||
+        prAfter.base.ref !== pr.base.ref ||
+        prAfter.head.ref !== pr.head.ref ||
+        (prior.target && pr.base.ref !== prior.target) ||
+        (prior.headRef && pr.head.ref !== prior.headRef) ||
+        (await auth('status')).id !== id ||
+        !(await designated(repo, get, coordinatorLabel()))
+      )
+        throw Error('PR changed externally or retargeted. Stop and release.')
+      if (cmp?.status !== 'ahead')
+        throw Error('PR update must be a strict fast-forward on the existing branch (status=' + String(cmp?.status ?? 'unknown') + ').')
+      const cmpFiles: { filename?: unknown; previous_filename?: unknown }[] = Array.isArray(cmp?.files)
+        ? cmp.files
+        : []
+      if (!cmpFiles.length || cmpFiles.length >= PR_EDIT_MAX_COMPARE_FILES)
+        throw Error('Unable to verify edited files within reserved scope. Stop and reconcile.')
+      const editedFiles: string[] = []
+      const outOfScope: string[] = []
+      for (const f of cmpFiles) {
+        if (typeof f?.filename !== 'string' || !f.filename.trim())
+          throw Error('Unable to verify edited files within reserved scope. Stop and reconcile.')
+        for (const name of [f.filename, f.previous_filename]) {
+          if (name == null) continue
+          if (typeof name !== 'string' || !name.trim())
+            throw Error('Unable to verify edited files within reserved scope. Stop and reconcile.')
+          editedFiles.push(name)
+          if (!pathWithinScope(name, prior.paths ?? [])) outOfScope.push(name)
+        }
+      }
+      if (outOfScope.length)
+        throw Error('PR edit modified files outside reserved paths: ' + [...new Set(outOfScope)].slice(0, 8).join(', '))
+      const finished = ledger.finish(
+        { number, fence, stopped: true, outcome: 'updated', newHead: nextSha, evidence },
+        { number, head: nextSha, base: targetTip, target: pr.base.ref, headRef: pr.head.ref },
+      )
+      recordWakeEvent(
+        db,
+        repo,
+        'slot_released',
+        { number, outcome: 'updated', reason: 'finish_pull' },
+        { wakeFile: args.wakeFile },
+      )
+      return {
+        ...finished,
+        baseMoved: targetTip !== prior.base,
+        currentBase: targetTip,
+        editedFiles: [...new Set(editedFiles)],
+        next: 'reverify_updated_pull' as const,
+        requiresFreshCi: true as const,
+        requiresIndependentReview: true as const,
+        selfReviewBlockedFor: finished.owner,
+      }
+    }
+    const cleanInherited =
+      action === 'finish_pull' && args.inheritedFailure !== undefined
+        ? inheritedFailureSchema.parse(args.inheritedFailure)
+        : undefined
+    if (cleanInherited) {
+      const prior = ledger.peek(number)
+      if (
+        prior &&
+        fence &&
+        prior.fence === fence &&
+        prior.outcome === outcome &&
+        prior.evidence === evidence?.trim() &&
+        isDeepStrictEqual(prior.inheritedFailure, cleanInherited)
+      ) {
+        const { fence: _fence, request: _request, ...saved } = prior
+        return saved
+      }
+    }
     const pr = await get(root + '/pulls/' + number)
     if (pr.state !== 'open' || pr.number !== number || (await auth('status')).id !== id)
       throw Error('PR or account changed. Reconcile before continuing.')
-    const targetTip = await branchTip(get, root, pr.base.ref)
+    const [targetTip, repoInfo] = await Promise.all([
+      branchTip(get, root, pr.base.ref),
+      (action === 'claim_pull' && pullMode === 'edit') || cleanInherited ? get(root) : Promise.resolve(null),
+    ])
     const prAfter = await get(root + '/pulls/' + number)
     if (
       prAfter.state !== 'open' ||
       prAfter.head.sha !== pr.head.sha ||
       prAfter.base.ref !== pr.base.ref ||
-      (await auth('status')).id !== id
+      prAfter.head.ref !== pr.head.ref ||
+      (await auth('status')).id !== id ||
+      !(await designated(repo, get, coordinatorLabel()))
     )
       throw Error('PR or account changed. Reconcile before continuing.')
-    const live = { number, head: pr.head.sha, base: targetTip, target: pr.base.ref }
-    if (action === 'claim_pull') return ledger.claim({ number, head, base, owner, requestId }, live)
-    return ledger.finish({ number, fence, stopped: true, outcome, evidence }, live)
+    const live = {
+      number,
+      head: pr.head.sha,
+      base: targetTip,
+      target: pr.base.ref,
+      headRef: pr.head.ref,
+      author: pr.user?.login,
+    }
+    if (cleanInherited) {
+      const defaultBranch = String(repoInfo?.default_branch ?? policy.branch ?? 'main')
+      if (pr.base.ref !== defaultBranch)
+        throw Error('inheritedFailure attestation only applies to PRs targeting the default branch.')
+      if (cleanInherited.failingMainSha.toLowerCase() !== targetTip.toLowerCase())
+        throw Error('inheritedFailure.failingMainSha must match the live target branch SHA.')
+      const [liveMain, livePrChecks] = await Promise.all([
+        mainChecks(get, root, targetTip, repo, pr.base.ref, {
+          requiredMainWorkflows: policy.requiredMainWorkflows,
+          requiredMainChecks: policy.requiredMainChecks,
+          serialMainWorkflows: policy.serialMainWorkflows,
+          inspectPushRuns: true,
+        }),
+        checks(get, root, pr.head.sha),
+      ])
+      const mainFailing = liveMain.state === 'failed' || liveMain.state === 'cancelled'
+      const checkFailingOnMain = liveMain.problems.some(
+        (p) => p.name.toLowerCase() === cleanInherited.checkName.toLowerCase() && isHardCheckFailureResult(p.result),
+      )
+      if (!mainFailing || !checkFailingOnMain)
+        throw Error('inheritedFailure.checkName is not failing on the live default branch SHA.')
+      const checkFailingOnPr = livePrChecks.problems.some(
+        (p) => p.name.toLowerCase() === cleanInherited.checkName.toLowerCase() && isHardCheckFailureResult(p.result),
+      )
+      if (!checkFailingOnPr)
+        throw Error('inheritedFailure.checkName is not failing on the live PR head SHA.')
+    }
+    if (action === 'claim_pull') {
+      const liveLabels = (prAfter.labels ?? pr.labels ?? []).map((l: { name?: string }) => String(l?.name ?? ''))
+      if (isExcludedPull(liveLabels, policy))
+        throw Error('Pull request is excluded from agent assignment by label.')
+      if (pullMode === 'edit') {
+        const normalizedPaths = normalizeEditPaths(paths)
+        const headRepo = String(pr.head?.repo?.full_name ?? '').toLowerCase()
+        const headRef = String(pr.head?.ref ?? '')
+        const defaultBranch = String(repoInfo?.default_branch ?? policy.branch ?? 'main')
+        if (headRepo !== repo)
+          throw Error('PR edit reservations only support same-repository branches.')
+        if (isProtectedPullBranch(headRef, defaultBranch, policy))
+          throw Error('Cannot reserve edits against the default branch or a train branch.')
+        const prAuthor = String(prAfter.user?.login ?? pr.user?.login ?? '').trim()
+        if (!prAuthor) throw Error('PR author could not be verified.')
+        if (!author?.trim() || prAuthor.toLowerCase() !== author.trim().toLowerCase())
+          throw Error('PR author mismatch. Refresh and verify PR ownership before editing.')
+        const configuredAuthors = (policy.allowedPullEditAuthors ?? [])
+          .map((a) => a.trim().toLowerCase())
+          .filter(Boolean)
+        const allowedAuthors =
+          !readOnly && statusInfo.login
+            ? new Set([String(statusInfo.login).toLowerCase(), ...configuredAuthors])
+            : new Set(configuredAuthors.length ? configuredAuthors : [repo.split('/')[0].toLowerCase()])
+        if (!allowedAuthors.has(prAuthor.toLowerCase()))
+          throw Error(
+            'Cross-owner PR edit refused. Only the authorized PR author or configured allowedPullEditAuthors may be edited.',
+          )
+        const assignees: { login?: string }[] = Array.isArray(prAfter.assignees ?? pr.assignees)
+          ? (prAfter.assignees ?? pr.assignees)
+          : []
+        const foreignAssignee = assignees.find(
+          (a) => a?.login && String(a.login).toLowerCase() !== prAuthor.toLowerCase(),
+        )
+        if (foreignAssignee)
+          throw Error('PR is assigned to another owner (' + foreignAssignee.login + '). Reconcile before editing.')
+        const prChangedFiles = Number(prAfter.changed_files ?? pr.changed_files ?? 0)
+        if (Number.isFinite(prChangedFiles) && prChangedFiles >= PR_EDIT_MAX_COMPARE_FILES) {
+          throw Error(
+            'PR #' +
+              number +
+              ' touches ' +
+              prChangedFiles +
+              ' files (>= ' +
+              PR_EDIT_MAX_COMPARE_FILES +
+              ' finish_pull compare limit). Keep the limit intact and use a scoped replacement handoff based on current ' +
+              pr.base.ref +
+              ' (' +
+              targetTip.slice(0, 7) +
+              ') instead of edit_pull.',
+          )
+        }
+        const prMergeableUnknown =
+          prAfter.mergeable === null ||
+          pr.mergeable === null ||
+          prAfter.mergeable_state === 'unknown' ||
+          pr.mergeable_state === 'unknown'
+        if (prMergeableUnknown) {
+          throw Error(
+            'PR #' +
+              number +
+              ' mergeability is still computing on GitHub (unknown). Refresh via bakery_gate before reserving mode="edit".',
+          )
+        }
+        const prConflicting =
+          prAfter.mergeable === false ||
+          pr.mergeable === false ||
+          prAfter.mergeable_state === 'dirty' ||
+          pr.mergeable_state === 'dirty'
+        if (prConflicting) {
+          const behindCmp = await get(
+            root +
+              '/compare/' +
+              encodeURIComponent(pr.head.sha) +
+              '...' +
+              encodeURIComponent(targetTip) +
+              '?per_page=1',
+          )
+          const behindFiles: { filename?: unknown; previous_filename?: unknown }[] | null = Array.isArray(
+            behindCmp?.files,
+          )
+            ? behindCmp.files
+            : null
+          const aheadBy = typeof behindCmp?.ahead_by === 'number' ? behindCmp.ahead_by : undefined
+          if (!behindFiles || behindFiles.length >= PR_EDIT_MAX_COMPARE_FILES) {
+            throw Error(
+              'Conflicting PR #' +
+                number +
+                ' is ' +
+                (aheadBy ?? 'many') +
+                ' commits behind ' +
+                pr.base.ref +
+                ' (>= ' +
+                (behindFiles?.length ?? PR_EDIT_MAX_COMPARE_FILES) +
+                ' target-branch files changed, >= ' +
+                PR_EDIT_MAX_COMPARE_FILES +
+                ' finish_pull compare limit). Merging ' +
+                pr.base.ref +
+                ' into this branch cannot complete scoped verification; use a current-' +
+                pr.base.ref +
+                ' replacement handoff instead of edit_pull.',
+            )
+          }
+          const outsideTargetFiles: string[] = []
+          for (const f of behindFiles) {
+            if (typeof f?.filename !== 'string' || !f.filename.trim()) {
+              throw Error(
+                'Unable to verify target-branch divergence files for conflicting PR #' +
+                  number +
+                  '. Refresh or use a current-' +
+                  pr.base.ref +
+                  ' replacement handoff.',
+              )
+            }
+            for (const name of [f.filename, f.previous_filename]) {
+              if (name == null) continue
+              if (typeof name !== 'string' || !name.trim()) {
+                throw Error(
+                  'Unable to verify target-branch divergence files for conflicting PR #' +
+                    number +
+                    '. Refresh or use a current-' +
+                    pr.base.ref +
+                    ' replacement handoff.',
+                )
+              }
+              if (!pathWithinScope(name, normalizedPaths)) {
+                outsideTargetFiles.push(name)
+              }
+            }
+          }
+          if (outsideTargetFiles.length) {
+            const uniqueOutside = [...new Set(outsideTargetFiles)]
+            throw Error(
+              'Merging ' +
+                pr.base.ref +
+                ' into conflicting PR #' +
+                number +
+                ' would pull ' +
+                uniqueOutside.length +
+                ' target-branch file(s) outside reserved edit paths (' +
+                uniqueOutside.slice(0, 6).join(', ') +
+                '), which finish_pull(outcome="updated") will reject. Use a current-' +
+                pr.base.ref +
+                ' replacement handoff instead of edit_pull.',
+            )
+          }
+        }
+        const claimed = ledger.claim(
+          {
+            number,
+            head,
+            base,
+            owner,
+            requestId,
+            mode: 'edit',
+            headRef,
+            author: prAuthor,
+            paths: normalizedPaths,
+          },
+          live,
+        )
+        return {
+          ...claimed,
+          readOnly: false as const,
+          constraints: {
+            existingBranchOnly: headRef,
+            fastForwardOnly: true as const,
+            noNewPullRequest: true as const,
+            allowedPaths: claimed.paths,
+            requiresReverificationOnNewHead: true as const,
+          },
+          toolPreflight: buildPullToolPreflight(head, policy.toolCacheRules, {
+            prBaseSha: pr.base.sha,
+            targetSha: base,
+          }),
+        }
+      }
+      const inspectClaimed = ledger.claim({ number, head, base, owner, requestId }, live)
+      return {
+        ...inspectClaimed,
+        toolPreflight: buildPullToolPreflight(head, policy.toolCacheRules, {
+          prBaseSha: pr.base.sha,
+          targetSha: base,
+        }),
+      }
+    }
+    const finished = ledger.finish(
+      { number, fence, stopped: true, outcome, evidence, inheritedFailure: args.inheritedFailure },
+      live,
+    )
+    recordWakeEvent(db, repo, 'slot_released', { number, outcome, reason: 'finish_pull' }, { wakeFile: args.wakeFile })
+    return finished
   }
   if (slot && ['release','renew'].includes(action) &&
       !local.list().some(c => c.owner === slot && c.fence === args.fence && c.number === args.number))
     throw Error('Slot does not own this reservation.')
   if (action === 'release') {
     if (!args.stopped) throw Error('Confirm the worker has stopped.')
-    return local.finish(args.number, args.fence, true)
+    const released = local.finish(args.number, args.fence, true)
+    recordWakeEvent(db, repo, 'slot_released', { number: args.number, ...(slot ? { slot } : {}), reason: 'release' }, { wakeFile: args.wakeFile })
+    return released
   }
   const rows = await readIssues()
   const claims = local.list()
@@ -1077,7 +3888,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     live.repo.toLowerCase() !== repo ||
     live.revision !== args.revision ||
     (continuing ? live.stage !== 'In Progress' : live.group !== 'Open' || live.stage !== 'Todo') ||
-    live.workflow !== (continuing && repo === bakeNative ? 'running' : 'ready') ||
+    live.workflow !== (continuing && policy.workflowLifecycle ? 'running' : 'ready') ||
     live.children ||
     live.owners.length ||
     !live.scope ||
@@ -1092,7 +3903,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     throw action === 'validate_candidate' ? new CandidateInvalidError(msg) : Error(msg)
   }
   if (!id) throw Error('Sign in to verify pull request links before claiming.')
-  const pulls = await openPulls(get, repo, repository(repo, id))
+  const pulls = await openPullLinks(get, repo, repository(repo, id))
   if (pulls.truncated) throw Error('Incomplete PR links. Reconcile before claiming.')
   rows[index] = live
   const linked = pullLinks(pulls.rows, rows)
@@ -1101,34 +3912,191 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
   if (action === 'validate_candidate') {
     const current = local.list()
     const claim = current.find(c => c.number === args.number && c.candidate === args.candidate)
-    if (!claim || !validClaim(rows, claim, current.filter(c => c !== claim), linked))
+    const pullEditLocks = inspections(db, repo).activeEdits()
+    if (!claim || !validClaim(rows, claim, current.filter(c => c !== claim), linked, pullEditLocks))
       throw new CandidateInvalidError('Candidate scope or issue changed. Reconcile before landing.')
+    const repairBase = args.repairBase ?? claim.repairBase
+    if (repairBase) {
+      // Re-verify ALL open repair PRs on GitHub + directRepairAfterSha + repair contract right before landing a direct repair.
+      const openRepairPr = await findOpenRepairPull(get, root)
+      if (openRepairPr) {
+        throw new CandidateInvalidError(
+          'Open repair PR #' +
+            openRepairPr.number +
+            ' already exists; preserve PR review/audit/approval instead of duplicating via direct repair.',
+        )
+      }
+      const validateLineage = await verifyDirectRepairAfterShaLineage(get, root, policy, repairBase)
+      if (policy.directRepairAfterSha && validateLineage === 'unknown') {
+        // Transient compare outage must abort landing fail-closed without destructively blocking/pruning the batch.
+        throw Error(
+          'Unable to verify directRepairAfterSha lineage for ' +
+            repairBase.slice(0, 7) +
+            '; retry before landing.',
+        )
+      }
+      const modeNow = effectiveRepairMode(policy, hasLocalDirectFleet(db, repo, directLanding), {
+        failingSha: repairBase,
+        hasOpenRepairPull: false,
+        directRepairAfterShaLineage: validateLineage,
+      })
+      if (modeNow !== 'direct') {
+        throw new CandidateInvalidError(
+          'Repository repairMode requires PR repair for failing SHA ' + repairBase.slice(0, 7) + '; direct landing blocked.',
+        )
+      }
+      if (!isEligibleRepairIssue(live, repairBase, 'direct')) {
+        throw new CandidateInvalidError(
+          'Direct repair issue must declare repair { failingSha, repro, verify } matching ' +
+            repairBase.slice(0, 7) +
+            '.',
+        )
+      }
+    }
     return claim
   }
   if (action === 'validate_start') {
     const current = local.list()
     const claim = current.find((c) => c.number === args.number && c.fence === args.fence)
-    if (!claim || claim.expires <= Date.now() || !validClaim(rows, claim, current, linked))
+    const pullEditLocks = inspections(db, repo).activeEdits()
+    if (!claim || claim.expires <= Date.now() || !validClaim(rows, claim, current, linked, pullEditLocks))
       throw Error('Reservation changed before start.')
+    if (claim.repairBase) {
+      const targetBranch = policy.branch ?? (await get(root)).default_branch
+      const tip = await branchTip(get, root, targetBranch)
+      const tipChecks = await mainChecks(get, root, tip, repo, targetBranch, {
+        requiredMainWorkflows: policy.requiredMainWorkflows,
+        requiredMainChecks: policy.requiredMainChecks,
+      })
+      if (tip !== claim.repairBase || (tipChecks.state !== 'failed' && tipChecks.state !== 'cancelled'))
+        throw Error('Failing main SHA changed or recovered. Stop repair worker and reconcile.')
+      const openRepairPr = await findOpenRepairPull(get, root)
+      if (openRepairPr)
+        throw Error('Repair PR #' + openRepairPr.number + ' is already open; stop duplicate repair work.')
+      const startLineage = await verifyDirectRepairAfterShaLineage(get, root, policy, tip)
+      const currentMode = effectiveRepairMode(policy, hasLocalDirectFleet(db, repo, directLanding), {
+        failingSha: tip,
+        hasOpenRepairPull: false,
+        directRepairAfterShaLineage: startLineage,
+      })
+      if (claim.delivery && claim.delivery !== currentMode)
+        throw Error('Repository repairMode changed. Stop repair worker and reconcile.')
+    }
     return claim
   }
   if (action === 'renew') {
     const own = claims.find((c) => c.number === args.number && c.fence === args.fence)
     if (!own || own.revision !== args.revision)
       throw Error('Reservation conflicted. Stop work and reconcile.')
-    return local.finish(args.number, args.fence, false, rows, linked)
+    if (own.repairBase) {
+      const targetBranch = policy.branch ?? (await get(root)).default_branch
+      const tip = await branchTip(get, root, targetBranch)
+      const tipChecks = await mainChecks(get, root, tip, repo, targetBranch, {
+        requiredMainWorkflows: policy.requiredMainWorkflows,
+        requiredMainChecks: policy.requiredMainChecks,
+      })
+      if (tip !== own.repairBase || (tipChecks.state !== 'failed' && tipChecks.state !== 'cancelled'))
+        throw Error('Failing main SHA changed or recovered. Stop repair worker and reconcile.')
+      const openRepairPr = await findOpenRepairPull(get, root)
+      if (openRepairPr)
+        throw Error('Repair PR #' + openRepairPr.number + ' is already open; stop duplicate repair work.')
+      const renewLineage = await verifyDirectRepairAfterShaLineage(get, root, policy, tip)
+      const currentMode = effectiveRepairMode(policy, hasLocalDirectFleet(db, repo, directLanding), {
+        failingSha: tip,
+        hasOpenRepairPull: false,
+        directRepairAfterShaLineage: renewLineage,
+      })
+      if (own.delivery && own.delivery !== currentMode)
+        throw Error('Repository repairMode changed. Stop repair worker and reconcile.')
+    }
+    return local.finish(args.number, args.fence, false, rows, linked, args.progress)
   }
   if (action !== 'claim') throw Error('Unknown operation')
+  let verifiedRepairBase: string | undefined
+  let verifiedDelivery: RepairMode | undefined
+  const targetBranch = policy.branch ?? (await get(root)).default_branch
+  const tip = await branchTip(get, root, targetBranch)
+  const tipChecks = await mainChecks(get, root, tip, repo, targetBranch, {
+    requiredMainWorkflows: policy.requiredMainWorkflows,
+    requiredMainChecks: policy.requiredMainChecks,
+  })
+  if (tipChecks.sha === tip && tipChecks.state === 'action_required') {
+    throw Error(
+      'Main CI workflow requires maintainer approval (action_required) on ' +
+        tip.slice(0, 7) +
+        '. Hold new work until approved.',
+    )
+  }
+  const mainFailing = tipChecks.sha === tip && (tipChecks.state === 'failed' || tipChecks.state === 'cancelled')
+  if (mainFailing) {
+    const openRepairPr = await findOpenRepairPull(get, root)
+    if (openRepairPr) {
+      throw Error('Repair PR #' + openRepairPr.number + ' is already open; do not duplicate repair work.')
+    }
+    const claimLineage = await verifyDirectRepairAfterShaLineage(get, root, policy, tip)
+    const claimRepairMode = effectiveRepairMode(policy, hasLocalDirectFleet(db, repo, directLanding), {
+      failingSha: tip,
+      hasOpenRepairPull: false,
+      directRepairAfterShaLineage: claimLineage,
+    })
+    if (!isRepairLabels(live.labels)) {
+      throw Error('Main CI is failing; normal work is held. Only a single scoped bakery:repair issue can be reserved.')
+    }
+    if (!isEligibleRepairIssue(live, tip, claimRepairMode)) {
+      throw Error(
+        (claimRepairMode === 'pull_request'
+          ? 'Isolated repair PR reservation requires a bakery:repair issue declaring repair { failingSha, repro, verify } matching failing '
+          : 'Direct repair reservation requires a bakery:repair issue declaring repair { failingSha, repro, verify } matching failing ') +
+          targetBranch +
+          ' ' +
+          tip.slice(0, 7) +
+          '.',
+      )
+    }
+    if (args.repairBase && args.repairBase !== tip) {
+      throw Error('Declared repairBase does not match current failing ' + targetBranch + ' SHA.')
+    }
+    const { candidates: createQueue } = await import('./candidates.ts')
+    if (createQueue(db, repo).hasActiveRepair(tip)) {
+      throw Error('Repair candidate already active for failing ' + targetBranch + ' ' + tip.slice(0, 7) + '.')
+    }
+    verifiedRepairBase = tip
+    verifiedDelivery = claimRepairMode
+  } else if (args.repairBase) {
+    throw Error('Main CI is not failing; repair reservation rejected.')
+  }
+  const { clampDispatchWaitMs, ensureTelemetryTable, recordEvent } = await import('./telemetry.ts')
+  ensureTelemetryTable(db)
   return {
     authority,
     ...(readOnly && !directLanding ? implementationStep(true) : {}),
-    ...local.claim(rows, args.number, args.owner, args.requestId, args.revision, args.scope, linked),
+    ...local.claim(rows, args.number, args.owner, args.requestId, args.revision, args.scope, linked, {
+      allowRenewed: Boolean(slot && args.owner === slot),
+      ...(verifiedRepairBase ? { repairBase: verifiedRepairBase } : {}),
+      ...(verifiedDelivery ? { delivery: verifiedDelivery } : {}),
+      onCreated: (created) => {
+        const claimedAt = Date.now()
+        const dispatchWaitMs = clampDispatchWaitMs(claimedAt, args.dispatchedAt)
+        recordEvent(
+          db,
+          repo,
+          'build_claimed',
+          {
+            number: created.number,
+            slotLabel: created.owner.split('@')[0],
+            ...(dispatchWaitMs !== undefined ? { dispatchWaitMs } : {}),
+          },
+          claimedAt,
+        )
+      },
+    }),
   }
 }
 
 export type DirectSnapshot = ReturnType<ReturnType<typeof createCandidates>['status']> & {
   metrics: ReturnType<ReturnType<typeof createCandidates>['metrics']>
   slots: Omit<ReturnType<ReturnType<typeof createFleetSlots>['list']>[number], 'device'>[]
+  hostContention?: import('./telemetry.ts').HostContentionSnapshot[]
   continuousLanding?: boolean
   pushQueue?: MainPushQueueStatus
 }
@@ -1149,6 +4117,9 @@ export type Dashboard =
   | {
       repo: string
       stale: true
+      rateLimited?: true
+      transient?: true
+      retryAfterSec?: number
       truncated: false
       synced: number | null
       authority: string
@@ -1164,6 +4135,39 @@ export type Dashboard =
       direct?: DirectSnapshot | null
     }
 type ApprovalWait = { number: number; head: string; base: string; since: number }
+export function buildTeamView(board: Dashboard, cursor: number) {
+  if (board.stale === false && board.truncated) {
+    throw Error(
+      'Board snapshot is truncated/incomplete; run a full board sync (bakery_next) to confirm stale=false, truncated=false.',
+    )
+  }
+  if (board.stale === true || !board.team) {
+    throw Error('Refresh the designated coordinator.')
+  }
+  return {
+    ...board.team,
+    stale: board.stale,
+    truncated: board.truncated,
+    cursor,
+    approvals: board.approvals,
+    progress: board.progress,
+    next: board.next,
+    runtime: board.runtime,
+    ...(board.runtime?.staleSession
+      ? {
+          resyncGuidance:
+            'Stale MCP session detected; reconnect the MCP session and run a full board sync (bakery_next) to confirm stale=false, truncated=false.',
+        }
+      : {}),
+    reservations: board.reservations,
+    main: board.main,
+    work: board.team.work.map((w) => ({
+      ...w,
+      gate: board.pulls.find((p) => p.number === w.number)?.nextAction,
+    })),
+  }
+}
+
 export function dashboard(
   repo: string,
   authority: string,
@@ -1175,7 +4179,33 @@ export function dashboard(
   roster: ReturnType<ReturnType<typeof team>['summary']> | null = null,
   previous: ApprovalWait[] = [],
   direct: DirectSnapshot | null = null,
+  options?: {
+    canEditPull?: boolean
+    updatedEditors?: readonly { number: number; newHead: string; owner: string }[]
+    runtime?: RuntimeInfo
+    trainExecutor?: TrainExecutorDiagnosis
+    activeTrain?: TrainRun | null
+    writerConfiguredHere?: boolean
+    writerHeartbeat?: ObservedWriterHeartbeat
+    orchestratorConsumer?: ObservedOrchestratorConsumer
+    orchestratorState?: ExternalOrchestratorState
+    directRepairAfterShaLineage?: RepairAfterShaLineage
+    pauseObserved?: boolean
+    callCancelled?: boolean
+  },
 ) {
+  const runtime = options?.runtime ?? runtimeStatus()
+  const staleSession = Boolean(runtime.staleSession)
+  const policyForRepo = repoPolicy(repo)
+  const canEditPull = options?.canEditPull ?? true
+  const editorByPullHead = new Map<string, string>()
+  for (const r of records) {
+    if (r.outcome === 'updated' && r.newHead) editorByPullHead.set(`${r.number}:${r.newHead}`, r.owner)
+  }
+  for (const e of options?.updatedEditors ?? []) {
+    editorByPullHead.set(`${e.number}:${e.newHead}`, e.owner)
+  }
+  const policyCheckNameLc = policyForRepo.deferredCheckPolicy?.checkName
   const pulls = delivery.pulls.map(({ files, ...p }) => {
     const inspection = records.find(
       (r) =>
@@ -1186,6 +4216,38 @@ export function dashboard(
             (!r.target || r.target === p.target) &&
             r.expires > Date.now())),
     )
+    const latestRecord = records.find(
+      (r) =>
+        r.number === p.number &&
+        r.head === p.head &&
+        (!r.target || r.target === p.target) &&
+        (r.outcome === 'blocked' || r.outcome === 'inspected') &&
+        Boolean(r.inheritedFailure),
+    )
+    const inheritedFailure = projectInheritedFailure({
+      attestation: latestRecord?.inheritedFailure,
+      stale: false,
+      targetBranch: p.target,
+      defaultBranch: delivery.branch,
+      mainSha: delivery.main.sha,
+      mainState: delivery.main.state,
+      mainProblems: delivery.main.problems,
+      prFailedChecks: p.failedChecks,
+      deferredPolicyCheckName: policyCheckNameLc,
+      deferred: Boolean(p.train?.deferred),
+      conflicting: p.mergeable === 'CONFLICTING',
+      review: p.review,
+    })
+    const lastEditedBy = editorByPullHead.get(`${p.number}:${p.head}`)
+    const editAssessment = assessPullEditPath({ ...p, files }, delivery.branch, policyForRepo, {
+      canEditPull,
+    })
+    const editEligible = editAssessment.editEligible
+    const editMeta = {
+      editPath: editAssessment.editPath as PullEditPath,
+      editEligible,
+      ...(editAssessment.reason ? { editInfeasibleReason: editAssessment.reason } : {}),
+    }
     const handoff = roster?.work.find((w) => w.number === p.number)
     if (handoff) {
       const pending = handoff.next !== 'Check independent approval'
@@ -1198,25 +4260,111 @@ export function dashboard(
       ].includes(p.nextAction)
       return {
         ...p,
+        ...editMeta,
         inspection: inspection ?? null,
         handoff,
         nextAction: pending && approval ? handoff.next : p.nextAction,
+        ...(lastEditedBy ? { lastEditedBy } : {}),
+        ...(inheritedFailure ? { inheritedFailure } : {}),
       }
     }
-    if (!inspection) return { ...p, inspection: null }
+    if (!inspection)
+      return {
+        ...p,
+        ...editMeta,
+        inspection: null,
+        ...(lastEditedBy ? { lastEditedBy } : {}),
+        ...(inheritedFailure ? { inheritedFailure } : {}),
+      }
     const nextAction =
       inspection.outcome === 'active'
         ? inspection.expires <= Date.now() ||
           p.head !== inspection.head ||
-          p.base !== inspection.base ||
+          (inspection.mode !== 'edit' && p.base !== inspection.base) ||
           (Boolean(inspection.target) && p.target !== inspection.target)
           ? 'Reconcile owner'
-          : 'In review'
+          : inspection.mode === 'edit'
+            ? 'Editing PR'
+            : 'In review'
         : inspection.outcome === 'blocked'
           ? 'Resolve blocker'
           : 'Check evidence'
-    return { ...p, inspection, nextAction }
+    return {
+      ...p,
+      ...editMeta,
+      inspection,
+      nextAction,
+      ...(lastEditedBy ? { lastEditedBy } : {}),
+      ...(inheritedFailure ? { inheritedFailure } : {}),
+    }
   })
+  const inheritedWaitlistMap = new Map<
+    string,
+    {
+      advisoryOnly: true
+      status: 'waiting_for_main_recovery' | 'ready_to_reverify_after_main_recovery'
+      failingMainSha: string
+      currentMainSha: string
+      checkName: string
+      location: string
+      diagnostic: string
+      blobSha: string
+      repairIssue?: number
+      repairPull?: number
+      pulls: number[]
+      doNotDuplicateFixOnPulls: number[]
+      nextAdvisory: string
+    }
+  >()
+  for (const p of pulls) {
+    const inf = 'inheritedFailure' in p ? p.inheritedFailure : undefined
+    if (!inf) continue
+    const key = [
+      inf.status,
+      inf.failingMainSha.toLowerCase(),
+      inf.checkName.toLowerCase(),
+      inf.location.toLowerCase(),
+      inf.blobSha.toLowerCase(),
+      inf.repairIssue ?? '',
+      inf.repairPull ?? '',
+    ].join('|')
+    const existing = inheritedWaitlistMap.get(key)
+    if (existing) {
+      if (!existing.pulls.includes(p.number)) existing.pulls.push(p.number)
+      if (inf.doNotDuplicateFixOnPull && !existing.doNotDuplicateFixOnPulls.includes(p.number))
+        existing.doNotDuplicateFixOnPulls.push(p.number)
+    } else {
+      inheritedWaitlistMap.set(key, {
+        advisoryOnly: true,
+        status: inf.status,
+        failingMainSha: inf.failingMainSha,
+        currentMainSha: delivery.main.sha,
+        checkName: inf.checkName,
+        location: inf.location,
+        diagnostic: inf.diagnostic,
+        blobSha: inf.blobSha,
+        ...(inf.repairIssue !== undefined ? { repairIssue: inf.repairIssue } : {}),
+        ...(inf.repairPull !== undefined ? { repairPull: inf.repairPull } : {}),
+        pulls: [p.number],
+        doNotDuplicateFixOnPulls: inf.doNotDuplicateFixOnPull ? [p.number] : [],
+        nextAdvisory:
+          inf.status === 'waiting_for_main_recovery'
+            ? 'Advisory only: wait for ' +
+              delivery.branch +
+              ' recovery before re-verifying grouped PRs; do not duplicate the main repair on individual PRs.'
+            : 'Advisory only: ' +
+              delivery.branch +
+              ' recovered at ' +
+              delivery.main.sha.slice(0, 7) +
+              '; re-verify grouped PRs on the updated target branch (no check or approval relaxation).',
+      })
+    }
+  }
+  const inheritedFailureWaitlist = [...inheritedWaitlistMap.values()].map((entry) => ({
+    ...entry,
+    pulls: [...entry.pulls].sort((a, b) => a - b),
+    doNotDuplicateFixOnPulls: [...entry.doNotDuplicateFixOnPulls].sort((a, b) => a - b),
+  }))
   const now = Date.now()
   const pending = pulls.filter(
     (p) =>
@@ -1246,17 +4394,156 @@ export function dashboard(
     if (pending.includes(p)) pulls[index] = waitingForReview[i++].pull
   })
   const linked = pullLinks(delivery.pulls, rows)
-  const { ready: candidates, held: waiting } = plan(rows, claims, delivery.truncated ? 0 : limit, linked)
+  const activePullEditLocks = records
+    .filter((r) => r.outcome === 'active' && r.mode === 'edit' && Array.isArray(r.paths) && r.paths.length > 0)
+    .map((r) => ({ number: r.number, paths: r.paths! }))
+  const { ready: candidates, held: waiting } = plan(
+    rows,
+    claims,
+    delivery.truncated ? 0 : limit,
+    linked,
+    activePullEditLocks,
+  )
   if (delivery.truncated)
     for (const item of waiting) if (item.reason === 'capacity') item.reason = 'verify_pr_links'
   const byNumber = new Map(rows.map((r) => [r.number, r]))
-  const ready = candidates.map((i) => ({ ...i, track: issueTrack(i) }))
+  const pullsWithFiles = delivery.pulls.map((raw) => {
+    const decorated = pulls.find((p) => p.number === raw.number)
+    return {
+      number: raw.number,
+      files: raw.files,
+      mergeable: raw.mergeable,
+      draft: raw.draft,
+      author: raw.author,
+      nextAction: decorated?.nextAction ?? raw.nextAction,
+      inspection: decorated?.inspection ?? null,
+    }
+  })
+  const serialRegistryPaths = policyForRepo.serialRegistryPaths ?? []
+  const companionRules = policyForRepo.scopeCompanionRules ?? []
+  const consumerRules = policyForRepo.consumerVerificationRules ?? []
+  const main = delivery.main.state
+
+  // Post-recovery lineage for direct-landed issues whose original landed SHA failed/cancelled main CI:
+  // preserves the original failed SHA record verbatim, keeps dependent issues strictly held in plan(),
+  // and distinguishes awaiting_main_recovery vs independent_reverification_required vs reverified_on_descendant.
+  const depHoldersByDep = new Map<number, number[]>()
+  for (const w of waiting) {
+    const depMatch = /^dependency #(\d+)$/.exec(w.reason)
+    if (!depMatch) continue
+    const depNum = Number(depMatch[1])
+    const list = depHoldersByDep.get(depNum) ?? []
+    list.push(w.number)
+    depHoldersByDep.set(depNum, list)
+  }
+  const postMergeReverification = (direct?.postMergeAudits ?? []).map((entry) => {
+    const issueRow = byNumber.get(entry.number)
+    const audit = entry.audit
+    const shortOrig = audit.originalLandedSha.slice(0, 7)
+    const shortMain = delivery.main.sha.slice(0, 7)
+    const dependentIssues = depHoldersByDep.get(entry.number) ?? []
+    const status:
+      | 'reverified_on_descendant'
+      | 'verified_on_github'
+      | 'original_sha_passed_on_rerun'
+      | 'independent_reverification_required'
+      | 'awaiting_main_recovery' = audit.reverification
+      ? 'reverified_on_descendant'
+      : issueRow?.workflow === 'verified'
+        ? 'verified_on_github'
+        : main === 'passed' && delivery.main.sha === audit.originalLandedSha
+          ? 'original_sha_passed_on_rerun'
+          : main === 'passed' && delivery.main.sha !== audit.originalLandedSha
+            ? 'independent_reverification_required'
+            : 'awaiting_main_recovery'
+    const depNote = dependentIssues.length
+      ? ` Dependent issue(s) ${dependentIssues.map((n) => '#' + n).join(', ')} remain strictly held until verified.`
+      : ''
+    const guidance =
+      status === 'reverified_on_descendant'
+        ? `Original landed SHA ${shortOrig} remains recorded as ${audit.originalState}; separate independent re-verification completed on descendant SHA ${audit.reverification!.head.slice(0, 7)}.`
+        : status === 'verified_on_github'
+          ? `Original landed SHA ${shortOrig} had recorded ${audit.originalState}, and #${entry.number} is now verified on GitHub.`
+          : status === 'original_sha_passed_on_rerun'
+            ? `Original landed SHA ${shortOrig} previously ${audit.originalState} but passed on rerun; complete normal exact-SHA verify_direct on ${shortOrig} without reverifyOnDescendant.`
+            : status === 'independent_reverification_required'
+              ? `Original landed SHA ${shortOrig} ${audit.originalState} main CI (preserved; never overwritten). Main recovered at ${shortMain}; separate independent re-verification on a green descendant SHA (candidate_acceptance + verify_direct with reverifyOnDescendant=true) is required before #${entry.number} can be verified.${depNote} No auto-unlock or repair-CI substitution.`
+              : `Original landed SHA ${shortOrig} ${audit.originalState} main CI (preserved; never overwritten). Wait for main recovery before scheduling separate independent descendant-SHA re-verification for #${entry.number}.${depNote}`
+    return {
+      number: entry.number,
+      workflow: issueRow?.workflow ?? 'unknown',
+      originalLandedSha: audit.originalLandedSha,
+      originalShaState: audit.originalState,
+      ...(audit.failingChecks?.length ? { failingChecks: audit.failingChecks } : {}),
+      currentMainSha: delivery.main.sha,
+      currentMainState: main,
+      status,
+      dependentIssues,
+      ...(audit.descendantAcceptance && !audit.reverification
+        ? {
+            pendingDescendantAcceptance: {
+              head: audit.descendantAcceptance.head,
+              agent: audit.descendantAcceptance.agent.split('@', 1)[0],
+              count: audit.descendantAcceptance.count,
+            },
+          }
+        : {}),
+      separateDescendantProof: audit.reverification ?? null,
+      guidance,
+    }
+  })
+  const postMergeByNumber = new Map(postMergeReverification.map((item) => [item.number, item]))
+
+  const ready = candidates.map((i) => {
+    const scopeWarnings = companionRules.length
+      ? checkScopeCompanions(i.scope?.paths, companionRules, pullsWithFiles)
+      : []
+    const requiredConsumers = consumerRules.length
+      ? requiredConsumersFor(i.scope?.paths, consumerRules).consumers
+      : []
+    return {
+      ...i,
+      track: issueTrack(i),
+      ...(scopeWarnings.length ? { scopeWarnings } : {}),
+      ...(requiredConsumers.length ? { requiredConsumers } : {}),
+    }
+  })
   const held = waiting.map((wait) => {
     const issue = byNumber.get(wait.number)
-    return { ...issue, ...wait, track: issueTrack(issue, wait.reason) }
+    const overlaps: PullOverlapDetail[] = linked.has(wait.number)
+      ? describePullOverlaps(issue, linked.get(wait.number), pullsWithFiles, serialRegistryPaths)
+      : []
+    const scopeWarnings = companionRules.length
+      ? checkScopeCompanions(issue?.scope?.paths, companionRules, pullsWithFiles)
+      : []
+    const requiredConsumers = consumerRules.length
+      ? requiredConsumersFor(issue?.scope?.paths, consumerRules).consumers
+      : []
+    const depMatch = /^dependency #(\d+)$/.exec(wait.reason)
+    const depAudit = depMatch ? postMergeByNumber.get(Number(depMatch[1])) : undefined
+    const dependencyPostMerge =
+      depAudit &&
+      depAudit.status !== 'reverified_on_descendant' &&
+      depAudit.status !== 'verified_on_github'
+        ? {
+            dependency: depAudit.number,
+            originalLandedSha: depAudit.originalLandedSha,
+            originalShaState: depAudit.originalShaState,
+            status: depAudit.status,
+            guidance: depAudit.guidance,
+          }
+        : undefined
+    return {
+      ...issue,
+      ...wait,
+      track: issueTrack(issue, wait.reason),
+      ...(overlaps.length ? { overlaps } : {}),
+      ...(scopeWarnings.length ? { scopeWarnings } : {}),
+      ...(requiredConsumers.length ? { requiredConsumers } : {}),
+      ...(dependencyPostMerge ? { dependencyPostMerge } : {}),
+    }
   })
 
-  const main = delivery.main.state
   const progress = {
     issues: ready.length + held.length,
     pulls: pulls.length,
@@ -1305,6 +4592,7 @@ export function dashboard(
                         p.nextAction !== 'Parked' &&
                         (!p.draft ||
                           p.blocker ||
+                          p.mergeable === 'CONFLICTING' ||
                           ['FAILURE', 'ERROR'].includes(p.ci) ||
                           p.review === 'CHANGES_REQUESTED'),
                     )
@@ -1319,18 +4607,63 @@ export function dashboard(
   const full = roster?.maxActive != null && progress.active >= roster.maxActive
   const reservationChecks = claims.map((claim) => {
     const { fence, ...visible } = claim
-    const rawConflicted = !claim.candidate && !validClaim(rows, claim, claims, linked)
+    const leaseExpired = claim.expires <= now
+    const rawConflictDetail = claim.candidate
+      ? null
+      : diagnoseInvalidClaim(rows, claim, claims, linked, activePullEditLocks)
+    const rawConflicted = rawConflictDetail !== null
+    const conflicted = delivery.truncated || rawConflicted
+    const conflictReason: ReservationConflictReason | undefined = !conflicted
+      ? undefined
+      : staleSession
+        ? 'stale_mcp_session'
+        : delivery.truncated
+          ? 'board_truncated'
+          : 'actual_conflict'
+    const conflictDetail = !conflicted
+      ? undefined
+      : delivery.truncated && !rawConflicted
+        ? 'delivery_truncated'
+        : (rawConflictDetail ?? 'delivery_truncated')
+    const reconcileGuidance = leaseExpired
+      ? conflictReason === 'stale_mcp_session'
+        ? 'Lease expired; confirm the worker stopped before releasing, then reconnect the stale MCP session and run a full board sync (bakery_next) to confirm stale=false, truncated=false before re-claiming.'
+        : conflictReason === 'board_truncated'
+          ? 'Lease expired; confirm the worker stopped before releasing, then run a full board sync (bakery_next) to confirm stale=false, truncated=false before re-claiming.'
+          : 'Lease expired; confirm the worker stopped and reconcile before re-claiming.'
+      : conflictReason === 'stale_mcp_session'
+        ? 'Stale MCP session detected; reconnect the MCP session and run a full board sync (bakery_next) to confirm stale=false, truncated=false before stopping or reclaiming.'
+        : conflictReason === 'board_truncated'
+          ? 'Board snapshot is truncated/incomplete; run a full board sync (bakery_next) to confirm stale=false, truncated=false before treating this reservation as conflicted.'
+          : conflictReason === 'actual_conflict'
+            ? 'Confirmed conflict on a complete board; confirm the worker stopped and reconcile before re-claiming.'
+            : undefined
     return {
       visible: {
         ...visible,
-        conflicted: delivery.truncated || rawConflicted,
+        conflicted,
+        ...(conflictReason ? { conflictReason } : {}),
+        ...(conflictDetail ? { conflictDetail } : {}),
+        ...(reconcileGuidance ? { reconcileGuidance } : {}),
       },
       rawConflicted,
     }
   })
+  const reportedOrchestratorState = options?.orchestratorState
+  const clearedObserved = reportedOrchestratorState === 'cleared'
+  const pauseObserved = Boolean(options?.pauseObserved || reportedOrchestratorState === 'paused')
+  const haltedByOrchestrator = pauseObserved || clearedObserved
+  const callCancelled = Boolean(options?.callCancelled)
   const visibleReservations = reservationChecks.map((entry) => entry.visible)
-  const resolvedNext =
-    full && (next === 'claim_scoped_work' || next === 'inspect_pull_gates') ? 'monitor_workers' : next
+  const resolvedNext = staleSession
+    ? 'reconnect_stale_mcp_session'
+    : clearedObserved && !delivery.truncated
+      ? 'respect_cleared_goal'
+      : pauseObserved && !delivery.truncated
+        ? 'respect_pause'
+        : full && (next === 'claim_scoped_work' || next === 'inspect_pull_gates')
+          ? 'monitor_workers'
+          : next
 
   // Structured session-recovery snapshot so restarted sessions resume safely without duplicate claims
   // or forced reclamation, distinguishing explicit stop confirmation from external approval waits.
@@ -1340,6 +4673,15 @@ export function dashboard(
     revision: string
     started: boolean
     expires: number
+    expiresInMs: number
+    liveness: LeaseLiveness
+    heartbeatAt?: number
+    heartbeatAgeMs?: number
+    progress?: LeaseProgress
+    conflicted?: boolean
+    conflictReason?: ReservationConflictReason
+    conflictDetail?: string
+    reconcileGuidance?: string
   }[] = []
   const activeVerifications: {
     kind: 'candidate_check' | 'pull_inspection' | 'team_check'
@@ -1349,50 +4691,135 @@ export function dashboard(
     base: string
     owner: string
     expires: number
+    expiresInMs: number
+    renewals?: number
+    liveness?: LeaseLiveness
+    heartbeatAt?: number
+    heartbeatAgeMs?: number
+    progress?: LeaseProgress
+  }[] = []
+  const activePullEdits: {
+    number: number
+    head: string
+    base: string
+    headRef: string
+    author: string
+    paths: string[]
+    owner: string
+    expires: number
+    expiresInMs: number
+    renewals?: number
+    liveness?: LeaseLiveness
+    heartbeatAt?: number
+    heartbeatAgeMs?: number
+    progress?: LeaseProgress
   }[] = []
   const expiredOrStopRequired: {
-    kind: 'reservation' | 'candidate_check' | 'stale_candidate_check' | 'pull_inspection' | 'team_check'
+    kind: 'reservation' | 'candidate_check' | 'stale_candidate_check' | 'pull_inspection' | 'pull_edit' | 'team_check'
     ref: string
     owner: string
     reason: 'confirm_stop' | 'reconcile_changed_target'
+    leaseExpired: boolean
+    conflictReason?: ReservationConflictReason
+    conflictDetail?: string
+    reconcileGuidance?: string
+    heartbeatAt?: number
+    lastStep?: string
+    lastCompletedStep?: string
   }[] = []
 
   for (const { visible: r, rawConflicted } of reservationChecks) {
     if (r.candidate || r.owner.startsWith('candidate/')) continue
-    if (r.expires <= now || (!delivery.truncated && rawConflicted)) {
+    const leaseExpired = r.expires <= now
+    const confirmedConflict = !delivery.truncated && !staleSession && rawConflicted
+    if (leaseExpired || confirmedConflict) {
       expiredOrStopRequired.push({
         kind: 'reservation',
         ref: '#' + r.number,
         owner: r.owner,
-        reason: rawConflicted && r.expires > now ? 'reconcile_changed_target' : 'confirm_stop',
+        reason: confirmedConflict && !leaseExpired ? 'reconcile_changed_target' : 'confirm_stop',
+        leaseExpired,
+        ...(r.conflictReason ? { conflictReason: r.conflictReason } : {}),
+        ...(r.conflictDetail ? { conflictDetail: r.conflictDetail } : {}),
+        ...(r.reconcileGuidance ? { reconcileGuidance: r.reconcileGuidance } : {}),
+        ...(r.progress?.heartbeatAt ? { heartbeatAt: r.progress.heartbeatAt } : {}),
+        ...(r.progress?.step ? { lastStep: r.progress.step } : {}),
+        ...(r.progress?.lastCompletedStep ? { lastCompletedStep: r.progress.lastCompletedStep } : {}),
       })
     } else {
+      const liveness = classifyLeaseLiveness({ expires: r.expires, progress: r.progress }, now)
       activeReservations.push({
         number: r.number,
         owner: r.owner,
         revision: r.revision,
         started: Boolean(r.started),
         expires: r.expires,
+        expiresInMs: Math.max(0, r.expires - now),
+        liveness,
+        ...(r.progress
+          ? {
+              heartbeatAt: r.progress.heartbeatAt,
+              heartbeatAgeMs: Math.max(0, now - r.progress.heartbeatAt),
+              progress: r.progress,
+            }
+          : {}),
+        ...(r.conflicted
+          ? {
+              conflicted: true,
+              ...(r.conflictReason ? { conflictReason: r.conflictReason } : {}),
+              ...(r.conflictDetail ? { conflictDetail: r.conflictDetail } : {}),
+              ...(r.reconcileGuidance ? { reconcileGuidance: r.reconcileGuidance } : {}),
+            }
+          : {}),
       })
     }
   }
   for (const rec of records) {
     if (rec.outcome !== 'active') continue
     const livePull = pulls.find((p) => p.number === rec.number)
+    const isEdit = rec.mode === 'edit'
     const changed =
       !delivery.truncated &&
       (!livePull ||
         livePull.head !== rec.head ||
-        livePull.base !== rec.base ||
+        (!isEdit && livePull.base !== rec.base) ||
         (Boolean(rec.target) && livePull.target !== rec.target))
-    if (rec.expires <= now || changed) {
+    const leaseExpired = rec.expires <= now
+    if (leaseExpired || changed) {
       expiredOrStopRequired.push({
-        kind: 'pull_inspection',
+        kind: isEdit ? 'pull_edit' : 'pull_inspection',
         ref: 'PR #' + rec.number,
         owner: rec.owner,
-        reason: changed && rec.expires > now ? 'reconcile_changed_target' : 'confirm_stop',
+        reason: changed && !leaseExpired ? 'reconcile_changed_target' : 'confirm_stop',
+        leaseExpired,
+        ...(rec.progress?.heartbeatAt ? { heartbeatAt: rec.progress.heartbeatAt } : {}),
+        ...(rec.progress?.step ? { lastStep: rec.progress.step } : {}),
+        ...(rec.progress?.lastCompletedStep ? { lastCompletedStep: rec.progress.lastCompletedStep } : {}),
+      })
+    } else if (isEdit) {
+      const liveness = classifyLeaseLiveness({ expires: rec.expires, progress: rec.progress }, now)
+      activePullEdits.push({
+        number: rec.number,
+        head: rec.head,
+        base: rec.base,
+        headRef: rec.headRef ?? '',
+        author: rec.author ?? '',
+        paths: rec.paths ?? [],
+        owner: rec.owner,
+        expires: rec.expires,
+        expiresInMs: Math.max(0, rec.expires - now),
+        ...(rec.renewals ? { renewals: rec.renewals } : {}),
+        liveness,
+        ...(rec.progress
+          ? {
+              heartbeatAt: rec.progress.heartbeatAt,
+              heartbeatAgeMs: Math.max(0, now - rec.progress.heartbeatAt),
+              progress: rec.progress,
+            }
+          : {}),
       })
     } else {
+      const liveness = classifyLeaseLiveness({ expires: rec.expires, progress: rec.progress }, now)
       activeVerifications.push({
         kind: 'pull_inspection',
         ref: 'PR #' + rec.number,
@@ -1401,6 +4828,16 @@ export function dashboard(
         base: rec.base,
         owner: rec.owner,
         expires: rec.expires,
+        expiresInMs: Math.max(0, rec.expires - now),
+        ...(rec.renewals ? { renewals: rec.renewals } : {}),
+        liveness,
+        ...(rec.progress
+          ? {
+              heartbeatAt: rec.progress.heartbeatAt,
+              heartbeatAgeMs: Math.max(0, now - rec.progress.heartbeatAt),
+              progress: rec.progress,
+            }
+          : {}),
       })
     }
   }
@@ -1409,12 +4846,14 @@ export function dashboard(
     const livePull = pulls.find((p) => p.number === chk.number)
     const changed =
       !delivery.truncated && (!livePull || livePull.head !== chk.head || livePull.base !== chk.base)
-    if (chk.expires <= now || changed) {
+    const leaseExpired = chk.expires <= now
+    if (leaseExpired || changed) {
       expiredOrStopRequired.push({
         kind: 'team_check',
         ref: 'PR #' + chk.number,
         owner: chk.agent,
-        reason: changed && chk.expires > now ? 'reconcile_changed_target' : 'confirm_stop',
+        reason: changed && !leaseExpired ? 'reconcile_changed_target' : 'confirm_stop',
+        leaseExpired,
       })
     } else {
       activeVerifications.push({
@@ -1425,6 +4864,7 @@ export function dashboard(
         base: chk.base,
         owner: chk.agent,
         expires: chk.expires,
+        expiresInMs: Math.max(0, chk.expires - now),
       })
     }
   }
@@ -1433,14 +4873,20 @@ export function dashboard(
       const ref = batch.issues.map((n) => '#' + n).join(', ')
       for (const chk of batch.checks) {
         if (chk.outcome !== 'active') continue
-        if (chk.reconcile || chk.expires <= now) {
+        const leaseExpired = chk.expires <= now
+        if (chk.reconcile || leaseExpired) {
           expiredOrStopRequired.push({
             kind: 'candidate_check',
             ref,
             owner: chk.agent,
             reason: 'confirm_stop',
+            leaseExpired,
+            ...(chk.progress?.heartbeatAt ? { heartbeatAt: chk.progress.heartbeatAt } : {}),
+            ...(chk.progress?.step ? { lastStep: chk.progress.step } : {}),
+            ...(chk.progress?.lastCompletedStep ? { lastCompletedStep: chk.progress.lastCompletedStep } : {}),
           })
         } else {
+          const liveness = classifyLeaseLiveness({ expires: chk.expires, progress: chk.progress }, now)
           activeVerifications.push({
             kind: 'candidate_check',
             ref,
@@ -1449,6 +4895,15 @@ export function dashboard(
             base: batch.parent,
             owner: chk.agent,
             expires: chk.expires,
+            expiresInMs: Math.max(0, chk.expires - now),
+            liveness,
+            ...(chk.progress
+              ? {
+                  heartbeatAt: chk.progress.heartbeatAt,
+                  heartbeatAgeMs: Math.max(0, now - chk.progress.heartbeatAt),
+                  progress: chk.progress,
+                }
+              : {}),
           })
         }
       }
@@ -1459,6 +4914,10 @@ export function dashboard(
         ref: staleChk.issues.map((n) => '#' + n).join(', '),
         owner: staleChk.agent,
         reason: 'confirm_stop',
+        leaseExpired: staleChk.expires <= now,
+        ...(staleChk.progress?.heartbeatAt ? { heartbeatAt: staleChk.progress.heartbeatAt } : {}),
+        ...(staleChk.progress?.step ? { lastStep: staleChk.progress.step } : {}),
+        ...(staleChk.progress?.lastCompletedStep ? { lastCompletedStep: staleChk.progress.lastCompletedStep } : {}),
       })
     }
   }
@@ -1480,14 +4939,21 @@ export function dashboard(
   }
 
   const repairPulls = pulls
-    .filter((p) => p.labels.includes('queue: repair'))
+    .filter((p) => isRepairLabels(p.labels))
     .map((p) => ({
       number: p.number,
       head: p.head,
       base: p.base,
       nextAction: p.nextAction,
       url: p.url,
+      ...('repairFullCi' in p && p.repairFullCi ? { repairFullCi: p.repairFullCi } : {}),
     }))
+  const boardPolicy = repoPolicy(repo)
+  const boardRepairMode = effectiveRepairMode(boardPolicy, isDirectFleet(direct), {
+    failingSha: delivery.main.sha,
+    hasOpenRepairPull: repairPulls.length > 0,
+    directRepairAfterShaLineage: options?.directRepairAfterShaLineage,
+  })
   const primaryBlocker =
     main !== 'passed' && main !== 'pending'
       ? {
@@ -1506,7 +4972,7 @@ export function dashboard(
         p.nextAction,
       ),
   ).length
-  const uncertain = Boolean(delivery.truncated || main === 'unknown')
+  const uncertain = Boolean(staleSession || delivery.truncated || main === 'unknown')
 
   const batchHoldReason = (
     b: NonNullable<DirectSnapshot>['batches'][number],
@@ -1515,6 +4981,7 @@ export function dashboard(
     if (b.state !== 'checking' || b.blockReason || !chainedBatches.has(b.id) || !unclaimed.length) return null
     if (b.repair) {
       if (main === 'passed') return 'repair_not_needed'
+      if (boardRepairMode === 'pull_request') return 'main_ci_failed'
       if (
         b.repairBase === delivery.main.sha &&
         b.parent === delivery.main.sha &&
@@ -1567,16 +5034,20 @@ export function dashboard(
       (c) => c.repair && c.repairBase === delivery.main.sha && (c.state === 'queued' || c.state === 'batched'),
     ),
   )
+  const hasActiveRepairReservation = claims.some((c) => !c.candidate && Boolean(c.repairBase))
+  const hasActiveRepair = hasActiveRepairCandidate || hasActiveRepairReservation || repairPulls.length > 0
   const readyRepair =
     main === 'failed' || main === 'cancelled'
-      ? [...ready, ...held.filter((h) => h.reason === 'capacity')].find((r) => isRepairLabels(r.labels))
+      ? [...ready, ...held.filter((h) => h.reason === 'capacity')].find((r) =>
+          isEligibleRepairIssue(r, delivery.main.sha, boardRepairMode),
+        )
       : undefined
   const runnableVerifications = actionableCandidates.reduce((sum, entry) => sum + entry.unclaimed.length, 0)
   const runnableBuilds =
     !uncertain && authority === 'local-coordinator-only'
       ? main === 'passed' || main === 'pending'
         ? ready.length
-        : readyRepair && !hasActiveRepairCandidate
+        : readyRepair && !hasActiveRepair
           ? 1
           : 0
       : 0
@@ -1606,10 +5077,11 @@ export function dashboard(
   const isActiveSlot = (slotId: string) =>
     !isStaleSlot(slotId) &&
     (activeReservations.some((r) => sameOwner(r.owner, slotId)) ||
-      activeVerifications.some((v) => sameOwner(v.owner, slotId)))
+      activeVerifications.some((v) => sameOwner(v.owner, slotId)) ||
+      activePullEdits.some((e) => sameOwner(e.owner, slotId)))
 
   const staleSlots = activeEnrolled.filter((s) => isStaleSlot(s.slot)).length
-  const activeSlotsCount = activeReservations.length + activeVerifications.length
+  const activeSlotsCount = activeReservations.length + activeVerifications.length + activePullEdits.length
   const healthyIdleList = activeEnrolled.filter((s) => !isStaleSlot(s.slot) && !isActiveSlot(s.slot))
   const idleSlots = enrolledSlots
     ? Math.min(healthyIdleList.length, Math.max(0, enrolledSlots - activeSlotsCount))
@@ -1634,7 +5106,7 @@ export function dashboard(
   // Read-only non-binding parallel fan-out preview across ALL healthy idle slots on ALL hosts.
   // Never confers ownership; workers still claim atomically via bakery_work / bakery_candidate_take.
   const dispatchPlan: { slot: string; host: string; action: 'verify' | 'build'; ref: string; gate?: string }[] = []
-  if (!uncertain && !full && authority === 'local-coordinator-only' && idleSlots > 0) {
+  if (!haltedByOrchestrator && !uncertain && !full && authority === 'local-coordinator-only' && idleSlots > 0) {
     const maxBudget =
       roster?.maxActive != null ? Math.min(idleSlots, Math.max(0, roster.maxActive - progress.active)) : idleSlots
     const usedSlots = new Set<string>()
@@ -1663,7 +5135,7 @@ export function dashboard(
         if (gate === 'review') continue
         const chosen = pickIdleSlot(
           (s) =>
-            s.roles.includes(gate as 'linux' | 'macos' | 'windows') &&
+            s.roles.includes(gate) &&
             !item.batch.authors.includes(s.slot.split('@', 1)[0]),
         )
         if (!chosen) continue
@@ -1698,17 +5170,15 @@ export function dashboard(
     const buildCandidates =
       main === 'passed' || main === 'pending'
         ? ready
-        : (main === 'failed' || main === 'cancelled') && readyRepair && !hasActiveRepairCandidate
+        : (main === 'failed' || main === 'cancelled') && readyRepair && !hasActiveRepair
           ? [readyRepair]
           : []
     for (const issue of buildCandidates) {
       const chosen = pickIdleSlot(
         (s) =>
           s.roles.includes('build') &&
-          (!issue.assign || s.roles.includes(issue.assign as 'build' | 'review' | 'linux' | 'macos' | 'windows')) &&
-          issue.scope.devices.every((d) =>
-            s.roles.includes(d as 'build' | 'review' | 'linux' | 'macos' | 'windows'),
-          ),
+          (!issue.assign || s.roles.includes(issue.assign)) &&
+          issue.scope.devices.every((d) => s.roles.includes(d)),
       )
       if (!chosen) continue
       dispatchPlan.push({
@@ -1718,6 +5188,26 @@ export function dashboard(
         ref: '#' + issue.number,
       })
     }
+  }
+
+  const writerConfiguredHere = Boolean(options?.writerConfiguredHere)
+  const writerObserved = options?.writerHeartbeat
+  const writerLiveness: WriterLiveness = writerObserved ? writerObserved.liveness : 'unknown'
+  const writerConnected: boolean | 'unknown' =
+    writerLiveness === 'live' ? true : writerLiveness === 'unknown' ? 'unknown' : false
+  const writerSummary = {
+    configuredHere: writerConfiguredHere,
+    liveness: writerLiveness,
+    connected: writerConnected,
+    staleAfterMs: writerObserved?.staleAfterMs ?? WRITER_HEARTBEAT_STALE_MS,
+    ...(writerObserved?.heartbeat
+      ? {
+          heartbeat: {
+            ...writerObserved.heartbeat,
+            ageMs: writerObserved.ageMs ?? 0,
+          },
+        }
+      : {}),
   }
 
   const fleetHasDispatchableWork = enrolledSlots > 0 ? dispatchPlan.length > 0 : hasRunnableWork
@@ -1731,14 +5221,21 @@ export function dashboard(
     runnableBuilds,
     runnableVerifications,
     shouldDispatch:
+      !haltedByOrchestrator &&
       !uncertain &&
       !blockedByGlobalStop &&
       !full &&
       !allSlotsRevoked &&
       !slotsExhausted &&
       fleetHasDispatchableWork,
-    reason: uncertain
-      ? 'refresh_required'
+    reason: staleSession
+      ? 'reconnect_stale_mcp_session'
+      : uncertain
+        ? 'refresh_required'
+        : clearedObserved
+          ? 'orchestrator_goal_cleared'
+          : pauseObserved
+            ? 'orchestrator_paused'
       : blockedByGlobalStop || allRemainingSlotsStale
         ? 'confirm_stop_before_dispatch'
         : full
@@ -1766,31 +5263,236 @@ export function dashboard(
     ...(dispatchPlan.length ? { dispatchPlan } : {}),
   }
 
-  const waitingStatus = uncertain
-    ? ('refresh_required' as const)
-    : expiredOrStopRequired.length
-      ? ('explicit_stop_required' as const)
-      : main === 'failed' || main === 'cancelled' || main === 'action_required'
-        ? ('main_ci_blocked' as const)
-        : activeReservations.length || activeVerifications.length
-          ? ('active_work' as const)
-          : hasRunnableWork
-            ? ('ready' as const)
-            : main === 'pending'
-              ? ('main_ci_pending' as const)
-              : externalApprovalCount && !ready.length && !directPending
-                ? ('awaiting_external_approval' as const)
-                : clear
-                  ? roster
-                    ? ('complete' as const)
-                    : ('confirm_with_coordinator' as const)
-                  : ('ready' as const)
+  const waitingStatus = staleSession
+    ? ('reconnect_stale_mcp_session' as const)
+    : uncertain
+      ? ('refresh_required' as const)
+      : expiredOrStopRequired.length
+        ? ('explicit_stop_required' as const)
+        : clearedObserved
+          ? ('orchestrator_goal_cleared' as const)
+          : pauseObserved
+            ? ('orchestrator_paused' as const)
+            : main === 'failed' || main === 'cancelled' || main === 'action_required'
+            ? ('main_ci_blocked' as const)
+            : activeReservations.length || activeVerifications.length || activePullEdits.length
+              ? ('active_work' as const)
+              : hasRunnableWork
+                ? ('ready' as const)
+                : main === 'pending'
+                  ? ('main_ci_pending' as const)
+                  : externalApprovalCount && !ready.length && !directPending
+                    ? ('awaiting_external_approval' as const)
+                    : clear
+                      ? roster
+                        ? ('complete' as const)
+                        : ('confirm_with_coordinator' as const)
+                      : ('ready' as const)
+
+  const activeLivenessList: LeaseLiveness[] = [
+    ...activeReservations.map((r) => r.liveness),
+    ...activeVerifications
+      .map((v) => ('liveness' in v ? v.liveness : undefined))
+      .filter((l): l is LeaseLiveness => Boolean(l)),
+    ...activePullEdits.map((e) => e.liveness),
+  ]
+  const activeWithFreshHeartbeat = activeLivenessList.filter(
+    (l) => l === 'active_progress' || l === 'heartbeat_alive',
+  ).length
+  const activeAwaitingHeartbeat = activeLivenessList.filter((l) => l === 'awaiting_heartbeat').length
+  const workerLivenessState:
+    | 'alive'
+    | 'stop_confirmation_required'
+    | 'no_workers_enrolled'
+    | 'idle'
+    | 'unknown' =
+    authority !== 'local-coordinator-only'
+      ? 'unknown'
+      : expiredOrStopRequired.length > 0
+        ? 'stop_confirmation_required'
+        : direct != null && enrolledSlots === 0 && activeSlotsCount === 0
+          ? 'no_workers_enrolled'
+          : activeSlotsCount > 0
+            ? 'alive'
+            : 'idle'
+  const pauseDiagnosticState:
+    | 'orchestrator_paused'
+    | 'orchestrator_goal_cleared'
+    | 'expected_wait'
+    | 'blocked_by_policy_or_ci'
+    | 'stop_confirmation_required'
+    | 'refresh_required'
+    | 'not_paused' = clearedObserved
+    ? 'orchestrator_goal_cleared'
+    : pauseObserved
+      ? 'orchestrator_paused'
+      : staleSession || uncertain
+        ? 'refresh_required'
+        : expiredOrStopRequired.length > 0
+          ? 'stop_confirmation_required'
+          : main === 'failed' || main === 'cancelled' || main === 'action_required'
+            ? 'blocked_by_policy_or_ci'
+            : !hasRunnableWork && (main === 'pending' || externalApprovalCount > 0 || clear)
+              ? 'expected_wait'
+              : 'not_paused'
+  const pauseDiagnosticReason =
+    pauseDiagnosticState === 'orchestrator_paused'
+      ? 'External orchestrator or operator pause observed; preserve pause boundary without auto-resume while live workers continue under existing leases.'
+      : pauseDiagnosticState === 'orchestrator_goal_cleared'
+        ? 'External orchestrator goal was cleared or deleted; do not auto-create a new goal, schedule, or thread while live workers finish under existing leases.'
+        : pauseDiagnosticState === 'refresh_required'
+          ? staleSession
+            ? 'Installed Bakery build differs from this MCP session; reconnect at a safe pause before acting.'
+            : 'Incomplete repository or CI snapshot; refresh before acting.'
+          : pauseDiagnosticState === 'stop_confirmation_required'
+            ? 'One or more expired or superseded worker leases require explicit stop confirmation before release.'
+            : pauseDiagnosticState === 'blocked_by_policy_or_ci'
+              ? 'Default branch CI is ' + main + '; normal dispatch and landings wait on recovery or maintainer approval.'
+              : pauseDiagnosticState === 'expected_wait'
+                ? 'Normal wait state (no runnable work or awaiting external approval/CI); no fault detected.'
+                : 'Not paused; runnable work or active execution is proceeding normally.'
+
+  const consumerObserved = options?.orchestratorConsumer
+  const consumerLiveness = consumerObserved ? consumerObserved.liveness : 'unknown'
+  const externalWakeConnected = Boolean(consumerObserved?.connected)
+  const orchestratorLinkState:
+    | 'active_linked'
+    | 'external_orchestrator_disconnected'
+    | 'orchestrator_paused'
+    | 'orchestrator_goal_cleared'
+    | 'no_available_workers'
+    | 'stop_confirmation_required'
+    | 'unknown' = clearedObserved
+    ? 'orchestrator_goal_cleared'
+    : pauseObserved
+      ? 'orchestrator_paused'
+      : authority !== 'local-coordinator-only'
+        ? 'unknown'
+        : expiredOrStopRequired.length > 0
+          ? 'stop_confirmation_required'
+          : workerLivenessState === 'no_workers_enrolled'
+            ? 'no_available_workers'
+            : reportedOrchestratorState === 'disconnected' || !externalWakeConnected
+              ? 'external_orchestrator_disconnected'
+              : 'active_linked'
+  const orchestratorLinkRecoveryAction =
+    orchestratorLinkState === 'orchestrator_paused'
+      ? 'respect_pause'
+      : orchestratorLinkState === 'orchestrator_goal_cleared'
+        ? 'wait_for_operator_goal_reapproval'
+        : orchestratorLinkState === 'unknown'
+          ? 'connect_designated_coordinator'
+          : orchestratorLinkState === 'stop_confirmation_required'
+            ? 'confirm_stop_before_release'
+            : orchestratorLinkState === 'no_available_workers'
+              ? 'enroll_or_reconnect_workers'
+              : orchestratorLinkState === 'external_orchestrator_disconnected'
+                ? 'attach_approved_external_event_consumer'
+                : uncertain || staleSession
+                  ? 'refresh_before_redispatch'
+                  : 'redispatch_on_wake_event'
+  const orchestratorLinkReason =
+    orchestratorLinkState === 'orchestrator_paused'
+      ? 'External orchestrator is paused; do not auto-resume or redispatch even when Bakery internal wake events fire.'
+      : orchestratorLinkState === 'orchestrator_goal_cleared'
+        ? 'External orchestrator goal was cleared or deleted; never auto-create a new goal, schedule, or thread.'
+        : orchestratorLinkState === 'unknown'
+          ? 'Connected in read-only or non-coordinator mode; external orchestrator wake bridge state is unobservable here.'
+          : orchestratorLinkState === 'stop_confirmation_required'
+            ? 'Expired or superseded worker leases require explicit stop confirmation before releasing slots or redispatching.'
+            : orchestratorLinkState === 'no_available_workers'
+              ? 'No enrolled active worker slots are available; enroll or reconnect healthy workers before dispatching.'
+              : orchestratorLinkState === 'external_orchestrator_disconnected'
+                ? 'Bakery internal wake events (main_recovered, slot_released, approval_arrived, repair_audit_arrived, batch_landed) fire locally, but no active external orchestrator event consumer is attached (liveness=' +
+                  consumerLiveness +
+                  '). Internal wakes alone cannot wake an idle external orchestrator; subscribe an approved active orchestrator via bakery_wait or `bakery events <repo> --consumer <id> --wait 25`.'
+                : 'Approved external orchestrator is active and linked via live event consumer' +
+                  (consumerObserved?.consumer?.consumerId ? ' (' + consumerObserved.consumer.consumerId + ')' : '') +
+                  '; ready for immediate redispatch on main_recovered, slot_released, approval_arrived, repair_audit_arrived, and batch_landed without bypassing pause/clear boundaries.'
+
+  const diagnostics = {
+    pause: {
+      state: pauseDiagnosticState,
+      expected:
+        pauseDiagnosticState === 'orchestrator_paused' ||
+        pauseDiagnosticState === 'orchestrator_goal_cleared' ||
+        pauseDiagnosticState === 'expected_wait',
+      autoResumeAllowed: false as const,
+      reason: pauseDiagnosticReason,
+    },
+    callCancellation: {
+      observed: callCancelled,
+      invalidatesActiveWork: false as const,
+      requiresReclaim: false as const,
+      guidance: callCancelled
+        ? 'Cancelled control, read, or wait call does not invalidate active worker leases or writer execution. Re-read live board state without auto-resuming a pause or reclaiming live workers.'
+        : 'No control, read, or wait call cancellation reported; if a read or wait call is interrupted later, active worker leases remain intact and must not be reclaimed without explicit stop confirmation.',
+    },
+    workerLiveness: {
+      state: workerLivenessState,
+      enrolledWorkers: enrolledSlots,
+      idleWorkers: idleSlots,
+      activeWorkers: activeSlotsCount,
+      activeWithFreshHeartbeat,
+      activeAwaitingHeartbeat,
+      expiredOrStopRequired: expiredOrStopRequired.length,
+      writerLiveness,
+      writerConfiguredHere,
+      canReclaimWithoutStopConfirmation: false as const,
+    },
+    orchestratorLink: {
+      state: orchestratorLinkState,
+      reportedOrchestratorState: reportedOrchestratorState ?? ('unreported' as const),
+      internalWakeReady: authority === 'local-coordinator-only',
+      internalWakeRestartsExternalOrchestrator: false as const,
+      externalWakeConnected,
+      externalWakeConsumerLiveness: consumerLiveness,
+      externalWakeConsumerStaleAfterMs: consumerObserved?.staleAfterMs ?? WAKE_CONSUMER_STALE_MS,
+      ...(consumerObserved?.ageMs !== undefined ? { externalWakeConsumerAgeMs: consumerObserved.ageMs } : {}),
+      ...(consumerObserved?.consumer
+        ? {
+            externalWakeConsumerId: consumerObserved.consumer.consumerId,
+            externalWakeLastEventId: consumerObserved.consumer.lastEventId,
+          }
+        : {}),
+      eligibleForImmediateRedispatch: orchestratorLinkState === 'active_linked' && !uncertain && !staleSession,
+      autoResumeAllowed: false as const,
+      autoRecreateGoalOrThreadAllowed: false as const,
+      autoCreateScheduleAllowed: false as const,
+      supportedWakeTriggers: [...WAKE_EVENT_KINDS],
+      recoveryAction: orchestratorLinkRecoveryAction,
+      reason: orchestratorLinkReason,
+    },
+  }
 
   const nextPermittedActions: { action: string; reason: string; readOnly: boolean; ref?: string }[] = []
-  if (uncertain) {
+  if (staleSession) {
+    nextPermittedActions.push({
+      action: 'reconnect_stale_mcp_session',
+      reason:
+        runtime.reconnectHint ??
+        'Installed Bakery build differs from this long-running MCP session. Reconnect at a safe pause before trusting check verdicts.',
+      readOnly: true,
+    })
+  } else if (uncertain) {
     nextPermittedActions.push({
       action: 'refresh',
       reason: 'Incomplete PR or main CI evidence; re-read live state before acting.',
+      readOnly: true,
+    })
+  }
+  if (clearedObserved) {
+    nextPermittedActions.push({
+      action: 'respect_cleared_goal',
+      reason:
+        'External orchestrator goal was cleared or deleted; do not auto-create a goal, schedule, or thread. Existing active workers remain unaffected under their active leases.',
+      readOnly: true,
+    })
+  } else if (pauseObserved) {
+    nextPermittedActions.push({
+      action: 'respect_pause',
+      reason:
+        'External orchestrator or operator pause observed; do not auto-resume or dispatch new work. Existing live workers remain unaffected under their active leases.',
       readOnly: true,
     })
   }
@@ -1804,8 +5506,8 @@ export function dashboard(
     })
   }
   // Put runnable verification, repair, and build actions FIRST so a pending main CI run
-  // never causes orchestrators to pause idle builders or verifiers.
-  if (actionableVerify) {
+  // never causes orchestrators to pause idle builders or verifiers (unless externally paused or cleared).
+  if (!haltedByOrchestrator && actionableVerify) {
     nextPermittedActions.push({
       action: 'verify_candidate',
       reason:
@@ -1817,22 +5519,77 @@ export function dashboard(
       ref: actionableVerify.batch.issues.map((n) => '#' + n).join(', '),
     })
   }
-  if (!uncertain && readyRepair && !hasActiveRepairCandidate && authority === 'local-coordinator-only') {
+  if (!haltedByOrchestrator && !uncertain && readyRepair && !hasActiveRepair && authority === 'local-coordinator-only') {
     nextPermittedActions.push({
-      action: 'claim_repair_work',
+      action: boardRepairMode === 'pull_request' ? 'claim_repair_pr_work' : 'claim_repair_work',
       reason:
-        'Claim scoped repair issue #' +
-        readyRepair.number +
-        ' on failing ' +
-        delivery.branch +
-        ' ' +
-        delivery.main.sha.slice(0, 7) +
-        ' via bakery_work; normal work stays held.',
+        boardRepairMode === 'pull_request'
+          ? 'Reserve single isolated repair PR for issue #' +
+            readyRepair.number +
+            ' on failing ' +
+            delivery.branch +
+            ' ' +
+            delivery.main.sha.slice(0, 7) +
+            ' via bakery_work/bakery_claim; direct integration and normal work stay blocked, and independent PR review/CI/approval remain required.'
+          : 'Claim scoped repair issue #' +
+            readyRepair.number +
+            ' on failing ' +
+            delivery.branch +
+            ' ' +
+            delivery.main.sha.slice(0, 7) +
+            ' via bakery_work; normal work stays held.',
       readOnly: false,
       ref: '#' + readyRepair.number,
     })
   }
-  if (!uncertain && (main === 'passed' || main === 'pending') && ready.length && authority === 'local-coordinator-only') {
+  const needsPullFix = (p: (typeof pulls)[number]) =>
+    !('handoff' in p && p.handoff) &&
+    (!p.inspection || p.inspection.outcome === 'blocked') &&
+    (p.inspection?.outcome === 'blocked' ||
+      p.mergeable === 'CONFLICTING' ||
+      ['FAILURE', 'ERROR'].includes(p.ci) ||
+      p.review === 'CHANGES_REQUESTED')
+  const editPullCandidates = canEditPull
+    ? pulls.filter((p) => p.editEligible && p.editPath === 'incremental_edit' && needsPullFix(p))
+    : []
+  const replacementPullCandidates = pulls.filter(
+    (p) => p.editPath === 'replacement_from_main' && needsPullFix(p),
+  )
+  if (!haltedByOrchestrator && !uncertain && authority === 'local-coordinator-only' && editPullCandidates.length) {
+    const targetPr = editPullCandidates[0]
+    nextPermittedActions.push({
+      action: 'edit_pull',
+      reason:
+        'Reserve scoped fast-forward edit on existing PR #' +
+        targetPr.number +
+        ' (' +
+        targetPr.source +
+        ', author ' +
+        targetPr.author +
+        ') via bakery_claim_pull(mode="edit", author, paths); never duplicate PRs or bypass approval/train.',
+      readOnly: false,
+      ref: 'PR #' + targetPr.number,
+    })
+  }
+  if (!uncertain && replacementPullCandidates.length) {
+    const stalePr = replacementPullCandidates[0]
+    nextPermittedActions.push({
+      action: 'plan_replacement_from_main',
+      reason:
+        (stalePr.editInfeasibleReason ??
+          'PR #' +
+            stalePr.number +
+            ' cannot complete fast-forward edit_pull within the 300-file finish_pull verification cap.') +
+        ' Route valid scoped changes via a fresh current-' +
+        delivery.branch +
+        ' handoff and supersede PR #' +
+        stalePr.number +
+        ' after independent review (do not claim mode="edit").',
+      readOnly: true,
+      ref: 'PR #' + stalePr.number,
+    })
+  }
+  if (!haltedByOrchestrator && !uncertain && (main === 'passed' || main === 'pending') && ready.length && authority === 'local-coordinator-only') {
     nextPermittedActions.push({
       action: 'claim_scoped_work',
       reason:
@@ -1843,7 +5600,19 @@ export function dashboard(
       ref: '#' + ready[0].number,
     })
   }
+  for (const pm of postMergeReverification) {
+    if (pm.status === 'independent_reverification_required') {
+      nextPermittedActions.push({
+        action: 'reverify_post_recovery_issue',
+        reason: pm.guidance,
+        readOnly: true,
+        ref: '#' + pm.number,
+      })
+    }
+  }
   if (primaryBlocker && (main === 'failed' || main === 'cancelled')) {
+    const repairCi = repairPulls[0] && 'repairFullCi' in repairPulls[0] ? repairPulls[0].repairFullCi : undefined
+    const repairCiNote = repairCi ? ' ' + repairCi.guidance : ''
     nextPermittedActions.push({
       action: 'restore_main_ci',
       reason: repairPulls.length
@@ -1851,7 +5620,8 @@ export function dashboard(
           delivery.main.sha.slice(0, 7) +
           '; audit/verify repair PR #' +
           repairPulls[0].number +
-          ' (approval and integration remain separate authorities).'
+          ' (approval and integration remain separate authorities).' +
+          repairCiNote
         : 'Main CI failed on ' + delivery.main.sha.slice(0, 7) + '; inspect failing checks before landings.',
       readOnly: true,
       ref: repairPulls[0] ? 'PR #' + repairPulls[0].number : delivery.main.sha.slice(0, 7),
@@ -1875,7 +5645,7 @@ export function dashboard(
               ? 'Main CI in-flight cap reached on '
               : 'Main CI concurrency slot busy on ') +
             delivery.main.sha.slice(0, 7) +
-            '; only final main push waits while builders, staging, and 4-gate verification continue.'
+            '; only final main push waits while builders, staging, and configured gate verification continue.'
           : 'Main CI is running on ' +
             delivery.main.sha.slice(0, 7) +
             '; keep builders and verifiers running while landings follow CI policy.',
@@ -1928,14 +5698,30 @@ export function dashboard(
       ref: names.join(', '),
     })
   }
+  const unwatchedRequiredWorkflows = direct?.pushQueue?.workflowCoverage?.unwatchedRequiredWorkflows ?? []
+  if (unwatchedRequiredWorkflows.length) {
+    nextPermittedActions.push({
+      action: 'configure_required_main_workflows',
+      reason:
+        'Branch protection requires status check(s) produced by unwatched push workflow(s): ' +
+        unwatchedRequiredWorkflows
+          .map((w) => `${w.workflow} (${w.checks.join(', ')}; ${w.concurrencyMode})`)
+          .join('; ') +
+        '. pushQueue is guarding them fail-closed; add them to requiredMainWorkflows in per-repo policy (keep deployment/release workflows serial via serialMainWorkflows).',
+      readOnly: true,
+      ref: unwatchedRequiredWorkflows.map((w) => w.workflow).join(', '),
+    })
+  }
   const cancelledMainRuns = direct?.pushQueue?.cancelledMainRuns ?? []
+  const cancelledMainShas = direct?.pushQueue?.cancelledMainShas ?? []
   for (const run of cancelledMainRuns) {
     nextPermittedActions.push({
       action: 'recover_cancelled_main_ci',
       reason:
-        `Main push CI run ${run.runId} (${run.workflow}) for ${run.head.slice(0, 7)} (` +
-        `${run.issues.map((n) => '#' + n).join(', ')}) was cancelled` +
-        `${run.jobsCount === 0 ? ' with 0 jobs (concurrency eviction)' : ''}; ` +
+        `Main push CI run ${run.runId} (${run.workflow}) for ${run.head.slice(0, 7)}` +
+        `${run.issues.length ? ` (${run.issues.map((n) => '#' + n).join(', ')})` : ''} was cancelled` +
+        `${run.jobsCount === 0 ? ' with 0 jobs (concurrency eviction)' : ''}` +
+        `${run.requiredChecks?.length ? ` leaving required check(s) unverified: ${run.requiredChecks.join(', ')}` : ''}; ` +
         'do not mark verified. Explicit maintainer approval required before rerun.',
       readOnly: true,
       ref: `run:${run.runId} ${run.head.slice(0, 7)}`,
@@ -1951,13 +5737,35 @@ export function dashboard(
     })
   }
 
-  const runtime = runtimeStatus()
+  const guardReasons: string[] = [
+    ...(staleSession
+      ? [
+          `stale_mcp_session:loaded=${runtime.buildId}:installed=${runtime.installedBuildId ?? 'missing'}`,
+        ]
+      : []),
+    ...(delivery.main.guardReasons ?? []),
+    ...(delivery.truncated ? ['truncated_pull_snapshot'] : []),
+    ...(direct?.pushQueue && !direct.pushQueue.safeToAdvance && direct.pushQueue.reason
+      ? ['push_queue:' + direct.pushQueue.reason]
+      : []),
+    ...unwatchedRequiredWorkflows.map((w) => 'unwatched_required_workflow:' + w.workflow),
+    ...cancelledMainRuns.map((r) => `cancelled_main_run:${r.runId}:${r.workflow}`),
+  ]
   const recovery = {
     main: {
       branch: delivery.branch,
       sha: delivery.main.sha,
       state: main,
       primaryBlocker,
+      ...(options?.directRepairAfterShaLineage
+        ? { directRepairAfterShaLineage: options.directRepairAfterShaLineage }
+        : {}),
+      ...(delivery.main.requiredWorkflows?.length ? { requiredWorkflows: delivery.main.requiredWorkflows } : {}),
+      ...(delivery.main.missingWorkflows?.length ? { missingWorkflows: delivery.main.missingWorkflows } : {}),
+      ...(delivery.main.pendingWorkflows?.length ? { pendingWorkflows: delivery.main.pendingWorkflows } : {}),
+      ...(delivery.main.missingRequiredChecks?.length
+        ? { missingRequiredChecks: delivery.main.missingRequiredChecks }
+        : {}),
       ...(direct?.pushQueue
         ? {
             concurrencyQueue: {
@@ -1970,12 +5778,30 @@ export function dashboard(
             },
           }
         : {}),
+      ...(direct?.pushQueue?.workflowCoverage ? { workflowCoverage: direct.pushQueue.workflowCoverage } : {}),
       ...(cancelledMainRuns.length ? { cancelledMainRuns } : {}),
+      ...(cancelledMainShas.length ? { cancelledMainShas } : {}),
     },
+    ...(guardReasons.length ? { guardReasons } : {}),
     candidates: {
       queued: direct?.metrics.queuedCandidates ?? 0,
       batched: direct?.candidates.filter((c) => c.state === 'batched').length ?? 0,
       blocked: direct?.metrics.blockedCandidates ?? 0,
+      ...((direct?.candidates.filter((c) => c.state === 'blocked').length ?? 0) > 0
+        ? {
+            blockedItems: direct!.candidates
+              .filter((c) => c.state === 'blocked')
+              .map((c) => ({
+                id: c.id,
+                number: c.number,
+                source: c.source,
+                base: c.base,
+                ...(c.blockReason ? { blockReason: c.blockReason } : {}),
+                ...(c.blockDiagnostic ? { blockDiagnostic: c.blockDiagnostic } : {}),
+                ...(c.blockDiagnostics?.length ? { blockDiagnostics: c.blockDiagnostics } : {}),
+              })),
+          }
+        : {}),
       batches: (direct?.batches ?? []).map((b) => {
         const unclaimed = b.missing.filter((g) => !b.checks.some((c) => c.gate === g && c.outcome === 'active'))
         const holdReason = batchHoldReason(b, unclaimed)
@@ -1988,6 +5814,8 @@ export function dashboard(
           missing: b.missing,
           ...(b.repair ? { repair: true as const, repairBase: b.repairBase } : {}),
           ...(b.blockReason ? { blockReason: b.blockReason } : {}),
+          ...(b.blockDiagnostic ? { blockDiagnostic: b.blockDiagnostic } : {}),
+          ...(b.blockDiagnostics?.length ? { blockDiagnostics: b.blockDiagnostics } : {}),
           staleToMain: !chainedBatches.has(b.id),
           heldForMainCi: holdReason !== null,
           ...(holdReason ? { holdReason } : {}),
@@ -1997,6 +5825,7 @@ export function dashboard(
     work: {
       activeReservations,
       activeVerifications,
+      ...(activePullEdits.length ? { activePullEdits } : {}),
       expiredOrStopRequired,
     },
     waiting: {
@@ -2005,13 +5834,34 @@ export function dashboard(
       explicitStopCount: expiredOrStopRequired.length,
       externalApprovalCount,
     },
+    writer: writerSummary,
+    diagnostics,
     saturation,
+    ...(postMergeReverification.length ? { postMergeReverification } : {}),
+    ...(inheritedFailureWaitlist.length ? { inheritedFailureWaitlist } : {}),
     nextPermittedActions,
   }
+
+  const trainExecutor =
+    options?.trainExecutor ??
+    (policyForRepo.trainPolicy
+      ? diagnoseTrainExecutor({
+          policy: policyForRepo,
+          writerConfiguredHere,
+          writerHeartbeat: writerObserved,
+          repairPullAuthors: pulls
+            .filter((p) => isRepairLabels(p.labels))
+            .map((p) => ({ number: p.number, ...(p.author ? { author: p.author } : {}) })),
+        })
+      : undefined)
+  const activeTrain = options?.activeTrain ?? null
 
   return {
     progress,
     approvals,
+    ...(inheritedFailureWaitlist.length ? { inheritedFailureWaitlist } : {}),
+    ...(trainExecutor ? { trainExecutor } : {}),
+    ...(activeTrain ? { activeTrain } : {}),
     repo,
     authority,
     next: resolvedNext,

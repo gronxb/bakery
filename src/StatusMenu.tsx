@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { useWindowDimensions, type ViewRef } from '@bake-native/react'
-import { choices, statusRepo, type Choice } from './issueStatus.ts'
+import { choices, type Choice } from './issueStatus.ts'
 import type { Ticket } from './issues.ts'
 import { Icon } from './Icon'
 
@@ -14,7 +14,7 @@ export function statusName(item: Ticket) {
 export function StatusButton({ item }: { item: Ticket }) {
   const open = useContext(Open)
   const anchor = useRef<ViewRef>(null)
-  const editable = open && item.parent?.url && item.repo?.toLowerCase() === statusRepo &&
+  const editable = open && item.parent?.url && item.repo &&
     item.group !== 'Closed' && !item.children && item.githubStatus && !item.sync
   if (!editable) return <text className="text-xs text-muted">{statusName(item)}</text>
   return (

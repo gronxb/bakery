@@ -1,16 +1,174 @@
 import { profile } from './triage.ts'
 import {
-  bakeNative,
   checkFields,
+  classifyCompareLineage,
+  dedupeSupersededCheckRuns,
+  isExcludedPull,
+  isProtectedPullBranch,
   policyGateMessageKind,
-  REQUIRED_MAIN_WORKFLOWS,
-  REQUIRED_PR_CHECKS,
+  repoPolicy,
   trainAction,
   trainSignal,
+  type DeferredCheckPolicy,
+  type RepairAfterShaLineage,
+  type RepoPolicy,
   type Signal,
-} from './bakeNative.ts'
+} from './repoPolicy.ts'
 type Get = (path: string) => Promise<any>
-type Check = { name: string; conclusion: string | null; html_url: string; id: number; app?: { slug?: string } }
+type Check = {
+  name: string
+  conclusion: string | null
+  html_url: string
+  details_url?: string
+  id: number
+  app?: { slug?: string }
+  check_suite?: { id?: number }
+}
+type CheckItem = {
+  kind: 'check_run' | 'status' | 'workflow'
+  name: string
+  result: string
+  url: string
+  detailsUrl?: string
+  id: number
+  app?: string
+  checkSuiteId?: number
+  workflowKey?: string
+}
+type SupersededCheckProblem = CheckItem & { supersededById: number }
+type WorkflowRunAttribution = {
+  id?: number
+  check_suite_id?: number
+  workflow_id?: number
+  path?: string
+  name?: string
+  event?: string
+  head_sha?: string
+}
+
+// Fail-closed deduplication of superseded REST check runs on the exact same commit SHA
+// (e.g. a pre-title-edit failing check run from an earlier check_suite replaced by a newer
+// passing check run from a later check_suite of the EXACT SAME trusted app + workflow + event + check name).
+// Preserves: StatusContexts, configured policyCheckName (so fast + full policy gates both stay visible),
+// unattributed runs (missing app, check_suite.id, or verified workflowKey), cross-workflow / cross-event
+// check runs with the same job name, same-suite matrix siblings, and any failure not superseded by an
+// explicit 'success' in the latest check_suite (never skipped/neutral/pending).
+export function dedupeSupersededRestCheckRuns(
+  items: readonly CheckItem[],
+  policyCheckName?: string,
+): { active: CheckItem[]; supersededProblems: SupersededCheckProblem[] } {
+  const policyLc = policyCheckName?.trim().toLowerCase()
+  const groups = new Map<string, CheckItem[]>()
+  const ungrouped: CheckItem[] = []
+  for (const item of items) {
+    const isPolicyGate = Boolean(policyLc && item.name.trim().toLowerCase() === policyLc)
+    if (
+      item.kind !== 'check_run' ||
+      isPolicyGate ||
+      !item.app ||
+      !item.workflowKey ||
+      typeof item.checkSuiteId !== 'number' ||
+      !Number.isSafeInteger(item.checkSuiteId) ||
+      item.checkSuiteId <= 0
+    ) {
+      ungrouped.push(item)
+      continue
+    }
+    const key = `${item.app.toLowerCase()}::${item.workflowKey.toLowerCase()}::${item.name.trim().toLowerCase()}`
+    const list = groups.get(key)
+    if (list) list.push(item)
+    else groups.set(key, [item])
+  }
+  const active: CheckItem[] = [...ungrouped]
+  const supersededProblems: SupersededCheckProblem[] = []
+  for (const group of groups.values()) {
+    const suiteIds = new Set(group.map((g) => g.checkSuiteId!))
+    if (suiteIds.size <= 1) {
+      active.push(...group)
+      continue
+    }
+    const latestSuiteId = Math.max(...suiteIds)
+    const latestRuns = group.filter((g) => g.checkSuiteId === latestSuiteId)
+    const earlierRuns = group.filter((g) => g.checkSuiteId !== latestSuiteId)
+    const latestAllSuccess = latestRuns.length > 0 && latestRuns.every((g) => g.result === 'success')
+    if (!latestAllSuccess) {
+      active.push(...group)
+      continue
+    }
+    const supersededById = Math.max(...latestRuns.map((g) => g.id))
+    active.push(...latestRuns)
+    for (const old of earlierRuns) {
+      if (!['success', 'skipped', 'neutral'].includes(old.result)) {
+        supersededProblems.push({ ...old, supersededById })
+      }
+    }
+  }
+  return { active, supersededProblems }
+}
+
+function hasSupersededRestCandidate(items: readonly CheckItem[], policyCheckName?: string): boolean {
+  const policyLc = policyCheckName?.trim().toLowerCase()
+  const byAppName = new Map<string, CheckItem[]>()
+  for (const item of items) {
+    if (item.kind !== 'check_run' || !item.app || typeof item.checkSuiteId !== 'number' || item.checkSuiteId <= 0)
+      continue
+    if (policyLc && item.name.trim().toLowerCase() === policyLc) continue
+    const key = `${item.app.toLowerCase()}::${item.name.trim().toLowerCase()}`
+    const list = byAppName.get(key)
+    if (list) list.push(item)
+    else byAppName.set(key, [item])
+  }
+  for (const group of byAppName.values()) {
+    const suites = new Set(group.map((g) => g.checkSuiteId!))
+    if (suites.size < 2) continue
+    const latestSuite = Math.max(...suites)
+    const latestAllSuccess = group.filter((g) => g.checkSuiteId === latestSuite).every((g) => g.result === 'success')
+    const hasEarlierProblem = group.some(
+      (g) => g.checkSuiteId !== latestSuite && !['success', 'skipped', 'neutral'].includes(g.result),
+    )
+    if (latestAllSuccess && hasEarlierProblem) return true
+  }
+  return false
+}
+
+function workflowRunKey(run: WorkflowRunAttribution): string | undefined {
+  const wfId =
+    typeof run.workflow_id === 'number' && Number.isSafeInteger(run.workflow_id) && run.workflow_id > 0
+      ? 'wf:' + run.workflow_id
+      : run.path?.trim() || run.name?.trim()
+  const event = run.event?.trim()
+  if (!wfId || !event) return undefined
+  return `${wfId}::${event}`
+}
+
+function attachWorkflowKeys(
+  items: readonly CheckItem[],
+  sha: string,
+  workflowRuns: readonly WorkflowRunAttribution[],
+): CheckItem[] {
+  const bySuite = new Map<number, string>()
+  const byRunId = new Map<number, string>()
+  for (const run of workflowRuns) {
+    if (run.head_sha && run.head_sha.toLowerCase() !== sha.toLowerCase()) continue
+    const key = workflowRunKey(run)
+    if (!key) continue
+    if (typeof run.check_suite_id === 'number' && Number.isSafeInteger(run.check_suite_id) && run.check_suite_id > 0) {
+      bySuite.set(run.check_suite_id, key)
+    }
+    if (typeof run.id === 'number' && Number.isSafeInteger(run.id) && run.id > 0) {
+      byRunId.set(run.id, key)
+    }
+  }
+  return items.map((item) => {
+    if (item.kind !== 'check_run' || item.workflowKey) return item
+    let key = typeof item.checkSuiteId === 'number' ? bySuite.get(item.checkSuiteId) : undefined
+    if (!key) {
+      const m = (item.url || item.detailsUrl || '').match(/\/actions\/runs\/([1-9][0-9]*)/)
+      if (m) key = byRunId.get(Number(m[1]))
+    }
+    return key ? { ...item, workflowKey: key } : item
+  })
+}
 type Pull = {
   number: number
   title: string
@@ -26,31 +184,49 @@ type Pull = {
   mergeable: boolean | null
 }
 
-export async function checks(get: Get, root: string, sha: string) {
+export async function checks(
+  get: Get,
+  root: string,
+  sha: string,
+  options?: { policyCheckName?: string; workflowRuns?: readonly WorkflowRunAttribution[] | null },
+) {
   const path = root + '/commits/' + sha
   const [runs, statuses] = await Promise.all([
     get(path + '/check-runs?filter=latest&per_page=100'),
     get(path + '/status?per_page=100'),
   ])
-  const items: {
-    kind: 'check_run' | 'status' | 'workflow'
-    name: string
-    result: string
-    url: string
-    id: number
-    app?: string
-  }[] = (runs.check_runs as Check[]).map((c) => ({
+  let rawItems: CheckItem[] = (runs.check_runs as Check[]).map((c) => ({
     kind: 'check_run',
     name: c.name,
     result: c.conclusion || 'pending',
     url: c.html_url,
+    ...(c.details_url ? { detailsUrl: c.details_url } : {}),
     id: c.id,
     ...(c.app?.slug ? { app: c.app.slug } : {}),
+    ...(typeof c.check_suite?.id === 'number' ? { checkSuiteId: c.check_suite.id } : {}),
   }))
   for (const s of statuses.statuses)
-    items.push({ kind: 'status', name: s.context, result: s.state, url: s.target_url, id: s.id })
+    rawItems.push({ kind: 'status', name: s.context, result: s.state, url: s.target_url, id: s.id })
   const incomplete =
     runs.total_count > runs.check_runs.length || statuses.total_count > statuses.statuses.length
+  if (hasSupersededRestCandidate(rawItems, options?.policyCheckName)) {
+    let wfRuns: readonly WorkflowRunAttribution[] | null =
+      options?.workflowRuns !== undefined ? options.workflowRuns : null
+    if (options?.workflowRuns === undefined) {
+      try {
+        const res = await get(root + '/actions/runs?head_sha=' + encodeURIComponent(sha) + '&per_page=100')
+        const list = Array.isArray(res?.workflow_runs) ? (res.workflow_runs as WorkflowRunAttribution[]) : null
+        const total = typeof res?.total_count === 'number' ? res.total_count : list?.length ?? 0
+        wfRuns = list && list.length < 100 && total <= list.length ? list : null
+      } catch {
+        wfRuns = null
+      }
+    }
+    if (wfRuns) {
+      rawItems = attachWorkflowKeys(rawItems, sha, wfRuns)
+    }
+  }
+  const { active: items, supersededProblems } = dedupeSupersededRestCheckRuns(rawItems, options?.policyCheckName)
   const problems = items.filter((c) => !['success', 'skipped', 'neutral'].includes(c.result))
   const state =
     incomplete || !items.length
@@ -70,6 +246,7 @@ export async function checks(get: Get, root: string, sha: string) {
     sha,
     state,
     problems,
+    ...(supersededProblems.length ? { supersededProblems } : {}),
     count: items.length,
     incomplete,
     passed: items.filter((c) => c.result === 'success').map((c) => c.name),
@@ -77,6 +254,7 @@ export async function checks(get: Get, root: string, sha: string) {
     sha: string
     state: string
     problems: typeof problems
+    supersededProblems?: SupersededCheckProblem[]
     count: number
     incomplete?: boolean
     passed?: string[]
@@ -84,12 +262,53 @@ export async function checks(get: Get, root: string, sha: string) {
 }
 
 // Single source of truth for default-branch CI shared by the main board, PR gate, and single merge writer.
-// For BakeNative main, also verifies that both mandatory push workflows (parity.yml, macos.yml) exist and succeeded
-// so a fast external check (e.g. docs preview) can never mask queued/unspawned push workflow jobs as passed.
-export async function mainChecks(get: Get, root: string, sha: string, repo: string, branch: string) {
+// When requiredMainWorkflows are configured for the repository, also verifies that every mandatory push workflow
+// exists and succeeded so a fast unrelated check can never mask queued/unspawned push workflow jobs as passed.
+export type MainChecksResult = Awaited<ReturnType<typeof checks>> & {
+  requiredWorkflows?: string[]
+  missingWorkflows?: string[]
+  pendingWorkflows?: string[]
+  missingRequiredChecks?: string[]
+  guardReasons?: string[]
+}
+
+export async function mainChecks(
+  get: Get,
+  root: string,
+  sha: string,
+  repo: string,
+  branch: string,
+  options?: {
+    requiredMainWorkflows?: readonly string[]
+    requiredMainChecks?: readonly string[]
+    serialMainWorkflows?: readonly string[]
+    inspectPushRuns?: boolean
+  },
+): Promise<MainChecksResult> {
   const base = await checks(get, root, sha)
-  if (repo.toLowerCase() !== bakeNative || branch !== 'main') return base
-  const runs = await get(root + '/actions/runs?event=push&branch=main&head_sha=' + sha + '&per_page=100')
+  const policy = repoPolicy(repo)
+  const requiredWorkflows = options?.requiredMainWorkflows ?? policy.requiredMainWorkflows ?? []
+  const requiredChecks = options?.requiredMainChecks ?? policy.requiredMainChecks ?? []
+  const serialWorkflows = options?.serialMainWorkflows ?? policy.serialMainWorkflows ?? []
+  const expectedBranch = policy.branch ?? branch
+  const shouldInspectRuns = Boolean(
+    requiredWorkflows.length ||
+      requiredChecks.length ||
+      serialWorkflows.length ||
+      options?.inspectPushRuns ||
+      policy.requireMainChecks ||
+      policy.directVerify ||
+      policy.workflowLifecycle,
+  )
+  if (!shouldInspectRuns || branch !== expectedBranch) {
+    const baseGuards: string[] = []
+    if (base.incomplete) baseGuards.push('incomplete_check_evidence')
+    if (!base.count) baseGuards.push('no_check_runs')
+    return baseGuards.length ? { ...base, guardReasons: baseGuards } : base
+  }
+  const runs = await get(
+    root + '/actions/runs?event=push&branch=' + encodeURIComponent(branch) + '&head_sha=' + sha + '&per_page=100',
+  )
   const workflowRuns: {
     id?: number
     run_number?: number
@@ -100,21 +319,36 @@ export async function mainChecks(get: Get, root: string, sha: string, repo: stri
     status?: string
     conclusion?: string | null
     html_url?: string
-  }[] = Array.isArray(runs?.workflow_runs) ? runs.workflow_runs : []
-  const truncated = Number(runs?.total_count ?? workflowRuns.length) > workflowRuns.length
+  }[] | null = Array.isArray(runs?.workflow_runs) ? runs.workflow_runs : null
+  const totalCount = Number(runs?.total_count ?? workflowRuns?.length)
+  const truncated =
+    workflowRuns === null || !Number.isFinite(totalCount) || totalCount > workflowRuns.length
   const extraProblems: typeof base.problems = []
-  for (const wf of REQUIRED_MAIN_WORKFLOWS) {
-    const matching = workflowRuns
-      .filter((r) => r.path === wf && r.event === 'push' && r.head_branch === 'main' && r.head_sha === sha)
+  const missingWorkflows: string[] = []
+  const pendingWorkflows: string[] = []
+  const guardReasons: string[] = []
+  if (!base.count) guardReasons.push('no_check_runs')
+  const requiredSet = new Set(requiredWorkflows)
+  for (const wf of requiredWorkflows) {
+    const matching = (workflowRuns ?? [])
+      .filter((r) => r.path === wf && r.event === 'push' && r.head_branch === branch && r.head_sha === sha)
       .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
     const latest = matching[0]
     if (!latest) {
+      missingWorkflows.push(wf)
+      guardReasons.push('missing_required_workflow:' + wf)
       extraProblems.push({ kind: 'workflow', name: wf, result: 'pending', url: '', id: 0 })
       continue
     }
     const result = latest.status !== 'completed' ? 'pending' : latest.conclusion || 'pending'
     // Match direct.ts strictness: mandatory push workflows must finish with conclusion === 'success'.
     if (result !== 'success') {
+      if (result === 'pending') {
+        pendingWorkflows.push(wf)
+        guardReasons.push('pending_required_workflow:' + wf)
+      } else {
+        guardReasons.push('failed_required_workflow:' + wf + ':' + result)
+      }
       extraProblems.push({
         kind: 'workflow',
         name: wf,
@@ -124,6 +358,47 @@ export async function mainChecks(get: Get, root: string, sha: string, repo: stri
       })
     }
   }
+  // Also inspect any additional push workflows running on this exact SHA so unwatched required or
+  // serial workflows that are still pending, cancelled (jobs=0), or failed never get masked as passed.
+  const observedOtherPaths = new Set<string>()
+  for (const r of workflowRuns ?? []) {
+    if (r.path && !requiredSet.has(r.path) && r.event === 'push' && r.head_branch === branch && r.head_sha === sha) {
+      observedOtherPaths.add(r.path)
+    }
+  }
+  for (const wf of observedOtherPaths) {
+    const matching = (workflowRuns ?? [])
+      .filter((r) => r.path === wf && r.event === 'push' && r.head_branch === branch && r.head_sha === sha)
+      .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
+    const latest = matching[0]
+    if (!latest) continue
+    const result = latest.status !== 'completed' ? 'pending' : latest.conclusion || 'pending'
+    if (result === 'success' || result === 'neutral' || result === 'skipped') continue
+    if (result === 'pending') {
+      pendingWorkflows.push(wf)
+      guardReasons.push('pending_push_workflow:' + wf)
+    } else if (result === 'cancelled') {
+      guardReasons.push('cancelled_push_workflow:' + wf)
+    } else {
+      guardReasons.push('failed_push_workflow:' + wf + ':' + result)
+    }
+    extraProblems.push({
+      kind: 'workflow',
+      name: wf,
+      result,
+      url: latest.html_url || '',
+      id: Number(latest.id ?? 0),
+    })
+  }
+  const passedNames = new Set(base.passed ?? [])
+  const problemNames = new Set(base.problems.map((p) => p.name))
+  const missingRequiredChecks = requiredChecks.filter(
+    (name) => !passedNames.has(name) && !problemNames.has(name),
+  )
+  for (const name of missingRequiredChecks) {
+    guardReasons.push('missing_required_main_check:' + name)
+  }
+  if (truncated || base.incomplete) guardReasons.push('incomplete_check_evidence')
   const problems = [...base.problems, ...extraProblems]
   const state =
     truncated || base.incomplete
@@ -136,10 +411,21 @@ export async function mainChecks(get: Get, root: string, sha: string, repo: stri
             ? 'cancelled'
             : problems.length
               ? 'pending'
-              : base.state === 'passed'
-                ? 'passed'
-                : 'unknown'
-  return { ...base, state, problems }
+              : missingRequiredChecks.length
+                ? 'unknown'
+                : base.state === 'passed'
+                  ? 'passed'
+                  : 'unknown'
+  return {
+    ...base,
+    state,
+    problems,
+    ...(requiredWorkflows.length ? { requiredWorkflows: [...requiredWorkflows] } : {}),
+    ...(missingWorkflows.length ? { missingWorkflows } : {}),
+    ...(pendingWorkflows.length ? { pendingWorkflows } : {}),
+    ...(missingRequiredChecks.length ? { missingRequiredChecks } : {}),
+    ...(guardReasons.length ? { guardReasons } : {}),
+  } as MainChecksResult
 }
 
 export type CancelledMainRun = {
@@ -151,13 +437,32 @@ export type CancelledMainRun = {
   jobsCount: number | null
   evicted: boolean
   url: string
+  required?: boolean
+  requiredChecks?: string[]
+  concurrencyMode?: 'per-sha' | 'serial'
+  requiresApproval: true
+  nextAction: 'approve_ci_rerun_or_reverify'
+}
+
+export type CancelledMainShaSummary = {
+  head: string
+  issues: number[]
+  cancelledCount: number
+  evictedCount: number
+  missingRequiredChecks: string[]
+  workflows: string[]
+  verifiedBlocked: true
   requiresApproval: true
   nextAction: 'approve_ci_rerun_or_reverify'
 }
 
 export type MainWorkflowQueueState = {
   workflow: string
+  role?: 'required_configured' | 'required_discovered' | 'observed_push'
+  requiredChecks?: string[]
   concurrencyMode: 'per-sha' | 'serial'
+  cancelInProgress?: boolean
+  pinnedSerial?: boolean
   activeCount: number
   safeToAdvance: boolean
   reason?: 'target_ci_concurrency_queue' | 'target_ci_inflight_cap' | 'workflow_run_not_spawned' | 'target_ci'
@@ -168,6 +473,33 @@ export type MainWorkflowQueueState = {
   runningHead: string | null
   queuedRunId: number | null
   queuedHead: string | null
+}
+
+export type MainWorkflowCoverage = {
+  protectionSource: 'rulesets' | 'branch_protection' | 'policy_only' | 'unavailable' | 'error'
+  requiredChecks: string[]
+  configuredWorkflows: string[]
+  discoveredRequiredWorkflows: {
+    workflow: string
+    checks: string[]
+    concurrencyMode: 'per-sha' | 'serial'
+    configured: boolean
+  }[]
+  unwatchedRequiredWorkflows: {
+    workflow: string
+    checks: string[]
+    concurrencyMode: 'per-sha' | 'serial'
+  }[]
+  externalRequiredChecks: string[]
+  unmappedRequiredChecks: string[]
+  serialWorkflows: {
+    workflow: string
+    required: boolean
+    pinnedSerial: boolean
+    checks: string[]
+    cancelInProgress: boolean
+  }[]
+  error?: string
 }
 
 export type MainPushQueueStatus = {
@@ -184,10 +516,27 @@ export type MainPushQueueStatus = {
   runningRunId?: number | null
   runningHead?: string | null
   workflows: MainWorkflowQueueState[]
+  workflowCoverage?: MainWorkflowCoverage
   cancelledMainRuns: CancelledMainRun[]
+  cancelledMainShas?: CancelledMainShaSummary[]
 }
 
-const workflowConcurrencyCache = new Map<string, 'per-sha' | 'serial'>()
+type WorkflowConcurrencyInfo = {
+  mode: 'per-sha' | 'serial'
+  cancelInProgress: boolean
+}
+
+const workflowConcurrencyCache = new Map<string, WorkflowConcurrencyInfo>()
+const BRANCH_PROTECTION_CACHE_TTL_MS = 60_000
+const branchProtectionCache = new Map<
+  string,
+  { rawSource: 'rulesets' | 'branch_protection' | 'unavailable'; checks: string[]; cachedAt: number }
+>()
+const completedCheckRunsCache = new Map<
+  string,
+  { name: string; checkSuiteId: number | null; runId: number | null; isActions: boolean }[]
+>()
+const completedCancelledJobsCache = new Map<string, number>()
 
 function stripYamlComment(line: string): string {
   let quote: "'" | '"' | null = null
@@ -395,20 +744,69 @@ function unquoteYamlScalar(raw: string): string {
 }
 
 // Fail-closed inspection of a workflow YAML at an exact commit SHA:
-// Returns 'per-sha' ONLY when:
+// Returns mode 'per-sha' ONLY when:
 //  1. No indented job-level `concurrency:` block exists anywhere in the file,
 //  2. Top-level `concurrency.group` evaluates strictly differently for two distinct `github.sha` values
-//     under `push` to `refs/heads/main`, AND
-//  3. `cancel-in-progress` is absent, literal `false`, or evaluates strictly to `false` under `push` to `refs/heads/main`.
-export function classifyWorkflowMainConcurrency(yaml: string): 'per-sha' | 'serial' {
+//     under `push` to `refs/heads/<branch>`, AND
+//  3. `cancel-in-progress` is absent, literal `false`, or evaluates strictly to `false` under `push` to `refs/heads/<branch>`.
+// Also reports `cancelInProgress: true` when a serial workflow explicitly enables (or fails to prove false)
+// `cancel-in-progress` under `push` to `refs/heads/<branch>`, so even a single active run is protected from cancellation.
+export function inspectWorkflowMainConcurrency(
+  yaml: string,
+  options?: { repo?: string; branch?: string },
+): WorkflowConcurrencyInfo {
+  const repoSlug = options?.repo ?? 'owner/repo'
+  const targetBranch = options?.branch ?? 'main'
   const lines = yaml.replaceAll('\r\n', '\n').split('\n')
+  const makeCtx = (sha: string) => ({
+    'github.event_name': 'push',
+    'github.ref': 'refs/heads/' + targetBranch,
+    'github.ref_name': targetBranch,
+    'github.repository': repoSlug,
+    'github.head_ref': '',
+    'github.event.pull_request.head.repo.full_name': '',
+    'github.sha': sha,
+  })
+  const ctxA = makeCtx('a'.repeat(40))
+  const ctxB = makeCtx('b'.repeat(40))
+
+  const evalCancelInProgress = (cancelRaw: string | null): boolean => {
+    if (cancelRaw === null) return false
+    const trimmed = cancelRaw.trim()
+    if (trimmed === 'false') return false
+    if (trimmed === 'true') return true
+    if (trimmed.startsWith('${{') && trimmed.endsWith('}}')) {
+      const inner = trimmed.slice(3, -2)
+      const cA = evalGhaExpr(inner, ctxA)
+      const cB = evalGhaExpr(inner, ctxB)
+      return cA !== false || cB !== false
+    }
+    return true
+  }
+
   // Fail closed if any job-level indented concurrency block exists (outside comments).
-  for (const line of lines) {
-    const stripped = stripYamlComment(line)
-    if (/^\s+concurrency\s*:/.test(stripped)) return 'serial'
+  let hasJobLevelConcurrency = false
+  let jobCancelInProgress = false
+  for (let i = 0; i < lines.length; i++) {
+    const stripped = stripYamlComment(lines[i])
+    const m = /^(\s+)concurrency\s*:/.exec(stripped)
+    if (m) {
+      hasJobLevelConcurrency = true
+      const baseIndent = m[1].length
+      for (let j = i + 1; j < lines.length; j++) {
+        const inner = stripYamlComment(lines[j])
+        if (inner.trim() === '') continue
+        const indent = (inner.match(/^\s*/) ?? [''])[0].length
+        if (indent <= baseIndent) break
+        const cm = /^\s*cancel-in-progress\s*:\s*(.*)$/.exec(inner)
+        if (cm && evalCancelInProgress(unquoteYamlScalar(cm[1].trim()))) {
+          jobCancelInProgress = true
+        }
+      }
+    }
   }
   const start = lines.findIndex((line) => /^concurrency\s*:/.test(stripYamlComment(line)))
-  if (start < 0) return 'serial'
+  if (start < 0) return { mode: 'serial', cancelInProgress: jobCancelInProgress }
   const block: string[] = []
   for (let i = start + 1; i < lines.length; i++) {
     const stripped = stripYamlComment(lines[i])
@@ -416,7 +814,7 @@ export function classifyWorkflowMainConcurrency(yaml: string): 'per-sha' | 'seri
     if (!/^\s+/.test(stripped)) break
     block.push(stripped)
   }
-  if (!block.length) return 'serial'
+  if (!block.length) return { mode: 'serial', cancelInProgress: jobCancelInProgress }
   let groupRaw = ''
   let cancelRaw: string | null = null
   for (let i = 0; i < block.length; i++) {
@@ -445,36 +843,21 @@ export function classifyWorkflowMainConcurrency(yaml: string): 'per-sha' | 'seri
       cancelRaw = unquoteYamlScalar(cancelMatch[1].trim())
     }
   }
-  if (!groupRaw) return 'serial'
-  const makeCtx = (sha: string) => ({
-    'github.event_name': 'push',
-    'github.ref': 'refs/heads/main',
-    'github.ref_name': 'main',
-    'github.repository': bakeNative,
-    'github.head_ref': '',
-    'github.event.pull_request.head.repo.full_name': '',
-    'github.sha': sha,
-  })
-  const ctxA = makeCtx('a'.repeat(40))
-  const ctxB = makeCtx('b'.repeat(40))
+  const topCancelInProgress = evalCancelInProgress(cancelRaw)
+  const cancelInProgress = topCancelInProgress || jobCancelInProgress
+  if (hasJobLevelConcurrency || !groupRaw) return { mode: 'serial', cancelInProgress }
   const groupA = evalGhaTemplate(groupRaw, ctxA)
   const groupB = evalGhaTemplate(groupRaw, ctxB)
-  if (!groupA || !groupB || groupA === groupB) return 'serial'
+  if (!groupA || !groupB || groupA === groupB) return { mode: 'serial', cancelInProgress }
+  if (topCancelInProgress) return { mode: 'serial', cancelInProgress: true }
+  return { mode: 'per-sha', cancelInProgress: false }
+}
 
-  if (cancelRaw !== null) {
-    const trimmed = cancelRaw.trim()
-    if (trimmed === 'false') {
-      // safe
-    } else if (trimmed.startsWith('${{') && trimmed.endsWith('}}')) {
-      const inner = trimmed.slice(3, -2)
-      const cA = evalGhaExpr(inner, ctxA)
-      const cB = evalGhaExpr(inner, ctxB)
-      if (cA !== false || cB !== false) return 'serial'
-    } else {
-      return 'serial'
-    }
-  }
-  return 'per-sha'
+export function classifyWorkflowMainConcurrency(
+  yaml: string,
+  options?: { repo?: string; branch?: string },
+): 'per-sha' | 'serial' {
+  return inspectWorkflowMainConcurrency(yaml, options).mode
 }
 
 async function resolveWorkflowConcurrency(
@@ -482,10 +865,17 @@ async function resolveWorkflowConcurrency(
   root: string,
   tipSha: string,
   wf: string,
-): Promise<'per-sha' | 'serial'> {
-  const key = `${root}@${tipSha}:${wf}`
+  repo: string,
+  branch: string,
+  pinnedSerial: boolean,
+): Promise<WorkflowConcurrencyInfo & { pinnedSerial: boolean }> {
+  const key = `${root}@${tipSha}:${branch}:${wf}`
   const cached = workflowConcurrencyCache.get(key)
-  if (cached) return cached
+  if (cached) {
+    return pinnedSerial
+      ? { mode: 'serial', cancelInProgress: cached.cancelInProgress, pinnedSerial: true }
+      : { ...cached, pinnedSerial: false }
+  }
   try {
     const file = await get(root + '/contents/' + wf + '?ref=' + encodeURIComponent(tipSha))
     if (
@@ -494,29 +884,198 @@ async function resolveWorkflowConcurrency(
       (file.encoding && file.encoding !== 'base64') ||
       !file.content.trim().length
     ) {
-      // Never poison the cache on unreadable/malformed payloads; fail closed to serial.
-      return 'serial'
+      // Never poison the cache on unreadable/malformed payloads; fail closed to serial + cancelInProgress.
+      return { mode: 'serial', cancelInProgress: true, pinnedSerial }
     }
     const yaml = Buffer.from(file.content.replaceAll('\n', ''), 'base64').toString('utf8')
-    const mode = classifyWorkflowMainConcurrency(yaml)
+    const info = inspectWorkflowMainConcurrency(yaml, { repo, branch })
     if (workflowConcurrencyCache.size >= 64) {
       const oldest = workflowConcurrencyCache.keys().next().value
       if (oldest) workflowConcurrencyCache.delete(oldest)
     }
-    workflowConcurrencyCache.set(key, mode)
-    return mode
-  } catch {
-    // Never poison the cache on transient network/API failures; fail closed to serial and retry next tick.
-    return 'serial'
+    workflowConcurrencyCache.set(key, info)
+    return pinnedSerial
+      ? { mode: 'serial', cancelInProgress: info.cancelInProgress, pinnedSerial: true }
+      : { ...info, pinnedSerial: false }
+  } catch (error) {
+    // Never poison the cache on transient network/API failures; fail closed to serial (and cancelInProgress: true
+    // on non-403/404 transient errors so a cancel-in-progress: true workflow cannot be evicted while unreadable).
+    return {
+      mode: 'serial',
+      cancelInProgress: !isHttpPermissionOrNotFound(error),
+      pinnedSerial,
+    }
   }
 }
 
-// Inspect active GitHub Actions push runs on main across all SHAs so continuousLanding never pushes
-// while a serial mandatory workflow's concurrency group already has a queued/pending run (which causes
-// GitHub Actions to cancel the queued run with jobs=0 and destroy exact-SHA main CI evidence).
-// When tipSha's exact workflow YAML verifies per-SHA concurrency (`github.sha` in concurrency.group),
-// allows bounded parallel main runs (default cap 8) with zero cross-SHA eviction.
-// Also surfaces cancelled/evicted exact-SHA runs on recently landed batches for read-only recovery.
+function isHttpPermissionOrNotFound(error: unknown): boolean {
+  const status = Number((error as { status?: unknown })?.status)
+  if (status === 403 || status === 404) return true
+  const msg = String((error as { message?: unknown })?.message ?? error ?? '')
+  return /\b(?:403|404)\b/.test(msg) || /Not Found|Forbidden|Resource not accessible/i.test(msg)
+}
+
+async function discoverRequiredBranchChecks(
+  get: Get,
+  root: string,
+  branch: string,
+  policyChecks: readonly string[],
+): Promise<{
+  source: 'rulesets' | 'branch_protection' | 'policy_only' | 'unavailable' | 'error'
+  requiredChecks: string[]
+  error?: string
+}> {
+  const mergeChecks = (discovered: readonly string[]) => {
+    const out: string[] = []
+    for (const c of [...discovered, ...policyChecks]) {
+      const trimmed = c.trim()
+      if (trimmed && !out.includes(trimmed)) out.push(trimmed)
+    }
+    return out
+  }
+  const resolveSource = (
+    rawSource: 'rulesets' | 'branch_protection' | 'unavailable',
+    discovered: readonly string[],
+  ): 'rulesets' | 'branch_protection' | 'policy_only' | 'unavailable' => {
+    if (discovered.length > 0) return rawSource
+    if (policyChecks.length > 0) return 'policy_only'
+    return rawSource
+  }
+  const cacheKey = `${root}:${branch}`
+  const cached = branchProtectionCache.get(cacheKey)
+  if (cached && Date.now() - cached.cachedAt < BRANCH_PROTECTION_CACHE_TTL_MS) {
+    return {
+      source: resolveSource(cached.rawSource, cached.checks),
+      requiredChecks: mergeChecks(cached.checks),
+    }
+  }
+  const storeCache = (
+    rawSource: 'rulesets' | 'branch_protection' | 'unavailable',
+    checksList: string[],
+  ) => {
+    if (branchProtectionCache.size >= 32) {
+      const oldest = branchProtectionCache.keys().next().value
+      if (oldest) branchProtectionCache.delete(oldest)
+    }
+    branchProtectionCache.set(cacheKey, { rawSource, checks: checksList, cachedAt: Date.now() })
+  }
+
+  let rulesRaw: unknown
+  try {
+    rulesRaw = await get(root + '/rules/branches/' + encodeURIComponent(branch))
+  } catch (error) {
+    if (!isHttpPermissionOrNotFound(error)) {
+      return {
+        source: 'error',
+        requiredChecks: mergeChecks([]),
+        error: String((error as { message?: unknown })?.message ?? error),
+      }
+    }
+    // Rulesets endpoint unavailable (403/404); attempt classic branch protection fallback once.
+    try {
+      const br = await get(root + '/branches/' + encodeURIComponent(branch))
+      const rsc = br?.protection?.enabled ? br?.protection?.required_status_checks : null
+      const classic: string[] = []
+      if (Array.isArray(rsc?.contexts)) {
+        for (const ctx of rsc.contexts) if (typeof ctx === 'string' && ctx.trim()) classic.push(ctx.trim())
+      }
+      if (Array.isArray(rsc?.checks)) {
+        for (const ch of rsc.checks)
+          if (typeof ch?.context === 'string' && ch.context.trim()) classic.push(ch.context.trim())
+      }
+      const rawSource = classic.length ? 'branch_protection' : 'unavailable'
+      storeCache(rawSource, classic)
+      return { source: resolveSource(rawSource, classic), requiredChecks: mergeChecks(classic) }
+    } catch (fallbackError) {
+      if (!isHttpPermissionOrNotFound(fallbackError)) {
+        // Never cache transient errors on classic branch protection fallback; fail closed.
+        return {
+          source: 'error',
+          requiredChecks: mergeChecks([]),
+          error: String((fallbackError as { message?: unknown })?.message ?? fallbackError),
+        }
+      }
+      storeCache('unavailable', [])
+      return { source: resolveSource('unavailable', []), requiredChecks: mergeChecks([]) }
+    }
+  }
+
+  if (!Array.isArray(rulesRaw)) {
+    return {
+      source: 'error',
+      requiredChecks: mergeChecks([]),
+      error: 'Malformed branch ruleset payload (expected array).',
+    }
+  }
+  const rulesetChecks: string[] = []
+  for (const rule of rulesRaw as {
+    type?: unknown
+    parameters?: { required_status_checks?: { context?: unknown }[] }
+  }[]) {
+    if (rule?.type !== 'required_status_checks') continue
+    const list = rule.parameters?.required_status_checks
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      if (typeof item?.context === 'string' && item.context.trim()) {
+        rulesetChecks.push(item.context.trim())
+      }
+    }
+  }
+  storeCache('rulesets', rulesetChecks)
+  return { source: resolveSource('rulesets', rulesetChecks), requiredChecks: mergeChecks(rulesetChecks) }
+}
+
+async function fetchCheckRunWorkflowRefs(
+  get: Get,
+  root: string,
+  sha: string,
+  cacheKeySuffix: string | null,
+): Promise<{ name: string; checkSuiteId: number | null; runId: number | null; isActions: boolean }[] | null> {
+  const cacheKey = cacheKeySuffix ? `${root}@${sha}:${cacheKeySuffix}` : null
+  if (cacheKey) {
+    const cached = completedCheckRunsCache.get(cacheKey)
+    if (cached) return cached
+  }
+  const data = await get(root + '/commits/' + sha + '/check-runs?filter=latest&per_page=100')
+  if (!Array.isArray(data?.check_runs)) return null
+  const totalCount = Number(data?.total_count ?? data.check_runs.length)
+  if (!Number.isFinite(totalCount) || totalCount > data.check_runs.length) return null
+  const mapped = (
+    data.check_runs as {
+      name?: unknown
+      check_suite?: { id?: unknown }
+      html_url?: unknown
+      details_url?: unknown
+    }[]
+  )
+    .filter((cr) => typeof cr?.name === 'string' && cr.name.trim().length > 0)
+    .map((cr) => {
+      const url = String(cr.html_url || cr.details_url || '')
+      const runMatch = /\/actions\/runs\/(\d+)/.exec(url)
+      const suiteId = typeof cr.check_suite?.id === 'number' ? cr.check_suite.id : null
+      const runId = runMatch ? Number(runMatch[1]) : null
+      return {
+        name: String(cr.name).trim(),
+        checkSuiteId: suiteId,
+        runId,
+        isActions: runId !== null,
+      }
+    })
+  if (cacheKey) {
+    if (completedCheckRunsCache.size >= 32) {
+      const oldest = completedCheckRunsCache.keys().next().value
+      if (oldest) completedCheckRunsCache.delete(oldest)
+    }
+    completedCheckRunsCache.set(cacheKey, mapped)
+  }
+  return mapped
+}
+
+// Inspect active GitHub Actions push runs on the target branch across all SHAs so continuousLanding never pushes
+// while a serial workflow's concurrency group already has an active/queued run that would be evicted (jobs=0).
+// Discovers required status checks from branch rulesets/protection + policy.requiredMainChecks, maps them to
+// their owning push workflows (catching unwatched required workflows), keeps serial deployment workflows serial,
+// and surfaces every unrecovered cancelled push run across recently landed/push SHAs for read-only recovery.
 export async function mainPushQueue(
   get: Get,
   root: string,
@@ -524,20 +1083,59 @@ export async function mainPushQueue(
   repo: string,
   branch: string,
   landedBatches: readonly { head: string; issues: readonly number[] }[] = [],
-  options?: { maxConcurrentMainRuns?: number },
+  options?: {
+    maxConcurrentMainRuns?: number
+    requiredMainWorkflows?: readonly string[]
+    requiredMainChecks?: readonly string[]
+    serialMainWorkflows?: readonly string[]
+    discoverProtection?: boolean
+    allowFailedTip?: boolean
+  },
 ): Promise<MainPushQueueStatus> {
-  if (repo.toLowerCase() !== bakeNative || branch !== 'main') {
+  const policy = repoPolicy(repo)
+  const requiredWorkflows = [...(options?.requiredMainWorkflows ?? policy.requiredMainWorkflows ?? [])]
+  const policyRequiredChecks = [...(options?.requiredMainChecks ?? policy.requiredMainChecks ?? [])]
+  const serialSet = new Set(options?.serialMainWorkflows ?? policy.serialMainWorkflows ?? [])
+  const discoverProtection = options?.discoverProtection !== false
+  const expectedBranch = policy.branch ?? branch
+  if (branch !== expectedBranch || (!requiredWorkflows.length && !policyRequiredChecks.length && !discoverProtection)) {
     return { safeToAdvance: true, workflows: [], cancelledMainRuns: [] }
   }
   const rawCap = options?.maxConcurrentMainRuns
   const maxInFlight = Number.isFinite(rawCap) ? Math.max(1, Math.min(20, Math.floor(rawCap!))) : 8
-  const [runs, modes] = await Promise.all([
-    get(root + '/actions/runs?event=push&branch=main&per_page=100'),
-    Promise.all(REQUIRED_MAIN_WORKFLOWS.map((wf) => resolveWorkflowConcurrency(get, root, tipSha, wf))),
+  const [runs, protection] = await Promise.all([
+    get(root + '/actions/runs?event=push&branch=' + encodeURIComponent(branch) + '&per_page=100'),
+    discoverProtection
+      ? discoverRequiredBranchChecks(get, root, branch, policyRequiredChecks)
+      : Promise.resolve({
+          source: 'policy_only' as const,
+          requiredChecks: [...policyRequiredChecks],
+        }),
   ])
+  if (protection.source === 'error') {
+    return {
+      safeToAdvance: false,
+      reason: 'target_ci_concurrency_unknown',
+      workflows: [],
+      workflowCoverage: {
+        protectionSource: 'error',
+        requiredChecks: protection.requiredChecks,
+        configuredWorkflows: requiredWorkflows,
+        discoveredRequiredWorkflows: [],
+        unwatchedRequiredWorkflows: [],
+        externalRequiredChecks: [],
+        unmappedRequiredChecks: [...protection.requiredChecks],
+        serialWorkflows: [],
+        ...(protection.error ? { error: protection.error } : {}),
+      },
+      cancelledMainRuns: [],
+    }
+  }
   const workflowRuns: {
     id?: number
+    run_attempt?: number
     path?: string
+    check_suite_id?: number
     event?: string
     head_branch?: string
     head_sha?: string
@@ -570,7 +1168,154 @@ export async function mainPushQueue(
     }
   }
 
+  const branchPushRuns = workflowRuns.filter((r) => r.event === 'push' && r.head_branch === branch)
+  const runIdToPath = new Map<number, string>()
+  const suiteIdToPath = new Map<number, string>()
+  for (const r of branchPushRuns) {
+    if (!r.path) continue
+    if (typeof r.id === 'number') runIdToPath.set(r.id, r.path)
+    if (typeof r.check_suite_id === 'number') suiteIdToPath.set(r.check_suite_id, r.path)
+  }
+
+  // Map branch-protection + policy required checks to owning push workflows via check-runs.
+  const workflowToChecks = new Map<string, string[]>()
+  const checkToWorkflow = new Map<string, string>()
+  const externalRequiredChecks: string[] = []
+  const unmappedRequiredChecks: string[] = []
+  const effectiveRequiredChecks = protection.requiredChecks
+  if (effectiveRequiredChecks.length > 0 && branchPushRuns.length > 0) {
+    const candidateShas: { sha: string; cacheKeySuffix: string | null }[] = []
+    const tipPushRuns = branchPushRuns.filter((r) => r.head_sha === tipSha)
+    if (tipPushRuns.length > 0) {
+      // Never cache tipSha check-runs; slow or unwatched workflows may still be spawning or rerunning.
+      candidateShas.push({ sha: tipSha, cacheKeySuffix: null })
+    }
+    const otherShas = new Set<string>()
+    for (const r of branchPushRuns) {
+      if (r.head_sha && r.head_sha !== tipSha && r.status === 'completed') otherShas.add(r.head_sha)
+    }
+    // Walk up to 5 recent SHAs with passing runs, prioritizing those with the most completed successes so a
+    // partially evicted intermediate SHA (jobs=0 on unwatched workflows) never blinds check-to-workflow mapping.
+    const historicalCandidates: { sha: string; successCount: number; maxId: number; cacheKeySuffix: string | null }[] =
+      []
+    for (const sha of otherShas) {
+      const shaRuns = branchPushRuns.filter((r) => r.head_sha === sha)
+      const successCount = shaRuns.filter((r) => r.status === 'completed' && r.conclusion === 'success').length
+      if (!successCount) continue
+      const maxId = shaRuns.reduce((m, r) => Math.max(m, Number(r.id ?? 0)), 0)
+      const allCompleted = shaRuns.every((r) => r.status === 'completed')
+      const fingerprint = allCompleted
+        ? shaRuns
+            .map((r) => `${r.id ?? 0}:${r.status ?? ''}:${r.conclusion ?? ''}:${r.run_attempt ?? 1}`)
+            .sort()
+            .join(',')
+        : null
+      historicalCandidates.push({ sha, successCount, maxId, cacheKeySuffix: fingerprint })
+    }
+    historicalCandidates
+      .sort((a, b) => b.successCount - a.successCount || b.maxId - a.maxId)
+      .slice(0, 5)
+      .forEach((c) => candidateShas.push({ sha: c.sha, cacheKeySuffix: c.cacheKeySuffix }))
+
+    const seenExternal = new Set<string>()
+    let checkRunsError: string | undefined
+    for (const target of candidateShas) {
+      const remaining = effectiveRequiredChecks.filter((c) => !checkToWorkflow.has(c))
+      if (!remaining.length) break
+      let refs: Awaited<ReturnType<typeof fetchCheckRunWorkflowRefs>>
+      try {
+        refs = await fetchCheckRunWorkflowRefs(get, root, target.sha, target.cacheKeySuffix)
+      } catch (error) {
+        if (!isHttpPermissionOrNotFound(error)) {
+          checkRunsError = String((error as { message?: unknown })?.message ?? error)
+          break
+        }
+        continue
+      }
+      if (!refs) {
+        checkRunsError = 'Incomplete or malformed check-runs payload while mapping required checks.'
+        break
+      }
+      for (const name of remaining) {
+        const matches = refs.filter((ref) => ref.name === name)
+        if (!matches.length) continue
+        let resolvedPath: string | undefined
+        for (const match of matches) {
+          if (match.runId !== null && runIdToPath.has(match.runId)) {
+            resolvedPath = runIdToPath.get(match.runId)
+            break
+          }
+          if (match.checkSuiteId !== null && suiteIdToPath.has(match.checkSuiteId)) {
+            resolvedPath = suiteIdToPath.get(match.checkSuiteId)
+            break
+          }
+        }
+        if (resolvedPath) {
+          checkToWorkflow.set(name, resolvedPath)
+          const list = workflowToChecks.get(resolvedPath) ?? []
+          if (!list.includes(name)) list.push(name)
+          workflowToChecks.set(resolvedPath, list)
+        } else if (matches.every((m) => !m.isActions)) {
+          seenExternal.add(name)
+        }
+      }
+    }
+    if (checkRunsError) {
+      return {
+        safeToAdvance: false,
+        reason: 'target_ci_concurrency_unknown',
+        workflows: [],
+        workflowCoverage: {
+          protectionSource: protection.source,
+          requiredChecks: effectiveRequiredChecks,
+          configuredWorkflows: requiredWorkflows,
+          discoveredRequiredWorkflows: [],
+          unwatchedRequiredWorkflows: [],
+          externalRequiredChecks: [],
+          unmappedRequiredChecks: [...effectiveRequiredChecks],
+          serialWorkflows: [],
+          error: checkRunsError,
+        },
+        cancelledMainRuns: [],
+      }
+    }
+    for (const name of effectiveRequiredChecks) {
+      if (checkToWorkflow.has(name)) continue
+      if (seenExternal.has(name)) externalRequiredChecks.push(name)
+      else unmappedRequiredChecks.push(name)
+    }
+  } else if (effectiveRequiredChecks.length > 0) {
+    unmappedRequiredChecks.push(...effectiveRequiredChecks)
+  }
+
+  const configuredSet = new Set(requiredWorkflows)
+  const discoveredRequiredSet = new Set(workflowToChecks.keys())
+  const observedPushSet = new Set<string>()
+  for (const r of branchPushRuns) {
+    if (!r.path || configuredSet.has(r.path) || discoveredRequiredSet.has(r.path)) continue
+    if (r.status !== 'completed' || r.head_sha === tipSha) {
+      observedPushSet.add(r.path)
+    }
+  }
+  const allWatched: {
+    workflow: string
+    role: 'required_configured' | 'required_discovered' | 'observed_push'
+  }[] = [
+    ...requiredWorkflows.map((workflow) => ({ workflow, role: 'required_configured' as const })),
+    ...[...discoveredRequiredSet]
+      .filter((workflow) => !configuredSet.has(workflow))
+      .map((workflow) => ({ workflow, role: 'required_discovered' as const })),
+    ...[...observedPushSet].map((workflow) => ({ workflow, role: 'observed_push' as const })),
+  ]
+
+  const concurrencyInfos = await Promise.all(
+    allWatched.map(({ workflow }) =>
+      resolveWorkflowConcurrency(get, root, tipSha, workflow, repo, branch, serialSet.has(workflow)),
+    ),
+  )
+
   const workflows: MainWorkflowQueueState[] = []
+  const concurrencyByWorkflow = new Map<string, WorkflowConcurrencyInfo & { pinnedSerial: boolean }>()
   let blocker:
     | {
         reason: 'target_ci_concurrency_queue' | 'target_ci_inflight_cap' | 'workflow_run_not_spawned' | 'target_ci'
@@ -582,11 +1327,14 @@ export async function mainPushQueue(
       }
     | undefined
 
-  for (let idx = 0; idx < REQUIRED_MAIN_WORKFLOWS.length; idx++) {
-    const wf = REQUIRED_MAIN_WORKFLOWS[idx]
-    const concurrencyMode = modes[idx]
-    const wfRuns = workflowRuns
-      .filter((r) => r.path === wf && r.event === 'push' && r.head_branch === 'main')
+  for (let idx = 0; idx < allWatched.length; idx++) {
+    const { workflow: wf, role } = allWatched[idx]
+    const info = concurrencyInfos[idx]
+    concurrencyByWorkflow.set(wf, info)
+    const concurrencyMode = info.mode
+    const requiredChecksForWf = workflowToChecks.get(wf) ?? []
+    const wfRuns = branchPushRuns
+      .filter((r) => r.path === wf)
       .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
     const tipRun = wfRuns.find((r) => r.head_sha === tipSha)
     const active = wfRuns.filter((r) => r.status !== 'completed')
@@ -596,27 +1344,41 @@ export async function mainPushQueue(
 
     let safe = true
     let reason: MainWorkflowQueueState['reason']
-    if (!tipRun) {
+    if (role !== 'observed_push') {
+      if (!tipRun) {
+        safe = false
+        reason = 'workflow_run_not_spawned'
+      } else if (!options?.allowFailedTip && tipRun.status === 'completed' && tipRun.conclusion !== 'success') {
+        safe = false
+        reason = 'target_ci'
+      }
+    } else if (info.pinnedSerial && active.length > 0 && !tipRun) {
+      // Hold spawn-lag window on pinned serial workflows (e.g. deployment/release) while an earlier run is active
+      // so a subsequent push cannot evict the spawning run for tipSha.
       safe = false
       reason = 'workflow_run_not_spawned'
-    } else if (tipRun.status === 'completed' && tipRun.conclusion !== 'success') {
-      safe = false
-      reason = 'target_ci'
-    } else if (concurrencyMode === 'per-sha') {
-      if (tipActiveCount > 1) {
+    }
+    if (safe) {
+      if (concurrencyMode === 'per-sha') {
+        if (tipActiveCount > 1) {
+          safe = false
+          reason = 'target_ci_concurrency_queue'
+        } else if (active.length >= maxInFlight) {
+          safe = false
+          reason = 'target_ci_inflight_cap'
+        }
+      } else if (info.cancelInProgress ? active.length > 0 : queued.length > 0 || running.length > 1) {
         safe = false
         reason = 'target_ci_concurrency_queue'
-      } else if (active.length >= maxInFlight) {
-        safe = false
-        reason = 'target_ci_inflight_cap'
       }
-    } else if (queued.length > 0 || running.length > 1) {
-      safe = false
-      reason = 'target_ci_concurrency_queue'
     }
     const wfState: MainWorkflowQueueState = {
       workflow: wf,
+      role,
+      ...(requiredChecksForWf.length ? { requiredChecks: requiredChecksForWf } : {}),
       concurrencyMode,
+      ...(info.cancelInProgress ? { cancelInProgress: true } : {}),
+      ...(info.pinnedSerial ? { pinnedSerial: true } : {}),
       activeCount: active.length,
       safeToAdvance: safe,
       ...(reason ? { reason } : {}),
@@ -641,40 +1403,82 @@ export async function mainPushQueue(
     }
   }
 
+  // Scan ALL push workflows (not just configured requiredMainWorkflows) across recently landed SHAs
+  // plus any recent push SHAs on the target branch that have unrecovered cancelled runs.
   const cancelledMainRuns: CancelledMainRun[] = []
+  const shaTargets: { head: string; issues: number[] }[] = []
   const seenHeads = new Set<string>()
-  const recentLanded = landedBatches.filter((b) => {
-    if (!b.head || seenHeads.has(b.head)) return false
+  for (const b of landedBatches) {
+    if (!b.head || seenHeads.has(b.head)) continue
     seenHeads.add(b.head)
-    return true
-  }).slice(0, 10)
+    shaTargets.push({ head: b.head, issues: [...b.issues] })
+    if (shaTargets.length >= 10) break
+  }
+  for (const r of branchPushRuns) {
+    if (shaTargets.length >= 10) break
+    if (
+      r.head_sha &&
+      !seenHeads.has(r.head_sha) &&
+      r.status === 'completed' &&
+      r.conclusion === 'cancelled'
+    ) {
+      seenHeads.add(r.head_sha)
+      shaTargets.push({ head: r.head_sha, issues: [] })
+    }
+  }
 
-  for (const landed of recentLanded) {
-    for (const wf of REQUIRED_MAIN_WORKFLOWS) {
-      const matching = workflowRuns
-        .filter((r) => r.path === wf && r.event === 'push' && r.head_branch === 'main' && r.head_sha === landed.head)
+  let jobsFetches = 0
+  for (const target of shaTargets) {
+    const shaWorkflows = new Set<string>()
+    for (const r of branchPushRuns) {
+      if (r.head_sha === target.head && r.path) shaWorkflows.add(r.path)
+    }
+    for (const wf of shaWorkflows) {
+      const matching = branchPushRuns
+        .filter((r) => r.path === wf && r.head_sha === target.head)
         .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
       if (!matching.length) continue
       const hasSuccess = matching.some((r) => r.status === 'completed' && r.conclusion === 'success')
       const hasActive = matching.some((r) => r.status !== 'completed')
       const latest = matching[0]
       if (!hasSuccess && !hasActive && latest.status === 'completed' && latest.conclusion === 'cancelled' && latest.id) {
-        let jobsCount: number | null = null
-        try {
-          const jobs = await get(root + '/actions/runs/' + latest.id + '/jobs?per_page=1')
-          jobsCount = Number(jobs?.total_count ?? (Array.isArray(jobs?.jobs) ? jobs.jobs.length : 0))
-        } catch {
-          jobsCount = null
+        const runId = Number(latest.id)
+        const jobsCacheKey = `${runId}:${latest.run_attempt ?? 1}`
+        let jobsCount: number | null = completedCancelledJobsCache.has(jobsCacheKey)
+          ? completedCancelledJobsCache.get(jobsCacheKey)!
+          : null
+        if (jobsCount === null && jobsFetches < 20) {
+          jobsFetches++
+          try {
+            const jobs = await get(root + '/actions/runs/' + runId + '/jobs?per_page=1')
+            const count = Number(jobs?.total_count ?? (Array.isArray(jobs?.jobs) ? jobs.jobs.length : 0))
+            if (Number.isFinite(count)) {
+              jobsCount = count
+              if (completedCancelledJobsCache.size >= 128) {
+                const oldest = completedCancelledJobsCache.keys().next().value
+                if (oldest !== undefined) completedCancelledJobsCache.delete(oldest)
+              }
+              completedCancelledJobsCache.set(jobsCacheKey, count)
+            }
+          } catch {
+            jobsCount = null
+          }
         }
+        const wfChecks = workflowToChecks.get(wf) ?? []
+        const isRequired = configuredSet.has(wf) || discoveredRequiredSet.has(wf)
+        const info = concurrencyByWorkflow.get(wf)
         cancelledMainRuns.push({
-          runId: Number(latest.id),
+          runId,
           workflow: wf,
-          head: landed.head,
-          issues: [...landed.issues],
+          head: target.head,
+          issues: [...target.issues],
           conclusion: 'cancelled',
           jobsCount,
           evicted: jobsCount === 0,
           url: latest.html_url || '',
+          required: isRequired,
+          ...(wfChecks.length ? { requiredChecks: wfChecks } : {}),
+          ...(info ? { concurrencyMode: info.mode } : {}),
           requiresApproval: true,
           nextAction: 'approve_ci_rerun_or_reverify',
         })
@@ -682,11 +1486,72 @@ export async function mainPushQueue(
     }
   }
 
+  const cancelledShaMap = new Map<string, CancelledMainShaSummary>()
+  for (const run of cancelledMainRuns) {
+    const existing = cancelledShaMap.get(run.head)
+    if (!existing) {
+      cancelledShaMap.set(run.head, {
+        head: run.head,
+        issues: [...run.issues],
+        cancelledCount: 1,
+        evictedCount: run.evicted ? 1 : 0,
+        missingRequiredChecks: [...(run.requiredChecks ?? [])],
+        workflows: [run.workflow],
+        verifiedBlocked: true,
+        requiresApproval: true,
+        nextAction: 'approve_ci_rerun_or_reverify',
+      })
+    } else {
+      existing.cancelledCount++
+      if (run.evicted) existing.evictedCount++
+      if (!existing.workflows.includes(run.workflow)) existing.workflows.push(run.workflow)
+      for (const ch of run.requiredChecks ?? []) {
+        if (!existing.missingRequiredChecks.includes(ch)) existing.missingRequiredChecks.push(ch)
+      }
+    }
+  }
+  const cancelledMainShas = [...cancelledShaMap.values()]
+
+  const discoveredRequiredWorkflows = [...discoveredRequiredSet].map((workflow) => ({
+    workflow,
+    checks: workflowToChecks.get(workflow) ?? [],
+    concurrencyMode: concurrencyByWorkflow.get(workflow)?.mode ?? ('serial' as const),
+    configured: configuredSet.has(workflow),
+  }))
+  const unwatchedRequiredWorkflows = discoveredRequiredWorkflows
+    .filter((w) => !w.configured)
+    .map(({ workflow, checks: wfChecks, concurrencyMode }) => ({
+      workflow,
+      checks: wfChecks,
+      concurrencyMode,
+    }))
+  const serialWorkflows = workflows
+    .filter((w) => w.concurrencyMode === 'serial')
+    .map((w) => ({
+      workflow: w.workflow,
+      required: w.role !== 'observed_push',
+      pinnedSerial: Boolean(w.pinnedSerial),
+      checks: w.requiredChecks ?? [],
+      cancelInProgress: Boolean(w.cancelInProgress),
+    }))
+  const workflowCoverage: MainWorkflowCoverage = {
+    protectionSource: protection.source,
+    requiredChecks: effectiveRequiredChecks,
+    configuredWorkflows: requiredWorkflows,
+    discoveredRequiredWorkflows,
+    unwatchedRequiredWorkflows,
+    externalRequiredChecks,
+    unmappedRequiredChecks,
+    serialWorkflows,
+  }
+
   return {
     safeToAdvance: !blocker,
     ...(blocker ?? {}),
     workflows,
+    workflowCoverage,
     cancelledMainRuns,
+    ...(cancelledMainShas.length ? { cancelledMainShas } : {}),
   }
 }
 
@@ -697,10 +1562,137 @@ export async function branchTip(get: Get, root: string, branch: string): Promise
   return sha
 }
 
+export const PR_EDIT_MAX_COMPARE_FILES = 300
+
+export type PullEditPath = 'incremental_edit' | 'replacement_from_main' | 'ineligible'
+
+export type PullEditFeasibility = {
+  editPath: PullEditPath
+  editEligible: boolean
+  prChangedFiles?: number
+  targetDivergenceCommits?: number
+  targetDivergenceFiles?: number
+  maxCompareFiles: number
+  reason?: string
+}
+
+export function assessPullEditPath(
+  p: {
+    number: number
+    source: string | null
+    author?: string
+    target: string
+    base: string
+    prBaseSha?: string
+    mergeable?: string
+    labels: readonly string[]
+    files?: readonly string[]
+    changedFiles?: number
+    nextAction?: string
+  },
+  defaultBranch: string,
+  policy: RepoPolicy,
+  options?: {
+    canEditPull?: boolean
+    targetDivergenceCommits?: number
+    targetDivergenceFiles?: number
+    targetDivergenceUnavailable?: boolean
+    targetDivergenceOutsidePaths?: readonly string[]
+  },
+): PullEditFeasibility {
+  const changedCount = p.changedFiles ?? p.files?.length
+  const baseInfo = {
+    ...(typeof changedCount === 'number' ? { prChangedFiles: changedCount } : {}),
+    ...(typeof options?.targetDivergenceCommits === 'number'
+      ? { targetDivergenceCommits: options.targetDivergenceCommits }
+      : {}),
+    ...(typeof options?.targetDivergenceFiles === 'number'
+      ? { targetDivergenceFiles: options.targetDivergenceFiles }
+      : {}),
+    maxCompareFiles: PR_EDIT_MAX_COMPARE_FILES,
+  }
+  if (
+    options?.canEditPull === false ||
+    p.source === null ||
+    !p.author ||
+    p.nextAction === 'Parked' ||
+    isExcludedPull(p.labels, policy) ||
+    isProtectedPullBranch(p.source, defaultBranch, policy)
+  ) {
+    return { editPath: 'ineligible', editEligible: false, ...baseInfo }
+  }
+  if (typeof changedCount === 'number' && changedCount >= PR_EDIT_MAX_COMPARE_FILES) {
+    return {
+      editPath: 'replacement_from_main',
+      editEligible: false,
+      ...baseInfo,
+      reason:
+        `PR #${p.number} touches ${changedCount} files (>= ${PR_EDIT_MAX_COMPARE_FILES} finish_pull compare limit); ` +
+        `keep the limit intact and route to a scoped replacement handoff based on current ${p.target} instead of in-place edit_pull.`,
+    }
+  }
+  if (options?.targetDivergenceUnavailable) {
+    return {
+      editPath: 'replacement_from_main',
+      editEligible: false,
+      ...baseInfo,
+      reason:
+        `Unable to verify ${p.target} divergence for PR #${p.number} via live compare; ` +
+        `fail closed against in-place edit_pull and refresh or route to a current-${p.target} replacement handoff.`,
+    }
+  }
+  if (
+    typeof options?.targetDivergenceFiles === 'number' &&
+    options.targetDivergenceFiles >= PR_EDIT_MAX_COMPARE_FILES
+  ) {
+    return {
+      editPath: 'replacement_from_main',
+      editEligible: false,
+      ...baseInfo,
+      reason:
+        `PR #${p.number} is ${options.targetDivergenceCommits ?? 'many'} commits behind ${p.target} ` +
+        `(>= ${options.targetDivergenceFiles} target-branch files changed, >= ${PR_EDIT_MAX_COMPARE_FILES} finish_pull compare limit); ` +
+        `merging ${p.target} into the existing branch cannot pass scoped verification. Use a current-${p.target} replacement handoff instead of edit_pull.`,
+    }
+  }
+  if (options?.targetDivergenceOutsidePaths?.length) {
+    return {
+      editPath: 'replacement_from_main',
+      editEligible: false,
+      ...baseInfo,
+      reason:
+        `Merging ${p.target} into conflicting PR #${p.number} would include ${options.targetDivergenceOutsidePaths.length} target-branch file(s) outside reserved edit paths (` +
+        `${options.targetDivergenceOutsidePaths.slice(0, 6).join(', ')}); use a current-${p.target} replacement handoff instead of edit_pull.`,
+    }
+  }
+  if (options?.targetDivergenceFiles === undefined && p.mergeable === 'CONFLICTING') {
+    return {
+      editPath: 'replacement_from_main',
+      editEligible: false,
+      ...baseInfo,
+      reason:
+        `PR #${p.number} has merge conflicts against ${p.target} (${p.base.slice(0, 7)}); ` +
+        `fast-forward conflict merge pulls diverged ${p.target} files into finish_pull's ${PR_EDIT_MAX_COMPARE_FILES}-file/scoped-paths guard. ` +
+        `Check exact divergence via bakery_gate or route to a current-${p.target} replacement handoff instead of edit_pull.`,
+    }
+  }
+  if (p.mergeable === 'UNKNOWN') {
+    return {
+      editPath: 'ineligible',
+      editEligible: false,
+      ...baseInfo,
+      reason: `PR #${p.number} mergeability is still computing on GitHub (UNKNOWN); inspect via bakery_gate before claiming edit_pull.`,
+    }
+  }
+  return { editPath: 'incremental_edit', editEligible: true, ...baseInfo }
+}
+
 export type PullSummary = {
   profile?: ReturnType<typeof profile>
   updatedAt?: string
   headAt?: string
+  headPushedAt?: string
+  changedFiles?: number
   train?: Signal
   mergeable?: string
   number: number
@@ -721,10 +1713,296 @@ export type PullSummary = {
   failedChecks: string[]
 }
 
-export function orderPulls(pulls: PullSummary[], branch: string, main?: string) {
+export type RepairPullFullCiStatus =
+  | 'ready_to_request_full_ci'
+  | 'verify_gate_before_full_ci'
+  | 'full_ci_already_requested'
+  | 'full_ci_completed'
+  | 'actual_test_failure'
+  | 'missing_required_checks'
+  | 'checks_pending'
+  | 'runs_unverified'
+  | 'checks_unverified'
+  | 'merge_conflicts'
+  | 'fork_not_eligible'
+  | 'draft'
+  | 'not_configured'
+
+export type RepairPullFullCiAssessment = {
+  status: RepairPullFullCiStatus
+  headSha: string
+  oncePerShaKey: string
+  fastChecksPassed: boolean
+  intentionalPolicyGateOnly: boolean
+  sameRepo: boolean
+  verifiedRuns: boolean
+  existingFullDispatchDetected: boolean
+  existingFullDispatchRunIds?: number[]
+  triggerLabel?: string
+  workflowName?: string
+  guidance: string
+}
+
+const ACTIVE_WORKFLOW_RUN_STATUSES = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested'])
+const FULL_CI_DISPATCH_EVENTS = new Set(['workflow_dispatch', 'labeled'])
+
+function isRepairPullLabels(labels: readonly string[]): boolean {
+  return labels.some((l) => /^(?:bakery:repair|queue:\s*repair)$/i.test(l.trim()))
+}
+
+// Distinguish intentional fast-only policy-gate failure (e.g. fast-only scope) from actual test failures
+// on an isolated repair PR, and guide the repository's configured full-CI trigger path at most once
+// per exact head SHA on same-repository PRs without auto-applying labels or dispatching workflows.
+export function assessRepairPullFullCi(input: {
+  repo: string
+  number: number
+  headSha: string
+  sameRepo: boolean
+  draft: boolean
+  conflicting?: boolean
+  labels: readonly string[]
+  checksClassification: string
+  hasNonPolicyGateFailure?: boolean
+  train?: Signal
+  deferredPolicy?: DeferredCheckPolicy
+  workflowRuns?: readonly {
+    id?: number
+    status?: string
+    conclusion?: string | null
+    event?: string
+    name?: string
+  }[] | null
+}): RepairPullFullCiAssessment {
+  const {
+    repo,
+    number,
+    headSha,
+    sameRepo,
+    draft,
+    conflicting,
+    labels,
+    checksClassification,
+    hasNonPolicyGateFailure,
+    train,
+    deferredPolicy,
+    workflowRuns,
+  } = input
+  const shortSha = headSha.slice(0, 7)
+  const oncePerShaKey = `${repo.toLowerCase()}#${number}@${headSha}`
+  const triggerLabel = deferredPolicy?.fullCiTriggerLabel?.trim() || undefined
+  const workflowName = deferredPolicy?.fullCiWorkflowName?.trim() || undefined
+  const customGuidance = deferredPolicy?.fullCiGuidance?.trim() || undefined
+  const verifiedRuns = Array.isArray(workflowRuns)
+  const hasTriggerLabel = Boolean(
+    triggerLabel && labels.some((l) => l.trim().toLowerCase() === triggerLabel.toLowerCase()),
+  )
+  const fastWorkflowNames = new Set(
+    (train?.policyGateRuns ?? [])
+      .filter((r) => r.kind === 'fast')
+      .map((r) => r.workflow?.trim().toLowerCase())
+      .filter((w): w is string => Boolean(w)),
+  )
+  const configuredWorkflow = workflowName?.toLowerCase()
+  const matchingFullRuns = Array.isArray(workflowRuns)
+    ? workflowRuns.filter((run) => {
+        const status = String(run.status ?? '').toLowerCase()
+        const conclusion = String(run.conclusion ?? '').toLowerCase()
+        const event = String(run.event ?? '').toLowerCase()
+        const name = String(run.name ?? '').trim().toLowerCase()
+        if (status === 'completed' && conclusion === 'cancelled') return false
+        if (FULL_CI_DISPATCH_EVENTS.has(event)) {
+          return configuredWorkflow ? !name || name === configuredWorkflow : true
+        }
+        if (event === 'pull_request_target') {
+          return configuredWorkflow ? name === configuredWorkflow : fastWorkflowNames.has(name)
+        }
+        if (
+          configuredWorkflow &&
+          name === configuredWorkflow &&
+          ((fastWorkflowNames.size > 0 && !fastWorkflowNames.has(configuredWorkflow)) ||
+            (train?.fast === 'passed' && ACTIVE_WORKFLOW_RUN_STATUSES.has(status)))
+        ) {
+          return true
+        }
+        if (train?.fast === 'passed' && ACTIVE_WORKFLOW_RUN_STATUSES.has(status) && fastWorkflowNames.has(name))
+          return true
+        return false
+      })
+    : []
+  const existingFullDispatchRunIds = matchingFullRuns
+    .map((r) => r.id)
+    .filter((id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0)
+  const hasFullRunOnHead = matchingFullRuns.length > 0
+  const hasVerifiedFullGate = Boolean(train?.policyGateRuns?.some((r) => r.kind === 'full'))
+  const existingFullDispatchDetected = hasTriggerLabel || hasFullRunOnHead || hasVerifiedFullGate
+  const base = {
+    headSha,
+    oncePerShaKey,
+    sameRepo,
+    verifiedRuns,
+    ...(existingFullDispatchRunIds.length ? { existingFullDispatchRunIds } : {}),
+    ...(triggerLabel ? { triggerLabel } : {}),
+    ...(workflowName ? { workflowName } : {}),
+  }
+
+  if (checksClassification === 'missing_required_checks') {
+    return {
+      ...base,
+      status: 'missing_required_checks',
+      fastChecksPassed: false,
+      intentionalPolicyGateOnly: false,
+      existingFullDispatchDetected,
+      guidance: `Required PR checks are missing on head ${shortSha}; inspect head checks before requesting full CI.`,
+    }
+  }
+  if (
+    train?.fast === 'failed' ||
+    Boolean(train?.previousFailure) ||
+    checksClassification === 'action_required' ||
+    (checksClassification === 'failed' && hasNonPolicyGateFailure === true)
+  ) {
+    return {
+      ...base,
+      status: 'actual_test_failure',
+      fastChecksPassed: false,
+      intentionalPolicyGateOnly: false,
+      existingFullDispatchDetected,
+      guidance: existingFullDispatchDetected
+        ? `Actual test or check failure on head ${shortSha} (existing full-CI dispatch already detected for ${oncePerShaKey}); inspect and fix failing checks instead of triggering duplicate full CI.`
+        : `Actual test or check failure on head ${shortSha}; inspect and fix failing checks instead of requesting full CI.`,
+    }
+  }
+  if (train?.fast === 'running' || checksClassification === 'pending') {
+    return {
+      ...base,
+      status: 'checks_pending',
+      fastChecksPassed: false,
+      intentionalPolicyGateOnly: false,
+      existingFullDispatchDetected,
+      guidance: `Checks are still running on head ${shortSha}; wait for completion before requesting full CI.`,
+    }
+  }
+  if (checksClassification === 'passed' || (train?.fast === 'passed' && train.scope === 'full')) {
+    return {
+      ...base,
+      status: 'full_ci_completed',
+      fastChecksPassed: true,
+      intentionalPolicyGateOnly: train?.scope === 'full',
+      existingFullDispatchDetected: true,
+      guidance: `Full CI already completed on head ${shortSha} (${oncePerShaKey}); do not trigger full CI again for this SHA.`,
+    }
+  }
+  if (
+    checksClassification === 'checks_passed_awaiting_integration_policy' &&
+    train?.fast === 'passed' &&
+    train.scope === 'fast'
+  ) {
+    if (!sameRepo) {
+      return {
+        ...base,
+        status: 'fork_not_eligible',
+        fastChecksPassed: true,
+        intentionalPolicyGateOnly: true,
+        existingFullDispatchDetected,
+        guidance: `Fast checks passed on head ${shortSha} (intentional policy gate only), but cross-repository repair PRs are not eligible for repository full-CI triggers; maintainer audit required.`,
+      }
+    }
+    if (draft) {
+      return {
+        ...base,
+        status: 'draft',
+        fastChecksPassed: true,
+        intentionalPolicyGateOnly: true,
+        existingFullDispatchDetected,
+        guidance: `Fast checks passed on head ${shortSha} (intentional policy gate only); mark the repair PR ready before requesting full CI.`,
+      }
+    }
+    if (conflicting) {
+      return {
+        ...base,
+        status: 'merge_conflicts',
+        fastChecksPassed: true,
+        intentionalPolicyGateOnly: true,
+        existingFullDispatchDetected,
+        guidance: `Fast checks passed on head ${shortSha} (intentional policy gate only), but the repair PR has merge conflicts; resolve conflicts before requesting full CI.`,
+      }
+    }
+    if (hasTriggerLabel || hasFullRunOnHead) {
+      return {
+        ...base,
+        status: 'full_ci_already_requested',
+        fastChecksPassed: true,
+        intentionalPolicyGateOnly: true,
+        existingFullDispatchDetected: true,
+        guidance: `Full CI was already requested or is running on head ${shortSha} (${oncePerShaKey}); do not trigger again for this exact SHA.`,
+      }
+    }
+    if (workflowRuns === null) {
+      return {
+        ...base,
+        status: 'runs_unverified',
+        fastChecksPassed: true,
+        intentionalPolicyGateOnly: true,
+        existingFullDispatchDetected,
+        guidance: `Fast checks passed on head ${shortSha} (intentional policy gate only), but existing workflow runs could not be verified; inspect runs before requesting full CI.`,
+      }
+    }
+    if (!triggerLabel && !workflowName && !customGuidance) {
+      return {
+        ...base,
+        status: 'not_configured',
+        fastChecksPassed: true,
+        intentionalPolicyGateOnly: true,
+        existingFullDispatchDetected,
+        guidance: `Fast checks passed on head ${shortSha} and only the intentional fast policy gate failed (not a test failure). Configure deferredCheckPolicy.fullCiTriggerLabel or fullCiGuidance in the repository policy to specify the approved full-CI path.`,
+      }
+    }
+    const triggerDetail = [
+      triggerLabel ? `apply label "${triggerLabel}"` : null,
+      workflowName ? `workflow "${workflowName}"` : null,
+      customGuidance ?? null,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    if (!verifiedRuns) {
+      return {
+        ...base,
+        status: 'verify_gate_before_full_ci',
+        fastChecksPassed: true,
+        intentionalPolicyGateOnly: true,
+        existingFullDispatchDetected,
+        guidance: `Fast checks passed on head ${shortSha}; only the intentional fast policy gate failed (not a test failure). Confirm via bakery_gate (required checks and no duplicate full run on this head) before requesting the approved full-CI path once for this exact SHA (${oncePerShaKey}): ${triggerDetail}.`,
+      }
+    }
+    return {
+      ...base,
+      status: 'ready_to_request_full_ci',
+      fastChecksPassed: true,
+      intentionalPolicyGateOnly: true,
+      existingFullDispatchDetected: false,
+      guidance: `Fast checks passed on head ${shortSha}; only the intentional fast policy gate failed (not a test failure). Request the approved full-CI path once for this exact SHA (${oncePerShaKey}): ${triggerDetail}.`,
+    }
+  }
+  return {
+    ...base,
+    status: 'checks_unverified',
+    fastChecksPassed: false,
+    intentionalPolicyGateOnly: false,
+    existingFullDispatchDetected,
+    guidance: `Check evidence on head ${shortSha} is incomplete or unverified; inspect head checks before requesting full CI.`,
+  }
+}
+
+export function orderPulls(
+  pulls: PullSummary[],
+  branch: string,
+  main?: string,
+  policy?: RepoPolicy | null,
+  repo?: string,
+) {
   const touched = new Map<string, number[]>()
   for (const p of pulls) {
-    if (p.labels.includes('queue: waiting')) continue
+    if (isExcludedPull(p.labels, policy)) continue
     for (const file of p.files ?? []) {
       const others = touched.get(file) ?? []
       others.push(p.number)
@@ -740,8 +2018,9 @@ export function orderPulls(pulls: PullSummary[], branch: string, main?: string) 
     const blocker = parents.has(p.source)
     const failed = ['FAILURE', 'ERROR'].includes(p.ci)
     const changes = p.review === 'CHANGES_REQUESTED'
-    const advice = p.train && trainAction(p.train, p.labels, p.mergeable, p.review)
-    const action = p.labels.includes('queue: waiting') ? 'Parked' : advice
+    const parked = isExcludedPull(p.labels, policy)
+    const advice = p.train && trainAction(p.train, p.labels, p.mergeable, p.review, policy)
+    const action = parked ? 'Parked' : advice
       ? p.target !== branch && (advice === 'Request independent queue approval' || advice === 'Verify approval on head')
         ? dependsOn.length ? 'Check parent #' + dependsOn.join(', #') : 'Verify target'
         : advice
@@ -768,9 +2047,35 @@ export function orderPulls(pulls: PullSummary[], branch: string, main?: string) 
       ? 'Verify impact before approval' : action
     const age = Date.parse(p.headAt ?? p.updatedAt)
     const waitingHours = Number.isFinite(age) ? Math.max(0, Math.floor((Date.now()-age)/3600000)) : null
-    const rank = !p.train ? (blocker ? 0 : p.draft || dependsOn.length ? 3 : failed || changes ? 1 : 2)
-      : action === 'Parked' ? 9 : moved || blocker || (overlaps.length && p.mergeable === 'CONFLICTING') ? 0 : action === 'Verify approval on head' ? 1
+    const rank = action === 'Parked' ? 9
+      : !p.train ? (blocker ? 0 : p.draft || dependsOn.length ? 3 : failed || changes ? 1 : 2)
+      : moved || blocker || (overlaps.length && p.mergeable === 'CONFLICTING') ? 0 : action === 'Verify approval on head' ? 1
       : action === 'Request independent queue approval' ? 2 : action === 'Track checks' ? 5 : 3
+    const repairFullCi =
+      !parked && policy?.deferredCheckPolicy && p.target === branch && isRepairPullLabels(p.labels)
+        ? assessRepairPullFullCi({
+            repo: repo ?? 'repository',
+            number: p.number,
+            headSha: p.head,
+            sameRepo: p.source !== null,
+            draft: Boolean(p.draft),
+            conflicting: p.mergeable === 'CONFLICTING',
+            labels: p.labels,
+            checksClassification:
+              p.train?.fast === 'passed' && !p.train.previousFailure
+                ? 'checks_passed_awaiting_integration_policy'
+                : p.train?.fast === 'failed' || Boolean(p.train?.previousFailure) || failed
+                  ? 'failed'
+                  : p.train?.fast === 'running' || p.ci === 'PENDING' || p.ci === 'EXPECTED'
+                    ? 'pending'
+                    : p.ci === 'SUCCESS'
+                      ? 'passed'
+                      : 'unknown',
+            hasNonPolicyGateFailure: p.failedChecks.some((name) => name !== policy.deferredCheckPolicy!.checkName),
+            train: p.train,
+            deferredPolicy: policy.deferredCheckPolicy,
+          })
+        : undefined
     return {
       ...p,
       dependsOn,
@@ -778,6 +2083,7 @@ export function orderPulls(pulls: PullSummary[], branch: string, main?: string) 
       waitingHours,
       blocker,
       nextAction,
+      ...(repairFullCi ? { repairFullCi } : {}),
       rank,
       weight: !p.train ? 0 : waitingHours >= 12 ? -1 :
         p.profile?.size === 'S' && p.profile.risk === 'Low risk' ? 0 : 1,
@@ -787,12 +2093,198 @@ export function orderPulls(pulls: PullSummary[], branch: string, main?: string) 
     (a.train && b.train ? a.number - b.number : b.number - a.number)).map(({ rank, weight, ...p }) => p)
 }
 
-export async function openPulls(
+async function fetchExtraPullFiles(
+  nodes: {
+    number: number
+    headRefOid: string
+    baseRefOid: string
+    files?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string } }
+  }[],
+  query: (fields: string, cursor?: string) => Promise<any>,
+) {
+  const extraFiles = new Map<number, string[]>()
+  await Promise.all(
+    nodes
+      .filter((p) => p.files?.pageInfo?.hasNextPage)
+      .map(async (p) => {
+        const more: string[] = []
+        let page = p.files!.pageInfo!
+        while (page?.hasNextPage) {
+          const next = await query(
+            `pullRequest(number:${p.number}){headRefOid baseRefOid files(first:100,after:$cursor){nodes{path} pageInfo{hasNextPage endCursor}}}`,
+            page.endCursor,
+          )
+          const pr = next.pullRequest
+          if (
+            !pr?.files ||
+            pr.headRefOid !== p.headRefOid ||
+            pr.baseRefOid !== p.baseRefOid ||
+            pr.files.pageInfo.endCursor === page.endCursor
+          )
+            throw Error('Pull request changed. Refresh before assigning work.')
+          more.push(...pr.files.nodes.map((f: { path: string }) => f.path))
+          page = pr.files.pageInfo
+        }
+        extraFiles.set(p.number, more)
+      }),
+  )
+  return extraFiles
+}
+
+// Lightweight open-PR link/file inventory for claim, renew, and build scheduling paths.
+// Omits expensive GraphQL fields (`mergeable`, `statusCheckRollup.contexts`, `labels`) that trigger
+// GitHub's secondary GraphQL rate limit under concurrent multi-slot worker fleets, while preserving
+// full fail-closed file-count, pagination, and closing-issue truncation checks.
+export async function openPullLinks(
   get: Get,
   repo: string,
   query?: (fields: string, cursor?: string) => Promise<any>,
 ) {
-  const native = repo.toLowerCase() === bakeNative
+  const pulls = new Map<
+    number,
+    {
+      number: number
+      head: string
+      base: string
+      prBaseSha: string
+      target: string
+      files: string[]
+      issues: number[]
+    }
+  >()
+  let cursor: string | undefined
+  let truncated = false
+  for (let page = 1; ; page++) {
+    if (!query) {
+      const batch: Pull[] = await get('repos/' + repo + '/pulls?state=open&per_page=100&page=' + page)
+      if (batch.length) truncated = true
+      for (const p of batch)
+        pulls.set(p.number, {
+          number: p.number,
+          head: p.head.sha,
+          base: p.base.sha,
+          prBaseSha: p.base.sha,
+          target: p.base.ref,
+          files: [],
+          issues: [],
+        })
+      if (batch.length < 100) break
+      continue
+    }
+    const { pullRequests } = await query(
+      `pullRequests(first:25,states:OPEN${cursor ? ',after:$cursor' : ''}){
+      pageInfo{hasNextPage endCursor} nodes{
+        number headRefOid baseRefOid baseRefName baseRef{target{oid}}
+        changedFiles files(first:100){nodes{path} pageInfo{hasNextPage endCursor}}
+        closingIssuesReferences(first:50){pageInfo{hasNextPage} nodes{number repository{nameWithOwner}}}
+      }}`,
+      cursor,
+    )
+    const extraFiles = await fetchExtraPullFiles(pullRequests.nodes, query)
+    for (const p of pullRequests.nodes) {
+      const files: string[] = [...(p.files?.nodes ?? []).map((f: { path: string }) => f.path), ...(extraFiles.get(p.number) ?? [])]
+      if (
+        typeof p.changedFiles === 'number' &&
+        (files.length !== p.changedFiles || new Set(files).size !== files.length)
+      )
+        truncated = true
+      if (p.closingIssuesReferences?.pageInfo?.hasNextPage) truncated = true
+      pulls.set(p.number, {
+        number: p.number,
+        head: p.headRefOid,
+        base: p.baseRef?.target?.oid ?? p.baseRefOid,
+        prBaseSha: p.baseRefOid,
+        target: p.baseRefName,
+        files,
+        issues: (p.closingIssuesReferences?.nodes ?? [])
+          .filter((i: { repository: { nameWithOwner: string } }) => i.repository.nameWithOwner.toLowerCase() === repo.toLowerCase())
+          .map((i: { number: number }) => i.number),
+      })
+    }
+    if (!pullRequests.pageInfo.hasNextPage) break
+    if (!pullRequests.pageInfo.endCursor || cursor === pullRequests.pageInfo.endCursor)
+      throw Error('Refresh pull requests.')
+    cursor = pullRequests.pageInfo.endCursor
+  }
+  return { rows: [...pulls.values()], truncated }
+}
+
+async function reconcileRestPolicyGateRuns(
+  get: Get,
+  root: string,
+  head: Awaited<ReturnType<typeof checks>>,
+  train: Signal,
+  deferredPolicy: DeferredCheckPolicy,
+  options?: { confirmed?: boolean; reviewUnknown?: boolean },
+): Promise<Signal> {
+  const expectedApp = deferredPolicy.appSlug ?? 'github-actions'
+  const gates = head.problems.filter(
+    (c) => c.kind === 'check_run' && c.name === deferredPolicy.checkName && c.result === 'failure',
+  )
+  const verifiedGates = new Map<number, 'fast' | 'full'>()
+  const verifiedRuns = [...(train.policyGateRuns ?? [])]
+  for (const run of verifiedRuns) {
+    if (typeof run.checkRunId === 'number') verifiedGates.set(run.checkRunId, run.kind)
+  }
+  // GitHub GraphQL statusCheckRollup deduplicates same-named check runs across workflow suites
+  // (e.g. fast PR run + full CI run on the same head). Verify every additional REST policy-gate
+  // check run directly via its configured app slug and /check-runs/{id}/annotations.
+  const extraGates = gates.filter((g) => typeof g.id === 'number' && !verifiedGates.has(g.id))
+  if (extraGates.length) {
+    await Promise.all(
+      extraGates.map(async (g) => {
+        if (g.app !== expectedApp) return
+        try {
+          const notes = await get(root + '/check-runs/' + g.id + '/annotations?per_page=50')
+          if (!Array.isArray(notes) || notes.length >= 50) return
+          const kind = policyGateMessageKind(
+            notes.map((n: { message?: unknown }) => (typeof n?.message === 'string' ? n.message : '')),
+            deferredPolicy,
+          )
+          if (kind) {
+            verifiedGates.set(g.id, kind)
+            verifiedRuns.push({ kind, checkRunId: g.id, workflowRunId: null, workflow: null })
+          }
+        } catch {
+          // Fail closed if annotations cannot be read.
+        }
+      }),
+    )
+  }
+  const restGateIds = new Set(gates.map((g) => g.id).filter((id): id is number => typeof id === 'number'))
+  const idsMatch =
+    gates.length >= 1 &&
+    restGateIds.size === gates.length &&
+    gates.every((g) => typeof g.id === 'number' && verifiedGates.has(g.id))
+  const nonGateProblem = head.problems.some(
+    (c) =>
+      !gates.includes(c) &&
+      !(deferredPolicy.trainStatusContext && c.name === deferredPolicy.trainStatusContext && train.previousFailure),
+  )
+  const confirmed = options?.confirmed ?? true
+  const reviewUnknown = options?.reviewUnknown ?? false
+  if (!confirmed || head.state !== 'failed' || !idsMatch || reviewUnknown || nonGateProblem) {
+    return { ...train, fast: 'unknown', scope: 'unknown' }
+  }
+  const hasFull = gates.some((g) => verifiedGates.get(g.id) === 'full')
+  return {
+    ...train,
+    scope: hasFull ? 'full' : 'fast',
+    policyGateCount: gates.length,
+    policyGateRuns: verifiedRuns.filter((r) => typeof r.checkRunId === 'number' && restGateIds.has(r.checkRunId)),
+  }
+}
+
+export async function openPulls(
+  get: Get,
+  repo: string,
+  query?: (fields: string, cursor?: string) => Promise<any>,
+  options?: { policy?: RepoPolicy },
+) {
+  const policy = options?.policy ?? repoPolicy(repo)
+  const deferredPolicy = policy.deferredCheckPolicy
+  const trainEnabled = Boolean(policy.trainPolicy || deferredPolicy)
+  const trainPrefix = deferredPolicy?.trainBranchPrefix ?? 'train/'
   const pulls = new Map<number, PullSummary>()
   let cursor: string | undefined
   let truncated = false
@@ -821,45 +2313,20 @@ export async function openPulls(
       continue
     }
     const { pullRequests } = await query(
-      `pullRequests(first:50,states:OPEN${cursor ? ',after:$cursor' : ''}){
+      `pullRequests(first:25,states:OPEN${cursor ? ',after:$cursor' : ''}){
       pageInfo{hasNextPage endCursor} nodes{
         number title url author{login} isDraft headRefOid baseRefOid baseRefName headRefName isCrossRepository
-        labels(first:100){nodes{name}} reviewDecision baseRef{target{oid}} ${native ? 'mergeable' : ''}
+        labels(first:100){nodes{name}} reviewDecision baseRef{target{oid}} mergeable
         additions deletions updatedAt changedFiles files(first:100){nodes{path} pageInfo{hasNextPage endCursor}}
         closingIssuesReferences(first:50){pageInfo{hasNextPage} nodes{number repository{nameWithOwner}}}
-        commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(last:100){
+        commits(last:1){nodes{commit{oid committedDate pushedDate statusCheckRollup{state contexts(last:100){
           pageInfo{hasPreviousPage}
-          nodes{... on CheckRun{name conclusion ${native ? checkFields : ''}} ... on StatusContext{context state ${native ? 'description' : ''}}}
+          nodes{... on CheckRun{name conclusion ${trainEnabled ? checkFields : ''}} ... on StatusContext{context state ${trainEnabled ? 'description' : ''}}}
         }}}}}
       }}`,
       cursor,
     )
-    const extraFiles = new Map<number, string[]>()
-    await Promise.all(
-      pullRequests.nodes
-        .filter((p) => p.files?.pageInfo?.hasNextPage)
-        .map(async (p) => {
-          const more: string[] = []
-          let page = p.files.pageInfo
-          while (page?.hasNextPage) {
-            const next = await query(
-              `pullRequest(number:${p.number}){headRefOid baseRefOid files(first:100,after:$cursor){nodes{path} pageInfo{hasNextPage endCursor}}}`,
-              page.endCursor,
-            )
-            const pr = next.pullRequest
-            if (
-              !pr?.files ||
-              pr.headRefOid !== p.headRefOid ||
-              pr.baseRefOid !== p.baseRefOid ||
-              pr.files.pageInfo.endCursor === page.endCursor
-            )
-              throw Error('Pull request changed. Refresh before assigning work.')
-            more.push(...pr.files.nodes.map((f) => f.path))
-            page = pr.files.pageInfo
-          }
-          extraFiles.set(p.number, more)
-        }),
-    )
+    const extraFiles = await fetchExtraPullFiles(pullRequests.nodes, query)
     for (const p of pullRequests.nodes) {
       const files: string[] = [...(p.files?.nodes ?? []).map((f) => f.path), ...(extraFiles.get(p.number) ?? [])]
       if (
@@ -869,8 +2336,41 @@ export async function openPulls(
         truncated = true
       const commit = p.commits.nodes[0]?.commit
       const contexts = commit?.statusCheckRollup?.contexts
-      const train = native && commit?.oid === p.headRefOid && contexts && !p.headRefName.startsWith('train/')
-        ? trainSignal(contexts.nodes, !contexts.pageInfo.hasPreviousPage, p.headRefName) : undefined
+      const prLabels = p.labels.nodes.map((l) => l.name)
+      let train =
+        deferredPolicy && commit?.oid === p.headRefOid && contexts && !p.headRefName.startsWith(trainPrefix)
+          ? trainSignal(contexts.nodes, !contexts.pageInfo.hasPreviousPage, p.headRefName, deferredPolicy)
+          : undefined
+      // GraphQL statusCheckRollup collapses same-named CI gate check runs across fast + full suites on
+      // the same head. For repair PRs or PRs carrying the configured full-CI trigger label, reconcile
+      // against REST /check-runs + annotations so manual/full-dispatch gate runs are visible on next/train.
+      const triggerLabel = deferredPolicy?.fullCiTriggerLabel?.trim().toLowerCase()
+      const checkRestFullGate = Boolean(
+        deferredPolicy?.fullPattern &&
+          train &&
+          train.fast === 'passed' &&
+          train.scope === 'fast' &&
+          (isRepairPullLabels(prLabels) ||
+            (triggerLabel && prLabels.some((l) => l.trim().toLowerCase() === triggerLabel))),
+      )
+      if (checkRestFullGate && deferredPolicy && train) {
+        try {
+          const restHead = await checks(get, 'repos/' + repo, p.headRefOid, {
+            policyCheckName: deferredPolicy.checkName,
+          })
+          const passedNames = contexts
+            ? dedupeSupersededCheckRuns(contexts.nodes, deferredPolicy.checkName)
+                .filter((c) => c.name && c.conclusion === 'SUCCESS')
+                .map((c) => c.name!)
+            : []
+          const confirmed = passedNames.length > 0 && passedNames.every((name) => restHead.passed.includes(name))
+          train = await reconcileRestPolicyGateRuns(get, 'repos/' + repo, restHead, train, deferredPolicy, {
+            confirmed,
+          })
+        } catch {
+          // Keep GraphQL fast signal without claiming full scope if REST reconciliation is unavailable.
+        }
+      }
       if (p.closingIssuesReferences.pageInfo.hasNextPage) truncated = true
       pulls.set(p.number, {
         number: p.number,
@@ -878,25 +2378,31 @@ export async function openPulls(
         url: p.url,
         updatedAt: p.updatedAt,
         headAt: commit?.committedDate,
+        ...(commit?.pushedDate ? { headPushedAt: commit.pushedDate } : {}),
         profile: files.length === p.changedFiles && Number.isSafeInteger(p.additions + p.deletions)
           ? profile(files, p.additions + p.deletions) : undefined,
-        ...(train ? { train, mergeable: p.mergeable } : {}),
+        ...(train ? { train } : {}),
+        ...(p.mergeable ? { mergeable: p.mergeable } : {}),
         author: p.author?.login,
         draft: p.isDraft,
         files,
+        ...(typeof p.changedFiles === 'number' ? { changedFiles: p.changedFiles } : {}),
         head: p.headRefOid,
         base: p.baseRef?.target?.oid ?? p.baseRefOid,
         prBaseSha: p.baseRefOid,
         target: p.baseRefName,
         source: p.isCrossRepository ? null : p.headRefName,
-        labels: p.labels.nodes.map((l) => l.name),
+        labels: prLabels,
         issues: p.closingIssuesReferences.nodes
           .filter((i) => i.repository.nameWithOwner.toLowerCase() === repo.toLowerCase())
           .map((i) => i.number),
         ci: commit?.oid === p.headRefOid ? (commit?.statusCheckRollup?.state ?? 'UNKNOWN') : 'UNKNOWN',
         failedChecks:
           commit?.oid === p.headRefOid
-            ? (commit?.statusCheckRollup?.contexts.nodes
+            ? (dedupeSupersededCheckRuns(
+                commit?.statusCheckRollup?.contexts.nodes ?? [],
+                deferredPolicy?.checkName,
+              )
                 .filter((c) =>
                   ['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(
                     c.conclusion ?? c.state,
@@ -915,32 +2421,82 @@ export async function openPulls(
   return { rows: [...pulls.values()], truncated }
 }
 
-export async function overview(get: Get, repo: string, query?: Parameters<typeof openPulls>[2]) {
+export async function overview(
+  get: Get,
+  repo: string,
+  query?: Parameters<typeof openPulls>[2],
+  options?: { policy?: RepoPolicy; linksOnly?: boolean },
+) {
   const root = 'repos/' + repo
+  const policy = options?.policy ?? repoPolicy(repo)
+  const trainEnabled = Boolean(policy.trainPolicy || policy.deferredCheckPolicy)
   const { default_branch: branch } = await get(root)
   const [baseSha, pulls] = await Promise.all([
     branchTip(get, root, branch),
-    openPulls(get, repo, query),
+    options?.linksOnly
+      ? openPullLinks(get, repo, query)
+      : openPulls(get, repo, query, { policy }),
   ])
-  const main = await mainChecks(get, root, baseSha, repo, branch)
-  if (query && repo.toLowerCase() === bakeNative) {
+  const main = await mainChecks(get, root, baseSha, repo, branch, {
+    requiredMainWorkflows: policy.requiredMainWorkflows,
+    requiredMainChecks: policy.requiredMainChecks,
+  })
+  if (query && trainEnabled && !options?.linksOnly) {
     const currentSha = await branchTip(get, root, branch)
     if (currentSha !== main.sha) throw Error('Default branch moved during sync. Refresh before assigning work.')
   }
-  return { branch, main, truncated: pulls.truncated, pulls: orderPulls(pulls.rows, branch, repo.toLowerCase() === bakeNative ? main.sha : undefined) }
+  const summaries: PullSummary[] = options?.linksOnly
+    ? pulls.rows.map((p) => ({
+        number: p.number,
+        title: '',
+        url: '',
+        author: '',
+        draft: false,
+        head: p.head,
+        base: p.base,
+        prBaseSha: p.prBaseSha,
+        target: p.target,
+        source: null,
+        labels: [],
+        files: p.files,
+        issues: p.issues,
+        failedChecks: [],
+        ci: 'UNKNOWN',
+        review: 'UNKNOWN',
+      }))
+    : (pulls.rows as PullSummary[])
+  return {
+    branch,
+    main,
+    truncated: pulls.truncated,
+    pulls: orderPulls(summaries, branch, trainEnabled ? main.sha : undefined, policy, repo),
+  }
 }
 
-export async function gate(get: Get, repo: string, number: number, query?: Parameters<typeof openPulls>[2]) {
+export async function gate(
+  get: Get,
+  repo: string,
+  number: number,
+  query?: Parameters<typeof openPulls>[2],
+  options?: { policy?: RepoPolicy },
+) {
   const root = 'repos/' + repo
   const path = root + '/pulls/' + number
+  const policy = options?.policy ?? repoPolicy(repo)
+  const deferredPolicy = policy.deferredCheckPolicy
+  const trainPrefix = deferredPolicy?.trainBranchPrefix ?? 'train/'
+  const requiredPrChecks = policy.requiredPrChecks ?? []
   const [meta, pr]: [{ default_branch: string }, Pull] = await Promise.all([get(root), get(path)])
   const base = await branchTip(get, root, meta.default_branch)
   const targetSha =
     pr.base.ref === meta.default_branch ? base : await branchTip(get, root, pr.base.ref)
   const target = { branch: pr.base.ref, sha: targetSha, prBaseSha: pr.base.sha }
   const [main, head, reviews] = await Promise.all([
-    mainChecks(get, root, base, repo, meta.default_branch),
-    checks(get, root, pr.head.sha),
+    mainChecks(get, root, base, repo, meta.default_branch, {
+      requiredMainWorkflows: policy.requiredMainWorkflows,
+      requiredMainChecks: policy.requiredMainChecks,
+    }),
+    checks(get, root, pr.head.sha, { policyCheckName: deferredPolicy?.checkName }),
     get(path + '/reviews?per_page=100'),
   ])
   const latest = new Map<string, { state: string; commit_id: string }>()
@@ -969,7 +2525,7 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
   }
   let train: Signal | undefined
   let confirmed = false
-  if (repo === bakeNative && query && pr.state === 'open' && !pr.head.ref.startsWith('train/')) {
+  if (deferredPolicy && query && pr.state === 'open' && !pr.head.ref.startsWith(trainPrefix)) {
     const { pullRequest } = await query(`pullRequest(number:${number}){commits(last:1){nodes{commit{oid
       statusCheckRollup{contexts(last:100){pageInfo{hasPreviousPage} nodes{
         ... on CheckRun{name conclusion ${checkFields}} ... on StatusContext{context state description}
@@ -977,63 +2533,18 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
     const commit = pullRequest?.commits.nodes[0]?.commit
     const contexts = commit?.statusCheckRollup?.contexts
     if (commit?.oid === head.sha && contexts) {
-      train = trainSignal(contexts.nodes, !contexts.pageInfo.hasPreviousPage, pr.head.ref)
-      const passed = contexts.nodes.filter(c => c.name && c.conclusion === 'SUCCESS')
-      confirmed = passed.length > 0 && passed.every(c => head.passed.includes(c.name))
+      train = trainSignal(contexts.nodes, !contexts.pageInfo.hasPreviousPage, pr.head.ref, deferredPolicy)
+      const passed = dedupeSupersededCheckRuns(contexts.nodes, deferredPolicy.checkName).filter(
+        (c) => c.name && c.conclusion === 'SUCCESS',
+      )
+      confirmed = passed.length > 0 && passed.every((c) => head.passed.includes(c.name))
     }
   }
-  if (train && train.fast === 'passed') {
-    const gates = head.problems.filter(
-      (c) => c.kind === 'check_run' && c.name === 'CI gate' && c.result === 'failure',
-    )
-    const verifiedGates = new Map<number, 'fast' | 'full'>()
-    const verifiedRuns = [...(train.policyGateRuns ?? [])]
-    for (const run of verifiedRuns) {
-      if (typeof run.checkRunId === 'number') verifiedGates.set(run.checkRunId, run.kind)
-    }
-    // GitHub GraphQL statusCheckRollup deduplicates same-named check runs across workflow suites
-    // (e.g. fast PR run + full CI run on the same head). Verify every additional REST CI gate
-    // check run directly via its GitHub Actions app slug and /check-runs/{id}/annotations.
-    const extraGates = gates.filter((g) => typeof g.id === 'number' && !verifiedGates.has(g.id))
-    if (extraGates.length) {
-      await Promise.all(
-        extraGates.map(async (g) => {
-          if (g.app !== 'github-actions') return
-          try {
-            const notes = await get(root + '/check-runs/' + g.id + '/annotations?per_page=50')
-            if (!Array.isArray(notes) || notes.length >= 50) return
-            const kind = policyGateMessageKind(
-              notes.map((n: { message?: unknown }) => (typeof n?.message === 'string' ? n.message : '')),
-            )
-            if (kind) {
-              verifiedGates.set(g.id, kind)
-              verifiedRuns.push({ kind, checkRunId: g.id, workflowRunId: null, workflow: null })
-            }
-          } catch {
-            // Fail closed if annotations cannot be read.
-          }
-        }),
-      )
-    }
-    const restGateIds = new Set(gates.map((g) => g.id).filter((id): id is number => typeof id === 'number'))
-    const idsMatch =
-      gates.length >= 1 &&
-      restGateIds.size === gates.length &&
-      gates.every((g) => typeof g.id === 'number' && verifiedGates.has(g.id))
-    const nonGateProblem = head.problems.some(
-      (c) => !gates.includes(c) && !(c.name === 'merge-keeper/train' && train.previousFailure),
-    )
-    if (!confirmed || head.state !== 'failed' || !idsMatch || review === 'unknown' || nonGateProblem) {
-      train = { ...train, fast: 'unknown', scope: 'unknown' }
-    } else {
-      const hasFull = gates.some((g) => verifiedGates.get(g.id) === 'full')
-      train = {
-        ...train,
-        scope: hasFull ? 'full' : 'fast',
-        policyGateCount: gates.length,
-        policyGateRuns: verifiedRuns.filter((r) => typeof r.checkRunId === 'number' && restGateIds.has(r.checkRunId)),
-      }
-    }
+  if (deferredPolicy && train && train.fast === 'passed') {
+    train = await reconcileRestPolicyGateRuns(get, root, head, train, deferredPolicy, {
+      confirmed,
+      reviewUnknown: review === 'unknown',
+    })
   }
   const [now, branchNow] = await Promise.all([get(path), branchTip(get, root, meta.default_branch)])
   const targetNow =
@@ -1073,12 +2584,12 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
                     : 'verify_integration_on_current_base'
   const labels = (now.labels ?? []).map((l: { name: string }) => l.name)
   const missingRequiredChecks =
-    repo.toLowerCase() === bakeNative && pr.state === 'open' && target.branch === meta.default_branch
-      ? REQUIRED_PR_CHECKS.filter(
+    requiredPrChecks.length && pr.state === 'open' && target.branch === meta.default_branch
+      ? requiredPrChecks.filter(
           (name) =>
             !(head.passed ?? []).includes(name) &&
             !head.problems.some((p) => p.name === name) &&
-            !(name === 'CI gate' && train?.fast === 'passed'),
+            !(deferredPolicy && name === deferredPolicy.checkName && train?.fast === 'passed'),
         )
       : []
   const checksClassification =
@@ -1091,22 +2602,134 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
         : head.state
   const effectiveNext =
     !stale && checksClassification === 'missing_required_checks' ? 'inspect_head_checks' : next
+  let editFeasibility: PullEditFeasibility | undefined
+  if (!stale && now.state === 'open') {
+    const sameRepo = String(now.head?.repo?.full_name ?? '').toLowerCase() === repo.toLowerCase()
+    const prChangedFiles = typeof now.changed_files === 'number' ? now.changed_files : undefined
+    let targetDivergenceCommits: number | undefined
+    let targetDivergenceFiles: number | undefined
+    let targetDivergenceUnavailable = false
+    if (
+      sameRepo &&
+      (now.mergeable !== true || now.mergeable_state === 'dirty' || now.mergeable_state === 'unknown') &&
+      (prChangedFiles === undefined || prChangedFiles < PR_EDIT_MAX_COMPARE_FILES)
+    ) {
+      try {
+        const behindCmp = await get(
+          root +
+            '/compare/' +
+            encodeURIComponent(now.head.sha) +
+            '...' +
+            encodeURIComponent(targetNow) +
+            '?per_page=1',
+        )
+        if (typeof behindCmp?.ahead_by === 'number') targetDivergenceCommits = behindCmp.ahead_by
+        if (Array.isArray(behindCmp?.files)) {
+          targetDivergenceFiles = behindCmp.files.length
+        } else {
+          targetDivergenceUnavailable = true
+        }
+      } catch {
+        targetDivergenceUnavailable = true
+      }
+    }
+    editFeasibility = assessPullEditPath(
+      {
+        number,
+        source: sameRepo ? String(now.head?.ref ?? '') || null : null,
+        author: now.user?.login,
+        target: now.base.ref,
+        base: targetNow,
+        prBaseSha: now.base.sha,
+        mergeable: now.mergeable === true ? 'MERGEABLE' : now.mergeable === false ? 'CONFLICTING' : 'UNKNOWN',
+        labels,
+        changedFiles: prChangedFiles,
+      },
+      meta.default_branch,
+      policy,
+      {
+        ...(targetDivergenceCommits !== undefined ? { targetDivergenceCommits } : {}),
+        ...(targetDivergenceFiles !== undefined ? { targetDivergenceFiles } : {}),
+        ...(targetDivergenceUnavailable ? { targetDivergenceUnavailable: true } : {}),
+      },
+    )
+  }
+  const repairAuditOnly = isRepairPullLabels(labels)
+  let repairFullCi: RepairPullFullCiAssessment | undefined
+  if (
+    !stale &&
+    now.state === 'open' &&
+    now.base.ref === meta.default_branch &&
+    !isExcludedPull(labels, policy) &&
+    repairAuditOnly &&
+    deferredPolicy
+  ) {
+    const sameRepo = String(now.head?.repo?.full_name ?? '').toLowerCase() === repo.toLowerCase()
+    const hasConfiguredFullCi = Boolean(
+      deferredPolicy.fullCiTriggerLabel || deferredPolicy.fullCiWorkflowName || deferredPolicy.fullCiGuidance,
+    )
+    let headWorkflowRuns:
+      | { id?: number; status?: string; conclusion?: string | null; event?: string; name?: string; head_sha?: string }[]
+      | null
+      | undefined
+    if (sameRepo && hasConfiguredFullCi) {
+      try {
+        const runsRes = await get(root + '/actions/runs?head_sha=' + encodeURIComponent(now.head.sha) + '&per_page=100')
+        const runs = Array.isArray(runsRes?.workflow_runs)
+          ? (runsRes.workflow_runs as {
+              id?: number
+              status?: string
+              conclusion?: string | null
+              event?: string
+              name?: string
+              head_sha?: string
+            }[])
+          : null
+        const total = typeof runsRes?.total_count === 'number' ? runsRes.total_count : runs?.length ?? 0
+        headWorkflowRuns =
+          runs && runs.length < 100 && total <= runs.length
+            ? runs.filter((r) => !r.head_sha || r.head_sha.toLowerCase() === now.head.sha.toLowerCase())
+            : null
+      } catch {
+        headWorkflowRuns = null
+      }
+    }
+    repairFullCi = assessRepairPullFullCi({
+      repo,
+      number,
+      headSha: now.head.sha,
+      sameRepo,
+      draft: Boolean(now.draft),
+      conflicting: now.mergeable === false,
+      labels,
+      checksClassification,
+      hasNonPolicyGateFailure: head.problems.some(
+        (p) => p.name !== deferredPolicy.checkName && p.result !== 'pending',
+      ),
+      train,
+      deferredPolicy,
+      workflowRuns: headWorkflowRuns,
+    })
+  }
   return {
     number,
+    defaultBranch: meta.default_branch,
     target,
     main,
     head,
     review,
     checksClassification,
     ...(missingRequiredChecks.length ? { missingRequiredChecks } : {}),
-    repairAuditOnly: labels.includes('queue: repair'),
-    next: !stale && now.state === 'open' && labels.includes('queue: waiting')
+    ...(editFeasibility ? { editFeasibility } : {}),
+    ...(repairFullCi ? { repairFullCi } : {}),
+    repairAuditOnly,
+    next: !stale && now.state === 'open' && isExcludedPull(labels, policy)
       ? 'parked'
       : !stale && checksClassification === 'missing_required_checks'
         ? 'inspect_head_checks'
         : train && !stale && main.state === 'passed' && target.branch === meta.default_branch
           ? trainAction(train, labels, now.mergeable === true ? 'MERGEABLE' :
-            now.mergeable === false ? 'CONFLICTING' : 'UNKNOWN', review.toUpperCase()).toLowerCase().replaceAll(' ', '_')
+            now.mergeable === false ? 'CONFLICTING' : 'UNKNOWN', review.toUpperCase(), policy).toLowerCase().replaceAll(' ', '_')
           : effectiveNext,
     train,
     stale,
@@ -1114,5 +2737,50 @@ export async function gate(get: Get, repo: string, number: number, query?: Param
     included,
     canApprove: false,
     canMerge: false,
+  }
+}
+
+const repairLineageCache = new WeakMap<Get, Map<string, RepairAfterShaLineage>>()
+
+// Verify whether `targetSha` is a strict descendant of `policy.directRepairAfterSha` via GitHub's
+// compare API. Caches only immutable definitive outcomes (descendant | ancestor | diverged) per `get`
+// client instance, never caches errors/unknown, and returns `undefined` (0 API calls) when
+// `directRepairAfterSha` is not active on `repairMode: "direct"`.
+export async function verifyDirectRepairAfterShaLineage(
+  get: Get,
+  root: string,
+  policy: Pick<RepoPolicy, 'repairMode' | 'directRepairAfterSha'>,
+  targetSha: string | undefined,
+): Promise<RepairAfterShaLineage | undefined> {
+  if (policy.repairMode === 'pull_request' || !policy.directRepairAfterSha) return undefined
+  const afterLc = policy.directRepairAfterSha.trim().toLowerCase()
+  const targetLc = targetSha?.trim().toLowerCase() ?? ''
+  if (!/^[a-f0-9]{40}$/.test(afterLc) || !/^[a-f0-9]{40}$/.test(targetLc)) return 'unknown'
+  if (afterLc === targetLc) return 'same'
+  let cache = repairLineageCache.get(get)
+  const key = `${root.toLowerCase()}\0${afterLc}\0${targetLc}`
+  const cached = cache?.get(key)
+  if (cached) return cached
+  try {
+    const data = await get(
+      `${root}/compare/${encodeURIComponent(afterLc)}...${encodeURIComponent(targetLc)}?per_page=1`,
+    )
+    const lineage = classifyCompareLineage(afterLc, targetLc, data)
+    if (lineage === 'descendant' || lineage === 'ancestor' || lineage === 'diverged') {
+      if (!cache) {
+        cache = new Map()
+        repairLineageCache.set(get, cache)
+      }
+      if (cache.size >= 128) {
+        const oldest = cache.keys().next().value
+        if (oldest !== undefined) cache.delete(oldest)
+      }
+      cache.set(key, lineage)
+    }
+    return lineage
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error ?? '')
+    if (/no common ancestor/i.test(msg)) return 'diverged'
+    return 'unknown'
   }
 }

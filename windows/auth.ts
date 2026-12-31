@@ -107,11 +107,11 @@ export function windowsSession(clientId, vault, request = fetch, lockPath = ':me
     if (action) return current ? identity(current) : { configured: true }
     if (!current || current.id !== account) throw Error('Account changed. Reopen Bakery.')
     if (removeStage) {
-      if (query || label || removePriority || issueStatus || !/^repos\/gronxb\/bake-native\/issues\/[1-9][0-9]*\/labels$/.test(path) ||
+      if (query || label || removePriority || issueStatus || !/^repos\/[\w-]+\/[\w.-]+\/issues\/[1-9][0-9]*\/labels$/.test(path) || /\/\.{1,2}\//.test(path) ||
           !/^bakery:(ready|running|review|blocked|verify|train)$/.test(removeStage)) throw Error('Invalid Bakery stage')
       path += '/' + encodeURIComponent(removeStage)
     }
-    if (issueStatus && (query || label || removePriority || !/^repos\/gronxb\/bake-native\/issues\/[1-9][0-9]*$/.test(path))) throw Error('Invalid issue path')
+    if (issueStatus && (query || label || removePriority || !/^repos\/[\w-]+\/[\w.-]+\/issues\/[1-9][0-9]*$/.test(path) || /\/\.{1,2}\//.test(path))) throw Error('Invalid issue path')
     if (query && (path !== 'graphql' || !query.startsWith('query Bakery {'))) throw Error('Invalid query')
     if (label && (query || !/^repos\/[\w-]+\/[\w.-]+(?:\/issues\/[1-9][0-9]*)?\/labels$/.test(path) || /\/\.{1,2}\//.test(path))) throw Error('Invalid label path')
     if (removePriority) {

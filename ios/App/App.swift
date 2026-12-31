@@ -38,6 +38,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
 
   func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+    if let url = options.urlContexts.first?.url {
+      BakeryStore.setPendingPairUrl(url)
+    }
     guard let scene = scene as? UIWindowScene else { return }
     let window = UIWindow(windowScene: scene)
     let nav = UINavigationController(rootViewController: RootViewController())
@@ -47,6 +50,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     window.rootViewController = nav
     window.makeKeyAndVisible()
     self.window = window
+  }
+
+  func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+    if let url = URLContexts.first?.url {
+      BakeryStore.setPendingPairUrl(url)
+    }
   }
 
 }

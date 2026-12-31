@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
 import { Action } from './Workspace'
 
-export function Editor({ item, save }) {
+export function Editor({ item, save, readOnly = false }: { item: any; save: any; readOnly?: boolean }) {
   const [editing, toggle] = useState(false)
   const [title, change] = useState(item.title)
   const [priority, set] = useState(item.priority)
@@ -46,7 +46,7 @@ export function Editor({ item, save }) {
         <text className="flex-1 min-h-0 min-w-0 text-xs text-muted">
           {item.owners.join(', ') || 'Unassigned'}　·　{item.priority || 'No priority'}
         </text>
-        {!!item.items && item.sync !== 'conflict' && (
+        {!readOnly && !!item.items && item.sync !== 'conflict' && (
           <Action
             on={() => {
               start(item)
@@ -61,11 +61,17 @@ export function Editor({ item, save }) {
       </view>
       {!!item.sync && (
         <view className="gap-[5px] rounded-md bg-card p-2">
-          <text>{item.sync === 'conflict' ? 'Conflict · GitHub changed' : 'Pending · Saved on this device'}</text>
+          <text>
+            {item.sync === 'conflict'
+              ? 'Conflict · GitHub changed'
+              : readOnly
+                ? 'Pending · Local draft on host'
+                : 'Pending · Saved on this device'}
+          </text>
           <text className="text-xs text-muted">
             GitHub · {item.remoteTitle} · {item.remotePriority || 'No priority'}
           </text>
-          {!!item.items && <Action on={() => save(item, null)}>Discard local changes</Action>}
+          {!readOnly && !!item.items && <Action on={() => save(item, null)}>Discard local changes</Action>}
         </view>
       )}
     </view>

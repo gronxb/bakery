@@ -29,7 +29,7 @@ test('a pinned train survives withdrawal, a moved ref, two writers and a lost ac
   const put=(name:string,value:string)=>git(['update-ref','refs/'+name,value])
   put('heads/main',base)
   put('pull/1',head)
-  const p:PullSummary={number:1,author:'author',head,base,source:'topic',target:'main',title:'Change',url:'',draft:true,
+  const p:PullSummary={number:1,author:'author',head,base,source:'topic',target:'main',title:'Change',url:'',draft:false,
     files:['change'],labels:['queue: approved'],issues:[7],ci:'FAILURE',failedChecks:['CI gate'],review:'UNKNOWN',
     train:{fast:'passed',deferred:true,scope:'fast',policyGateCount:1,policyGateRuns:[],previousFailure:null},mergeable:'MERGEABLE'}
   const decision={number:1,actor:'reviewer',authorized:true,action:'approve' as const,head,at:1}

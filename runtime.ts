@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export const PROTOCOL_VERSION = 2
+export const PROTOCOL_VERSION = 3
 
 export type FileStamp = {
   ino: number
@@ -19,6 +21,23 @@ export function readFileStamp(filePath: string): FileStamp | null {
 }
 
 const FALLBACK_VERSION = '0.1.4'
+const EXT = import.meta.url.endsWith('.js') ? '.js' : '.ts'
+const CORE_MODULES = [
+  'coordinator',
+  'delivery',
+  'candidates',
+  'direct',
+  'landing',
+  'queue',
+  'lifecycle',
+  'repoPolicy',
+  'runtime',
+  'swarm',
+  'fleet',
+  'train',
+  'trainWriter',
+  'mcp',
+] as const
 
 function readPackageVersion(): string {
   try {
@@ -37,15 +56,34 @@ function readPackageVersion(): string {
   return FALLBACK_VERSION
 }
 
-const ENTRY_PATH = fileURLToPath(
-  new URL(import.meta.url.endsWith('.js') ? './coordinator.js' : './coordinator.ts', import.meta.url),
-)
-const LOADED_VERSION = readPackageVersion()
+export function computeBuildId(files: readonly string[]): string | null {
+  const hash = createHash('sha256')
+  let found = 0
+  for (const file of files) {
+    try {
+      const content = readFileSync(file)
+      hash.update(String(found) + ':' + content.length + ':')
+      hash.update(content)
+      found++
+    } catch {
+      return null
+    }
+  }
+  return found > 0 ? hash.digest('hex').slice(0, 12) : null
+}
+
+const ENTRY_PATH = fileURLToPath(new URL('./coordinator' + EXT, import.meta.url))
+const COMPANION_DIR = dirname(ENTRY_PATH)
+const CORE_PATHS = CORE_MODULES.map((m) => join(COMPANION_DIR, m + EXT))
+export const LOADED_VERSION = readPackageVersion()
 const LOADED_STAMP = readFileStamp(ENTRY_PATH)
+export const LOADED_BUILD_ID = computeBuildId(CORE_PATHS) ?? 'unknown'
 
 export type RuntimeInfo = {
   version: string
   protocolVersion: number
+  buildId: string
+  installedBuildId: string | null
   staleSession: boolean
   reconnectHint?: string
 }
@@ -54,23 +92,44 @@ export function runtimeStatus(
   entryPath: string = ENTRY_PATH,
   loadedStamp: FileStamp | null = LOADED_STAMP,
   version: string = LOADED_VERSION,
+  options?: { loadedBuildId?: string; files?: readonly string[] },
 ): RuntimeInfo {
   const current = readFileStamp(entryPath)
-  const staleSession = Boolean(
+  const files = options?.files ?? (entryPath === ENTRY_PATH ? CORE_PATHS : [entryPath])
+  const installedBuildId = computeBuildId(files)
+  const buildId =
+    options?.loadedBuildId ??
+    (entryPath === ENTRY_PATH
+      ? LOADED_BUILD_ID
+      : loadedStamp
+        ? createHash('sha256')
+            .update(`${loadedStamp.ino}:${loadedStamp.mtimeMs}:${loadedStamp.size}`)
+            .digest('hex')
+            .slice(0, 12)
+        : 'unknown')
+  const stampChanged = Boolean(
     loadedStamp &&
       (!current ||
         current.ino !== loadedStamp.ino ||
         current.mtimeMs !== loadedStamp.mtimeMs ||
         current.size !== loadedStamp.size),
   )
+  const buildChanged = Boolean(
+    (entryPath === ENTRY_PATH || options?.loadedBuildId) &&
+      buildId !== 'unknown' &&
+      (!installedBuildId || installedBuildId !== buildId),
+  )
+  const staleSession = stampChanged || buildChanged
   return {
     version,
     protocolVersion: PROTOCOL_VERSION,
+    buildId,
+    installedBuildId,
     staleSession,
     ...(staleSession
       ? {
           reconnectHint:
-            'Installed Bakery was upgraded after this session started. Reconnect the MCP session at a safe pause (0 active reservations or after confirming workers stopped) to load the latest protocol.',
+            `Installed Bakery build (${installedBuildId ?? 'missing'}) differs from loaded MCP session (${buildId}). Reconnect the MCP session at a safe pause (0 active reservations or after confirming workers stopped) before trusting check verdicts.`,
         }
       : {}),
   }

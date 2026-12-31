@@ -270,7 +270,8 @@ actor GitHubSession {
     }
     if let name = removeStage {
       guard query == nil, label == nil, removePriority == nil, issueStatus == nil,
-            path.range(of: #"^repos/gronxb/bake-native/issues/[1-9][0-9]*/labels$"#, options: .regularExpression) != nil,
+            path.range(of: #"^repos/[\w-]+/[\w.-]+/issues/[1-9][0-9]*/labels$"#, options: .regularExpression) != nil,
+            !path.contains("/../"), !path.contains("/./"),
             ["bakery:ready", "bakery:running", "bakery:review", "bakery:blocked", "bakery:verify", "bakery:train"].contains(name) else {
         throw URLError(.badURL)
       }
@@ -278,7 +279,8 @@ actor GitHubSession {
     }
     if let status = issueStatus {
       guard query == nil, label == nil, removePriority == nil,
-            path.range(of: #"^repos/gronxb/bake-native/issues/[1-9][0-9]*$"#, options: .regularExpression) != nil,
+            path.range(of: #"^repos/[\w-]+/[\w.-]+/issues/[1-9][0-9]*$"#, options: .regularExpression) != nil,
+            !path.contains("/../"), !path.contains("/./"),
             ["Draft", "Backlog", "Todo", "In progress", "In review", "Done"].contains(status) else {
         throw URLError(.badURL)
       }

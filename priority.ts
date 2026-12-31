@@ -2,12 +2,27 @@ import { z } from 'zod'
 import { readFileSync, existsSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { join } from 'node:path'
+import { dataDir } from './paths.ts'
+import { repoPolicy } from './repoPolicy.ts'
 import { repository } from './github.ts'
 import { api, auth, createLabel, removePriority } from './auth.ts'
 import { inventory } from './labels.ts'
 
-const config = new URL('./data/priority-repo', import.meta.url)
-export const priorityRepo = existsSync(config) ? readFileSync(config, 'utf8').trim().toLowerCase() : ''
+const localConfig = join(dataDir, 'priority-repo')
+export function isPriorityWriteEnabled(repo: string): boolean {
+  const normalized = repo.trim().toLowerCase()
+  if (!normalized) return false
+  if (repoPolicy(normalized).priorityWrite) return true
+  if (existsSync(localConfig)) {
+    const allowed = readFileSync(localConfig, 'utf8')
+      .split(/[\r\n,]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+    if (allowed.includes(normalized)) return true
+  }
+  return false
+}
 const priority = /^P[0-4]$/
 const input = z
   .object({
@@ -67,7 +82,7 @@ export async function publishPriority(raw: unknown) {
   const { account, repo } = input.parse(raw)
   if (!account || (await auth('status')).id !== account) throw Error('Sign in again.')
   const get = (path: string) => api(account, path)
-  return updatePriority(raw, priorityRepo, {
+  return updatePriority(raw, isPriorityWriteEnabled(repo) ? repo : '', {
     get,
     confirm,
     names: () => inventory(repo, get),

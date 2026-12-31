@@ -1,15 +1,28 @@
 import type { Dashboard, DirectSnapshot } from '../coordinator.ts'
+import type { PullOverlapDetail } from '../queue.ts'
 import type { Ticket } from './issues.ts'
 
 export const gateOrder = ['review', 'linux', 'macos', 'windows'] as const
-export type GateName = (typeof gateOrder)[number]
+export type GateName = string
 export type GateState = 'pass' | 'active' | 'blocked' | 'reconcile' | 'waiting'
+
+export function activeGatesOf(direct?: DirectSnapshot | null): string[] {
+  const configured = (direct as { gates?: readonly string[] } | null | undefined)?.gates
+  if (configured?.length) return [...configured]
+  const metricKeys = Object.keys(direct?.metrics?.gates ?? {})
+  if (metricKeys.length) return metricKeys
+  return [...gateOrder]
+}
 
 export function humanGateLabel(gate: GateName) {
   if (gate === 'review') return 'Review'
   if (gate === 'linux') return 'Linux'
   if (gate === 'macos') return 'macOS'
-  return 'Windows'
+  if (gate === 'windows') return 'Windows'
+  if (gate === 'ios') return 'iOS'
+  if (gate === 'web') return 'Web'
+  if (gate === 'ci') return 'CI'
+  return gate ? gate[0].toUpperCase() + gate.slice(1) : gate
 }
 
 export function hasDirectActivity(direct: DirectSnapshot | null | undefined) {
@@ -24,8 +37,12 @@ export function hasDirectActivity(direct: DirectSnapshot | null | undefined) {
   )
 }
 
-export function gateCells(batch: DirectSnapshot['batches'][number]) {
-  return gateOrder.map((gate) => {
+export function gateCells(
+  batch: DirectSnapshot['batches'][number],
+  configuredGates: readonly string[] = gateOrder,
+) {
+  const order = [...new Set([...configuredGates, ...batch.missing, ...batch.checks.map((c) => c.gate)])]
+  return order.map((gate) => {
     const records = batch.checks.filter((c) => c.gate === gate)
     const active = records.find((c) => c.outcome === 'active')
     const blocked = records.find((c) => c.outcome === 'blocked')
@@ -68,6 +85,13 @@ export function chainedBatchIds(batches: readonly DirectSnapshot['batches'][numb
   return new Set(chainedBatchDepths(batches, mainSha).keys())
 }
 
+function isNonDefectBatch(batch: DirectSnapshot['batches'][number]) {
+  return (
+    (batch.blockDiagnostic && batch.blockDiagnostic.failure.class !== 'defect') ||
+    Boolean(batch.blockDiagnostics?.some((d) => d.failure.class !== 'defect'))
+  )
+}
+
 export function batchPositionLabel(
   batch: DirectSnapshot['batches'][number],
   mainSha: string,
@@ -78,12 +102,32 @@ export function batchPositionLabel(
   const depths = chainedBatchDepths(allBatches, mainSha)
   const depth = depths.get(batch.id)
   if (depth === undefined) return 'Stale · restage'
-  if (batch.blockReason)
-    return batch.parent === mainSha
-      ? batch.candidateIds.length > 1
+  if (batch.blockReason) {
+    const verifiedParents = new Set<string>([mainSha])
+    let grew = true
+    while (grew) {
+      grew = false
+      for (const b of allBatches) {
+        if (
+          (b.state === 'checking' || b.state === 'publishing') &&
+          !b.blockReason &&
+          !b.missing.length &&
+          verifiedParents.has(b.parent) &&
+          !verifiedParents.has(b.head)
+        ) {
+          verifiedParents.add(b.head)
+          grew = true
+        }
+      }
+    }
+    return verifiedParents.has(batch.parent)
+      ? batch.candidateIds.length > 1 && !isNonDefectBatch(batch)
         ? 'Bisecting'
-        : 'Blocked'
+        : isNonDefectBatch(batch)
+          ? 'Paused · diagnosis'
+          : 'Blocked'
       : 'Blocked · awaiting front'
+  }
   if (batch.parent === mainSha && !batch.missing.length)
     return batch.bisectOf ? 'Bisect · Ready to land' : 'Ready to land'
   if (batch.bisectOf) return 'Bisect'
@@ -96,14 +140,17 @@ export function humanBatchStatus(
   mainSha: string,
   index: number,
   allBatches: readonly DirectSnapshot['batches'][number][] = [batch],
+  configuredGates: readonly string[] = gateOrder,
 ) {
   const label = batchPositionLabel(batch, mainSha, index, allBatches)
   if (label === 'Landing') return 'Landing directly to main now'
   if (label === 'Stale · restage') return 'Base moved · re-staging on latest main'
   if (label === 'Bisecting') return 'Failed check · splitting batch in parallel to isolate cause'
+  if (label === 'Paused · diagnosis') return 'Paused on non-defect failure · auto-bisect and auto-rework held for diagnosis'
   if (label === 'Blocked') return 'Blocked — fix & resubmit or withdraw'
   if (label === 'Blocked · awaiting front') return 'Failed behind front batch · waiting for front to resolve'
-  if (label === 'Ready to land' || label === 'Bisect · Ready to land') return 'All 4 gates passed · ready to land on main'
+  if (label === 'Ready to land' || label === 'Bisect · Ready to land')
+    return 'All ' + configuredGates.length + ' gates passed · ready to land on main'
   if (label === 'Bisect') {
     const missing = batch.missing.map((g) => humanGateLabel(g as GateName))
     return missing.length ? 'Isolating failure · waiting on ' + missing.join(', ') : 'Isolating failure on main'
@@ -167,13 +214,21 @@ export function humanWaitReason(reason?: string, owner?: string) {
 }
 
 export function humanBottleneck(direct: DirectSnapshot) {
-  const waitingGates = gateOrder
+  const blockers = direct.metrics.blockers ?? []
+  const primaryRoot = blockers.filter((b) => !b.held && b.priority <= 5)
+  if (primaryRoot.length) {
+    return primaryRoot.map((b) => b.summary).join('; ')
+  }
+  const waitingGates = activeGatesOf(direct)
     .map((gate) => ({ gate, stat: direct.metrics.gates[gate] }))
-    .filter((x) => x.stat.waiting > 0)
-    .sort((a, b) => b.stat.waiting - a.stat.waiting)
+    .filter(
+      (x): x is { gate: string; stat: NonNullable<typeof x.stat> } =>
+        Boolean(x.stat && (x.stat.runnableWaiting ?? x.stat.waiting) > 0),
+    )
+    .sort((a, b) => (b.stat.runnableWaiting ?? b.stat.waiting) - (a.stat.runnableWaiting ?? a.stat.waiting))
   if (waitingGates.length) {
     const top = waitingGates[0]
-    const n = top.stat.waiting
+    const n = top.stat.runnableWaiting ?? top.stat.waiting
     const label = humanGateLabel(top.gate)
     if (top.stat.slots === 0) return label + ' verification blocked (0 slots enrolled)'
     return label + ' verification (' + n + (n === 1 ? ' batch' : ' batches') + ' waiting)'
@@ -186,6 +241,11 @@ export function humanBottleneck(direct: DirectSnapshot) {
   if (direct.metrics.queuedCandidates > 0) {
     const n = direct.metrics.queuedCandidates
     return 'Integration staging (' + n + (n === 1 ? ' change' : ' changes') + ' queued)'
+  }
+  const heldTotal = direct.metrics.heldVerifications?.totalChecks ?? 0
+  if (heldTotal > 0) {
+    const heldGate = blockers.find((b) => b.code === 'held_verification')
+    if (heldGate) return heldGate.summary
   }
   if (direct.batches.length > 0) return 'Active verification (' + direct.batches.length + (direct.batches.length === 1 ? ' batch' : ' batches') + ' running)'
   return 'Builders (merge queue has spare capacity)'
@@ -222,6 +282,79 @@ export function slotActivityLabel(slot: DirectSnapshot['slots'][number], direct:
   if (slot.active.candidateChecks) return 'Verifying (' + slot.active.candidateChecks + ')'
   if (slot.active.slices || slot.active.inspections) return 'PR check'
   return 'Idle'
+}
+
+export function formatLeaseProgress(
+  progress:
+    | {
+        heartbeatAt: number
+        step?: string
+        lastCompletedStep?: string
+        completedSteps?: number
+        totalSteps?: number
+        activeChildren?: number
+      }
+    | undefined,
+  now = Date.now(),
+): string {
+  if (!progress) return ''
+  const parts: string[] = []
+  if (progress.step) parts.push('step ' + progress.step)
+  if (progress.lastCompletedStep) parts.push('done ' + progress.lastCompletedStep)
+  if (typeof progress.completedSteps === 'number') {
+    parts.push(
+      typeof progress.totalSteps === 'number'
+        ? `${progress.completedSteps}/${progress.totalSteps}`
+        : `${progress.completedSteps} done`,
+    )
+  }
+  if (typeof progress.activeChildren === 'number' && progress.activeChildren > 0) {
+    parts.push(`${progress.activeChildren} child${progress.activeChildren === 1 ? '' : 'ren'}`)
+  }
+  const ageSec = Math.max(0, Math.round((now - progress.heartbeatAt) / 1000))
+  const ageLabel = ageSec < 60 ? `${ageSec}s` : `${Math.round(ageSec / 60)}m`
+  parts.push(`hb ${ageLabel} ago`)
+  return parts.join(' · ')
+}
+
+export function formatOverlapSummary(overlaps: readonly PullOverlapDetail[]): string {
+  if (!overlaps.length) return ''
+  const conflicts = overlaps.filter((o) => o.conflicting)
+  const unknown = overlaps.filter((o) => !o.conflicting && o.mergeable !== 'MERGEABLE')
+  const serial = overlaps.filter((o) => o.integrationMode === 'serial_registry')
+  const conflictLabel = conflicts.length
+    ? `${conflicts.length} conflict (${conflicts.map((c) => '#' + c.pull).join(', ')})`
+    : unknown.length
+      ? `Conflict status unknown (${unknown.length}/${overlaps.length})`
+      : 'No git conflict'
+  const summary = [
+    conflictLabel,
+    conflicts.length && unknown.length ? `${unknown.length} unknown` : '',
+    serial.length ? `${serial.length} central-registry serial` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  const order = overlaps
+    .slice(0, 3)
+    .map((o) => {
+      const tag = o.conflicting
+        ? 'conflict'
+        : o.mergeable !== 'MERGEABLE'
+          ? o.draft
+            ? 'draft·unknown'
+            : 'unknown'
+          : o.integrationMode === 'serial_registry'
+            ? 'serial'
+            : o.draft
+              ? 'draft'
+              : 'open'
+      const fileHint = o.files[0] ? o.files[0].split('/').slice(-1)[0] : ''
+      const who = o.owner ? o.owner.split('@')[0] : ''
+      return `${o.resolutionOrder}.#${o.pull}(${tag}${who ? '·' + who : ''}${fileHint ? '·' + fileHint : ''})`
+    })
+    .join(' → ')
+  const extra = overlaps.length > 3 ? ` +${overlaps.length - 3}` : ''
+  return `${summary} · Order: ${order}${extra}`
 }
 
 export type LiveDashboard = Extract<Dashboard, { stale: false }>
@@ -283,6 +416,8 @@ export function parallelWorkItems(data: LiveDashboard, now = Date.now()): Parall
         seen.add(key)
         const gateName = humanGateLabel(check.gate as GateName)
         const primary = batch.issues[0] ? issues.get(batch.issues[0]) : undefined
+        const needsStop = Boolean(check.reconcile) || check.expires <= now
+        const checkProgress = formatLeaseProgress(check.progress, now)
         items.push({
           key,
           kind: 'verify',
@@ -290,8 +425,10 @@ export function parallelWorkItems(data: LiveDashboard, now = Date.now()): Parall
           worker: check.agent.split('@')[0],
           title: formatIssuesTitle(batch.issues),
           refLabel: batch.issues.map((n) => '#' + n).join(', '),
-          detail: check.reconcile ? 'Lease expired · confirm worker stopped' : 'Testing commit ' + batch.head.slice(0, 7),
-          needsStop: check.reconcile,
+          detail: needsStop
+            ? 'Lease expired · confirm worker stopped' + (check.progress?.step ? ' (last: ' + check.progress.step + ')' : '')
+            : checkProgress || 'Testing commit ' + batch.head.slice(0, 7),
+          needsStop,
           issue: primary,
         })
       }
@@ -324,8 +461,13 @@ export function parallelWorkItems(data: LiveDashboard, now = Date.now()): Parall
     seen.add(key)
     const ticket = issues.get(claim.number)
     const conflicted = Boolean('conflicted' in claim && claim.conflicted)
-    const needsStop = claim.expires <= now || conflicted
+    const conflictReason = 'conflictReason' in claim ? claim.conflictReason : undefined
+    const unverifiedConflict =
+      conflicted && (conflictReason === 'board_truncated' || conflictReason === 'stale_mcp_session')
+    const expired = claim.expires <= now
+    const needsStop = expired || (conflicted && !unverifiedConflict)
     const paths = claim.scope?.paths?.slice(0, 2).join(', ')
+    const claimProgress = formatLeaseProgress(claim.progress, now)
     items.push({
       key,
       kind: 'build',
@@ -333,13 +475,19 @@ export function parallelWorkItems(data: LiveDashboard, now = Date.now()): Parall
       worker: claim.owner.split('@')[0],
       title: ticket?.title ?? 'Issue #' + claim.number,
       refLabel: '#' + claim.number,
-      detail: conflicted
-        ? 'Reservation conflicted · stop worker and reconcile'
-        : needsStop
-          ? 'Lease expired · confirm worker stopped'
-          : paths
-            ? 'Scope: ' + paths + (claim.scope.paths.length > 2 ? ' (+' + (claim.scope.paths.length - 2) + ')' : '')
-            : 'Implementing scoped change',
+      detail: expired
+        ? 'Lease expired · confirm worker stopped' + (claim.progress?.step ? ' (last: ' + claim.progress.step + ')' : '')
+        : conflictReason === 'stale_mcp_session'
+          ? 'Stale MCP session · reconnect and resync full board'
+          : conflictReason === 'board_truncated'
+            ? 'Board snapshot incomplete · resync full board before reconciling'
+            : conflicted
+              ? 'Reservation conflicted · stop worker and reconcile'
+              : claimProgress
+                ? claimProgress
+                : paths
+                  ? 'Scope: ' + paths + (claim.scope.paths.length > 2 ? ' (+' + (claim.scope.paths.length - 2) + ')' : '')
+                  : 'Implementing scoped change',
       needsStop,
       issue: ticket,
     })
@@ -385,6 +533,50 @@ export function parallelWorkItems(data: LiveDashboard, now = Date.now()): Parall
   }
 
   return items.sort((a, b) => Number(b.needsStop) - Number(a.needsStop) || a.kind.localeCompare(b.kind))
+}
+
+export function formatBlockDiagnostic(
+  diag?: {
+    gate: string
+    slot: string
+    batchHead: string
+    parentSha: string
+    failure: {
+      class: 'defect' | 'environment' | 'upstream' | 'undetermined'
+      test?: string
+      location?: string
+      predecessorSha?: string
+      elapsedMs?: number
+      timeoutMs?: number
+      cpuCount?: number
+      loadAvg?: [number, number, number]
+    }
+  },
+): string | null {
+  if (!diag) return null
+  const f = diag.failure
+  const label =
+    f.class === 'environment'
+      ? 'Environment block (auto-rework paused)'
+      : f.class === 'upstream'
+        ? 'Upstream failure (auto-rework paused)'
+        : f.class === 'undetermined'
+          ? 'Undetermined failure (auto-rework paused)'
+          : 'Implementation defect'
+  const parts: string[] = [label, diag.gate]
+  if (f.test) parts.push(f.test)
+  if (f.location) parts.push(f.location)
+  if (f.elapsedMs !== undefined && f.timeoutMs !== undefined) parts.push(`${f.elapsedMs}/${f.timeoutMs}ms`)
+  else if (f.elapsedMs !== undefined) parts.push(`${f.elapsedMs}ms`)
+  if (f.loadAvg) {
+    const load = f.loadAvg.map((n) => n.toFixed(2)).join('/')
+    parts.push(`load ${load}${f.cpuCount ? ` (${f.cpuCount} CPU)` : ''}`)
+  } else if (f.cpuCount) {
+    parts.push(`${f.cpuCount} CPU`)
+  }
+  const refSha = f.predecessorSha ?? (f.class !== 'defect' ? diag.parentSha : undefined)
+  if (refSha) parts.push(`predecessor ${refSha.slice(0, 7)}`)
+  return parts.join(' · ')
 }
 
 export type FleetAlert = {
@@ -435,7 +627,7 @@ export function fleetAlerts(data: LiveDashboard, repo: string, now = Date.now())
   if (data.direct) {
     const activeSlots = data.direct.slots.filter((s) => !s.revoked)
     if (activeSlots.length > 0 || data.direct.batches.length > 0) {
-      for (const gate of gateOrder) {
+      for (const gate of activeGatesOf(data.direct)) {
         const gateSlots = activeSlots.filter((s) => s.roles.includes(gate))
         const label = humanGateLabel(gate)
         if (gateSlots.length === 0) {
@@ -463,6 +655,7 @@ export function fleetAlerts(data: LiveDashboard, repo: string, now = Date.now())
     if (blockedBatches.length) {
       const first = blockedBatches[0]
       const issue = first.issues[0] ? issues.get(first.issues[0]) : undefined
+      const diagSummary = formatBlockDiagnostic(first.blockDiagnostic)
       alerts.push({
         id: 'blocked-batches',
         severity: 'danger',
@@ -473,8 +666,8 @@ export function fleetAlerts(data: LiveDashboard, repo: string, now = Date.now())
           ' failed checks',
         detail:
           first.issues.map((n) => '#' + n).join(', ') +
-          (first.blockReason ? ' — ' + first.blockReason : '') +
-          (first.candidateIds.length > 1 ? ' (integrator will bisect in parallel)' : ''),
+          (diagSummary ? ' — ' + diagSummary : first.blockReason ? ' — ' + first.blockReason : '') +
+          (first.candidateIds.length > 1 && !isNonDefectBatch(first) ? ' (integrator will bisect in parallel)' : ''),
         actionLabel: issue ? 'Inspect #' + first.issues[0] + ' →' : 'Fleet →',
         ...(issue ? { issue } : { tab: 'Fleet' }),
       })
@@ -483,11 +676,16 @@ export function fleetAlerts(data: LiveDashboard, repo: string, now = Date.now())
     if (blockedCandidates.length) {
       const first = blockedCandidates[0]
       const issue = issues.get(first.number)
+      const diagSummary = formatBlockDiagnostic(first.blockDiagnostic)
       alerts.push({
         id: 'blocked-candidates',
         severity: 'danger',
         title: blockedCandidates.length + ' blocked change' + (blockedCandidates.length === 1 ? '' : 's') + ' in merge queue',
-        detail: '#' + first.number + (issue ? ' ' + issue.title : '') + (first.blockReason ? ' — ' + first.blockReason : ''),
+        detail:
+          '#' +
+          first.number +
+          (issue ? ' ' + issue.title : '') +
+          (diagSummary ? ' — ' + diagSummary : first.blockReason ? ' — ' + first.blockReason : ''),
         actionLabel: issue ? 'Inspect #' + first.number + ' →' : 'Fleet →',
         ...(issue ? { issue } : { tab: 'Fleet' }),
       })
@@ -564,7 +762,15 @@ export function groupSlotsByMachine(data: LiveDashboard, now = Date.now()): { gr
         (r) => !r.candidate && !r.owner.startsWith('candidate/') && r.owner === slot.slot,
       )
       const busy = hasActiveSlotWork(slot) || Boolean(check) || Boolean(claim)
-      const claimExpired = Boolean(claim && (claim.expires <= now || ('conflicted' in claim && claim.conflicted)))
+      const claimConflictReason = claim && 'conflictReason' in claim ? claim.conflictReason : undefined
+      const claimUnverifiedConflict =
+        Boolean(claim && 'conflicted' in claim && claim.conflicted) &&
+        (claimConflictReason === 'board_truncated' || claimConflictReason === 'stale_mcp_session')
+      const claimExpired = Boolean(
+        claim &&
+          (claim.expires <= now ||
+            ('conflicted' in claim && claim.conflicted && !claimUnverifiedConflict)),
+      )
       const rawActivity = slotActivityLabel(slot, direct)
       const needsStop = rawActivity.includes('Confirm stop') || claimExpired
       const issueNum = check?.issues[0] ?? claim?.number
@@ -575,7 +781,10 @@ export function groupSlotsByMachine(data: LiveDashboard, now = Date.now()): { gr
         const nums = check.issues.length ? ' · #' + check.issues.join(', #') : ''
         activity = (check.reconcile ? 'Confirm stop · ' : 'Verifying ') + label + nums
       } else if (!slot.revoked && claim) {
-        activity = (claimExpired ? 'Confirm stop · ' : '') + 'Building #' + claim.number
+        activity =
+          (claimExpired ? 'Confirm stop · ' : claimUnverifiedConflict ? 'Resync board · ' : '') +
+          'Building #' +
+          claim.number
       }
       const [baseName, suffix = ''] = slot.slot.split('@')
       const displayName =
@@ -697,7 +906,7 @@ export function predictedNextAssignments(
           action: gate === 'review' ? 'Review' : 'Verify ' + gateLabel,
           refLabel: batch.issues.map((n) => '#' + n).join(', '),
           title,
-          detail: humanBatchStatus(batch, data.main.sha, index, direct.batches),
+          detail: humanBatchStatus(batch, data.main.sha, index, direct.batches, activeGatesOf(direct)),
           issue: firstIssue,
         })
       }
@@ -813,7 +1022,8 @@ export type KanbanCard = {
 export function buildLoopColumns(data: LiveDashboard, repo: string, now = Date.now()) {
   const issues = issueByNumber(data)
   const direct = data.direct
-  const verifySlotsNeeded = (direct?.batches.length ?? 0) * gateOrder.length
+  const gateList = activeGatesOf(direct)
+  const verifySlotsNeeded = (direct?.batches.length ?? 0) * gateList.length
   const predictions = predictedNextAssignments(data, now, Math.max(12, verifySlotsNeeded + data.ready.length))
   const alerts = fleetAlerts(data, repo, now)
   const activeItems = parallelWorkItems(data, now)
@@ -878,7 +1088,7 @@ export function buildLoopColumns(data: LiveDashboard, repo: string, now = Date.n
         blockedBatches.push(batch)
         return
       }
-      const cells = gateCells(batch)
+      const cells = gateCells(batch, gateList)
       const passedCount = cells.filter((c) => c.state === 'pass').length
       const activeGate = cells.find((c) => c.state === 'active')
       const nextPred = predictions.find((p) => p.kind === 'verify' && p.key.startsWith('pred:verify:' + batch.id + ':'))
@@ -893,8 +1103,8 @@ export function buildLoopColumns(data: LiveDashboard, repo: string, now = Date.n
         refLabel: batch.issues.map((n) => '#' + n).join(', '),
         worker: activeGate?.worker ?? nextPred?.assignee ?? 'Merge queue',
         workerState: activeGate ? 'active' : 'predicted',
-        statusText: humanBatchStatus(batch, data.main.sha, index, direct.batches),
-        progress: Math.max(0.12, passedCount / 4),
+        statusText: humanBatchStatus(batch, data.main.sha, index, direct.batches, gateList),
+        progress: Math.max(0.12, passedCount / Math.max(1, cells.length)),
         core: batch.core,
         repair: Boolean(batch.repair),
         positionLabel: batchPositionLabel(batch, data.main.sha, index, direct.batches),
@@ -925,6 +1135,7 @@ export function buildLoopColumns(data: LiveDashboard, repo: string, now = Date.n
     const title = firstIssue
       ? firstIssue.title + (batch.issues.length > 1 ? ' (+' + (batch.issues.length - 1) + ' more)' : '')
       : batch.issues.map((n) => 'Issue #' + n).join(', ')
+    const diagSummary = formatBlockDiagnostic(batch.blockDiagnostic)
     needsYou.push({
       key: 'need-batch-' + batch.id,
       title,
@@ -932,11 +1143,11 @@ export function buildLoopColumns(data: LiveDashboard, repo: string, now = Date.n
       worker: 'Merge queue',
       workerState: 'warn',
       statusText:
-        (batch.blockReason || 'Verification failed') +
-        (batch.candidateIds.length > 1 ? ' · bisecting' : ''),
+        (diagSummary || batch.blockReason || 'Verification failed') +
+        (batch.candidateIds.length > 1 && !isNonDefectBatch(batch) ? ' · bisecting' : ''),
       core: batch.core,
       repair: Boolean(batch.repair),
-      gates: gateCells(batch),
+      gates: gateCells(batch, gateList),
       issue: firstIssue,
     })
   }
@@ -993,7 +1204,9 @@ export function buildLoopColumns(data: LiveDashboard, repo: string, now = Date.n
           (cand.landedSha ? cand.landedSha.slice(0, 7) : cand.source.slice(0, 7)) +
           ' on ' +
           data.branch +
-          ', 4-gate verified',
+          ', ' +
+          gateList.length +
+          '-gate verified',
         issue: ticket,
       })
     }

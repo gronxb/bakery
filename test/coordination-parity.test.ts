@@ -794,6 +794,7 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   // 1) Ready repair issue emits claim_repair_work while normal work stays held.
   // 2) Active repair batch on failed main is NOT held and NOT masked by a held normal batch's macos gate.
   // 3) On pending main, claim_scoped_work IS emitted so builders stay saturated while main CI runs.
+  const repairFailSha = 'aa61ba7990000000000000000000000000000000'
   const repairRow = ticket({
     number: 1660,
     title: 'Fix failing macOS Rust contract test',
@@ -804,24 +805,57 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
     labels: { nodes: [{ name: 'bakery:ready' }, { name: 'bakery:repair' }] },
     assignees: { nodes: [] },
     subIssues: { totalCount: 0 },
-    body: '```bakery\n{"paths":["crates/bake-host-gpui/tests/native_host_contract.rs"]}\n```',
+    body: `\`\`\`bakery\n{"paths":["crates/bake-host-gpui/tests/native_host_contract.rs"],"repair":{"failingSha":"${repairFailSha}","repro":"cargo test","verify":"CI"}}\n\`\`\``,
   })
-  const redWithRepairIssue = dashboard(repo, authority, redMainDelivery, [repairRow, ...rowsFull], [], 4, [], emptyTeam, [], redBatchDirect)
+  const redWithoutRepairPr = {
+    ...redMainDelivery,
+    main: { ...redMainDelivery.main, sha: repairFailSha },
+    pulls: [],
+  }
+  const redWithRepairIssue = dashboard(repo, authority, redWithoutRepairPr, [repairRow, ...rowsFull], [], 4, [], emptyTeam, [], redBatchDirect)
   assert.ok(redWithRepairIssue.recovery.nextPermittedActions.some((a) => a.action === 'claim_repair_work' && a.ref === '#1660'))
   assert.ok(!redWithRepairIssue.recovery.nextPermittedActions.some((a) => a.action === 'claim_scoped_work'))
+  // When an open repair PR already exists on redMainDelivery, duplicate claim_repair_work is suppressed.
+  const redWithOpenRepairPr = dashboard(
+    repo,
+    authority,
+    { ...redMainDelivery, main: { ...redMainDelivery.main, sha: repairFailSha } },
+    [repairRow, ...rowsFull],
+    [],
+    4,
+    [],
+    emptyTeam,
+    [],
+    redBatchDirect,
+  )
+  assert.ok(!redWithOpenRepairPr.recovery.nextPermittedActions.some((a) => a.action === 'claim_repair_work'))
 
   const redWithRepairBatchDirect = {
     ...direct,
     batches: [
-      { ...direct.batches[0], id: 'b-norm-held', issues: [1634], parent: 'aa61ba799', head: 'h-norm', missing: ['macos'] as ('review' | 'linux' | 'macos' | 'windows')[], checks: [] },
-      { ...direct.batches[0], id: 'b-repair', issues: [1652], core: true, repair: true as const, repairBase: 'aa61ba799', parent: 'aa61ba799', head: 'h-rep', missing: ['review', 'macos'] as ('review' | 'linux' | 'macos' | 'windows')[], checks: [] },
+      { ...direct.batches[0], id: 'b-norm-held', issues: [1634], parent: repairFailSha, head: 'h-norm', missing: ['macos'] as ('review' | 'linux' | 'macos' | 'windows')[], checks: [] },
+      { ...direct.batches[0], id: 'b-repair', issues: [1652], core: true, repair: true as const, repairBase: repairFailSha, parent: repairFailSha, head: 'h-rep', missing: ['review', 'macos'] as ('review' | 'linux' | 'macos' | 'windows')[], checks: [] },
     ],
   }
-  const redWithRepairBatchBoard = dashboard(repo, authority, redMainDelivery, [], [], 4, [], emptyTeam, [], redWithRepairBatchDirect)
+  const redWithRepairBatchBoard = dashboard(repo, authority, redWithoutRepairPr, [], [], 4, [], emptyTeam, [], redWithRepairBatchDirect)
   assert.equal(redWithRepairBatchBoard.recovery.candidates.batches[0].heldForMainCi, true)
   assert.equal(redWithRepairBatchBoard.recovery.candidates.batches[1].heldForMainCi, false)
   const repairVerifyAct = redWithRepairBatchBoard.recovery.nextPermittedActions.find((a) => a.action === 'verify_candidate')
   assert.ok(repairVerifyAct && repairVerifyAct.ref === '#1652' && repairVerifyAct.reason.includes('macos'))
+  // When an open repair PR exists, direct repair batches are also held to preserve PR audit/approval.
+  const redWithPrAndBatch = dashboard(
+    repo,
+    authority,
+    { ...redMainDelivery, main: { ...redMainDelivery.main, sha: repairFailSha } },
+    [],
+    [],
+    4,
+    [],
+    emptyTeam,
+    [],
+    redWithRepairBatchDirect,
+  )
+  assert.equal(redWithPrAndBatch.recovery.candidates.batches[1].heldForMainCi, true)
 
   const pendingWithReadyBoard = dashboard(repo, authority, pendingMainDelivery, rowsFull, [], 4, [], emptyTeam, [], pendingTwoGatesDirect)
   assert.ok(pendingWithReadyBoard.recovery.nextPermittedActions.some((a) => a.action === 'claim_scoped_work' && a.readOnly === false))
@@ -847,22 +881,164 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   const { mkdtempSync, writeFileSync, renameSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
-  const { PROTOCOL_VERSION, readFileStamp, runtimeStatus } = await import('../runtime.ts')
+  const { PROTOCOL_VERSION, computeBuildId, readFileStamp, runtimeStatus } = await import('../runtime.ts')
   assert.equal(redFinalBoard.runtime.protocolVersion, PROTOCOL_VERSION)
   assert.equal(frame(redFinalBoard, 4).runtime?.protocolVersion, PROTOCOL_VERSION)
+  assert.ok(/^[0-9a-f]{12}$/.test(redFinalBoard.runtime.buildId))
+  assert.equal(redFinalBoard.runtime.installedBuildId, redFinalBoard.runtime.buildId)
   const dir = mkdtempSync(join(tmpdir(), 'bakery-runtime-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const target = join(dir, 'coordinator.ts')
+  const sibling = join(dir, 'delivery.ts')
   const replacement = join(dir, 'coordinator.next.ts')
   writeFileSync(target, 'v1')
+  writeFileSync(sibling, 'delivery-v1')
   const initialStamp = readFileStamp(target)
-  assert.equal(runtimeStatus(target, initialStamp, '0.1.3').staleSession, false)
+  const initialBuild = computeBuildId([target, sibling])!
+  assert.equal(runtimeStatus(target, initialStamp, '0.1.4', { loadedBuildId: initialBuild, files: [target, sibling] }).staleSession, false)
+  // Modifying a sibling module (delivery.ts) while coordinator.ts is unchanged STILL detects staleSession via buildId!
+  writeFileSync(sibling, 'delivery-v2-workflow-guards')
+  const afterSiblingEdit = runtimeStatus(target, initialStamp, '0.1.4', {
+    loadedBuildId: initialBuild,
+    files: [target, sibling],
+  })
+  assert.equal(afterSiblingEdit.staleSession, true)
+  assert.equal(afterSiblingEdit.buildId, initialBuild)
+  assert.notEqual(afterSiblingEdit.installedBuildId, initialBuild)
+  assert.ok(afterSiblingEdit.reconnectHint?.includes(initialBuild))
+  assert.ok(!JSON.stringify(afterSiblingEdit).includes(dir))
+  // Atomic replacement of coordinator.ts also triggers staleSession without leaking local directory paths.
   writeFileSync(replacement, 'v2-upgraded')
   renameSync(replacement, target)
-  const afterSwap = runtimeStatus(target, initialStamp, '0.1.3')
+  const afterSwap = runtimeStatus(target, initialStamp, '0.1.4')
   assert.equal(afterSwap.staleSession, true)
   assert.ok(afterSwap.reconnectHint?.includes('Reconnect'))
   assert.ok(!JSON.stringify(afterSwap).includes(dir))
+
+  // mainChecks exposes missingWorkflows, pendingWorkflows, and guardReasons when check-runs pass (count=10) while required push workflows are pending/missing.
+  const { mainChecks } = await import('../delivery.ts')
+  const tipSha = 'b'.repeat(40)
+  const mainResult = await mainChecks(
+    async (path: string) => {
+      if (path.includes('/check-runs?'))
+        return {
+          total_count: 10,
+          check_runs: Array.from({ length: 10 }, (_, idx) => ({
+            id: idx + 1,
+            name: 'fast-' + idx,
+            conclusion: 'success',
+            html_url: 'https://ci/' + idx,
+          })),
+        }
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/actions/runs?'))
+        return {
+          total_count: 1,
+          workflow_runs: [
+            {
+              id: 501,
+              path: '.github/workflows/ci.yml',
+              event: 'push',
+              head_branch: 'main',
+              head_sha: tipSha,
+              status: 'in_progress',
+              conclusion: null,
+              html_url: 'https://ci/run/501',
+            },
+          ],
+        }
+      throw Error('Unexpected path ' + path)
+    },
+    'repos/acme/widget',
+    tipSha,
+    'acme/widget',
+    'main',
+    { requiredMainWorkflows: ['.github/workflows/ci.yml', '.github/workflows/macos.yml'] },
+  )
+  assert.equal(mainResult.state, 'pending')
+  assert.deepEqual(mainResult.pendingWorkflows, ['.github/workflows/ci.yml'])
+  assert.deepEqual(mainResult.missingWorkflows, ['.github/workflows/macos.yml'])
+  assert.deepEqual(mainResult.guardReasons, [
+    'pending_required_workflow:.github/workflows/ci.yml',
+    'missing_required_workflow:.github/workflows/macos.yml',
+  ])
+  const guardedBoard = dashboard(
+    'acme/widget',
+    'local-coordinator-only',
+    { branch: 'main', main: mainResult, truncated: false, pulls: [] } as never,
+    [],
+    [],
+    4,
+  )
+  assert.deepEqual(guardedBoard.recovery.guardReasons, [
+    'pending_required_workflow:.github/workflows/ci.yml',
+    'missing_required_workflow:.github/workflows/macos.yml',
+  ])
+  assert.deepEqual(guardedBoard.recovery.main.missingWorkflows, ['.github/workflows/macos.yml'])
+  assert.deepEqual(guardedBoard.recovery.main.pendingWorkflows, ['.github/workflows/ci.yml'])
+
+  // Stale MCP session fails closed across dashboard(), nextPermittedActions, saturation, and swarm.frame().
+  const staleRuntime = {
+    version: '0.1.4',
+    protocolVersion: PROTOCOL_VERSION,
+    buildId: 'aaaaaaaaaaaa',
+    installedBuildId: 'bbbbbbbbbbbb',
+    staleSession: true,
+    reconnectHint:
+      'Installed Bakery build (bbbbbbbbbbbb) differs from loaded MCP session (aaaaaaaaaaaa). Reconnect at a safe pause.',
+  }
+  const readyIssue = {
+    number: 999,
+    title: 'Independent task',
+    url: 'https://github.com/acme/widget/issues/999',
+    repo: 'acme/widget',
+    group: 'Open' as const,
+    stage: 'Todo',
+    workflow: 'ready' as const,
+    revision: 'r1',
+    owners: [],
+    labels: ['bakery:ready'],
+    children: 0,
+    parent: null,
+    assign: null,
+    priority: 'P1',
+    scope: { paths: ['src/app.ts'], devices: [], dependsOn: [] },
+  }
+  const staleBoard = dashboard(
+    'acme/widget',
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: tipSha, state: 'passed', problems: [], count: 10, incomplete: false, passed: ['unit'] },
+      truncated: false,
+      pulls: [],
+    } as never,
+    [readyIssue as never],
+    [],
+    4,
+    [],
+    null,
+    [],
+    null,
+    { runtime: staleRuntime },
+  )
+  assert.equal(staleBoard.next, 'reconnect_stale_mcp_session')
+  assert.equal(staleBoard.recovery.waiting.status, 'reconnect_stale_mcp_session')
+  assert.equal(staleBoard.recovery.waiting.uncertain, true)
+  assert.equal(staleBoard.recovery.saturation.shouldDispatch, false)
+  assert.equal(staleBoard.recovery.saturation.reason, 'reconnect_stale_mcp_session')
+  assert.ok(staleBoard.recovery.guardReasons?.includes('stale_mcp_session:loaded=aaaaaaaaaaaa:installed=bbbbbbbbbbbb'))
+  assert.equal(staleBoard.recovery.nextPermittedActions[0]?.action, 'reconnect_stale_mcp_session')
+  assert.equal(
+    staleBoard.recovery.nextPermittedActions.some((a) =>
+      ['claim_scoped_work', 'verify_candidate', 'edit_pull'].includes(a.action),
+    ),
+    false,
+  )
+  const staleWave = frame(staleBoard, 4)
+  assert.equal(staleWave.next, 'reconnect_stale_mcp_session')
+  assert.equal(staleWave.runtime?.staleSession, true)
+  assert.deepEqual(staleWave.briefs, [])
 
   // Last-viewed screen normalization, per-account SQLite isolation, and iOS storage recovery.
   const { LAST_VIEW_KEY, normalizeLastView, sameLastView } = await import('../src/lastView.ts')
@@ -1049,27 +1225,32 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
 
   // mainPushQueue detects concurrency-group queued slot (preventing jobs=0 eviction) and surfaces cancelled exact-SHA runs in recovery queue.
   const { mainPushQueue } = await import('../delivery.ts')
+  const testPolicyRepo = 'acme/widget'
+  const testWorkflows = ['.github/workflows/ci.yml', '.github/workflows/macos.yml']
   const shaRun = 'd'.repeat(40)
   const shaQueued = '9'.repeat(40)
   const shaNext = 'e'.repeat(40)
   const busyQueue = await mainPushQueue(
     async (path: string) => {
+      if (path.includes('/rules/branches/')) return []
       if (path.includes('/actions/runs?')) {
         return {
           total_count: 3,
           workflow_runs: [
-            { id: 52714740001, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success', html_url: 'https://github.com/gronxb/bake-native/actions/runs/52714740001' },
-            { id: 52714740004, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'queued', conclusion: null, html_url: 'https://github.com/gronxb/bake-native/actions/runs/52714740004' },
-            { id: 52710920937, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaRun, status: 'in_progress', conclusion: null, html_url: 'https://github.com/gronxb/bake-native/actions/runs/52710920937' },
+            { id: 52714740001, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success', html_url: 'https://github.com/acme/widget/actions/runs/52714740001' },
+            { id: 52714740004, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'queued', conclusion: null, html_url: 'https://github.com/acme/widget/actions/runs/52714740004' },
+            { id: 52710920937, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaRun, status: 'in_progress', conclusion: null, html_url: 'https://github.com/acme/widget/actions/runs/52710920937' },
           ],
         }
       }
       throw Error('unexpected ' + path)
     },
-    'repos/gronxb/bake-native',
+    'repos/' + testPolicyRepo,
     shaQueued,
-    'gronxb/bake-native',
+    testPolicyRepo,
     'main',
+    [],
+    { requiredMainWorkflows: testWorkflows },
   )
   assert.equal(busyQueue.safeToAdvance, false)
   assert.equal(busyQueue.reason, 'target_ci_concurrency_queue')
@@ -1080,11 +1261,21 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   // Once shaRun finishes and shaQueued moves to in_progress (0 queued runs), advancing into the pending slot is safe.
   const freeQueue = await mainPushQueue(
     async (path: string) => {
+      if (path.includes('/rules/branches/')) return []
+      if (path.includes('/contents/.github/workflows/')) {
+        return {
+          content: Buffer.from(
+            `concurrency:\n  group: wf-\${{ github.ref }}\n  cancel-in-progress: false\n`,
+            'utf8',
+          ).toString('base64'),
+          encoding: 'base64',
+        }
+      }
       if (path.includes('/actions/runs?')) {
         return {
           total_count: 3,
           workflow_runs: [
-            { id: 52714740001, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success', html_url: '' },
+            { id: 52714740001, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success', html_url: '' },
             { id: 52714740004, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'in_progress', conclusion: null, html_url: '' },
             { id: 52710920937, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaRun, status: 'completed', conclusion: 'success', html_url: '' },
           ],
@@ -1092,34 +1283,38 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
       }
       throw Error('unexpected ' + path)
     },
-    'repos/gronxb/bake-native',
+    'repos/' + testPolicyRepo,
     shaQueued,
-    'gronxb/bake-native',
+    testPolicyRepo,
     'main',
+    [],
+    { requiredMainWorkflows: testWorkflows },
   )
   assert.equal(freeQueue.safeToAdvance, true)
 
   // Evicted cancelled run (jobs=0) on a landed batch is exposed in recovery queue with exact runId and readOnly=true (no auto-rerun).
   const evictedQueue = await mainPushQueue(
     async (path: string) => {
+      if (path.includes('/rules/branches/')) return []
       if (path.includes('/actions/runs?')) {
         return {
           total_count: 3,
           workflow_runs: [
-            { id: 52716071780, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaNext, status: 'in_progress', conclusion: null, html_url: 'https://github.com/gronxb/bake-native/actions/runs/52716071780' },
-            { id: 52716071779, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: shaNext, status: 'completed', conclusion: 'success', html_url: '' },
-            { id: 52714740004, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'cancelled', html_url: 'https://github.com/gronxb/bake-native/actions/runs/52714740004' },
+            { id: 52716071780, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaNext, status: 'in_progress', conclusion: null, html_url: 'https://github.com/acme/widget/actions/runs/52716071780' },
+            { id: 52716071779, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: shaNext, status: 'completed', conclusion: 'success', html_url: '' },
+            { id: 52714740004, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'cancelled', html_url: 'https://github.com/acme/widget/actions/runs/52714740004' },
           ],
         }
       }
       if (path.includes('/actions/runs/52714740004/jobs')) return { total_count: 0, jobs: [] }
       throw Error('unexpected ' + path)
     },
-    'repos/gronxb/bake-native',
+    'repos/' + testPolicyRepo,
     shaNext,
-    'gronxb/bake-native',
+    testPolicyRepo,
     'main',
     [{ head: shaQueued, issues: [1633, 1632] }],
+    { requiredMainWorkflows: testWorkflows },
   )
   assert.equal(evictedQueue.cancelledMainRuns.length, 1)
   assert.equal(evictedQueue.cancelledMainRuns[0].runId, 52714740004)
@@ -1128,7 +1323,7 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   assert.equal(evictedQueue.cancelledMainRuns[0].requiresApproval, true)
 
   const evictedBoard = dashboard(
-    'gronxb/bake-native',
+    testPolicyRepo,
     'local-coordinator-only',
     { ...delivery, main: { sha: shaNext, state: 'pending', count: 1, problems: [] } },
     rowsFull,
@@ -1148,58 +1343,75 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
 
   // Fail-closed concurrency checks: truncated page, malformed null runs, unspawned tip run, and >1 running runs.
   const truncatedQueue = await mainPushQueue(
-    async () => ({
-      total_count: 5,
-      workflow_runs: [
-        { id: 1, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success' },
-      ],
-    }),
-    'repos/gronxb/bake-native',
+    async (path: string) => {
+      if (path.includes('/rules/branches/')) return []
+      return {
+        total_count: 5,
+        workflow_runs: [
+          { id: 1, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success' },
+        ],
+      }
+    },
+    'repos/' + testPolicyRepo,
     shaQueued,
-    'gronxb/bake-native',
+    testPolicyRepo,
     'main',
+    [],
+    { requiredMainWorkflows: testWorkflows },
   )
   assert.equal(truncatedQueue.safeToAdvance, false)
   assert.equal(truncatedQueue.reason, 'target_ci_concurrency_unknown')
 
   const malformedQueue = await mainPushQueue(
-    async () => ({ workflow_runs: null }),
-    'repos/gronxb/bake-native',
+    async (path: string) => (path.includes('/rules/branches/') ? [] : { workflow_runs: null }),
+    'repos/' + testPolicyRepo,
     shaQueued,
-    'gronxb/bake-native',
+    testPolicyRepo,
     'main',
+    [],
+    { requiredMainWorkflows: testWorkflows },
   )
   assert.equal(malformedQueue.safeToAdvance, false)
   assert.equal(malformedQueue.reason, 'target_ci_concurrency_unknown')
 
   const unspawnedQueue = await mainPushQueue(
-    async () => ({
-      total_count: 1,
-      workflow_runs: [
-        { id: 1, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success' },
-      ],
-    }),
-    'repos/gronxb/bake-native',
+    async (path: string) => {
+      if (path.includes('/rules/branches/')) return []
+      return {
+        total_count: 1,
+        workflow_runs: [
+          { id: 1, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success' },
+        ],
+      }
+    },
+    'repos/' + testPolicyRepo,
     shaQueued,
-    'gronxb/bake-native',
+    testPolicyRepo,
     'main',
+    [],
+    { requiredMainWorkflows: testWorkflows },
   )
   assert.equal(unspawnedQueue.safeToAdvance, false)
   assert.equal(unspawnedQueue.reason, 'workflow_run_not_spawned')
 
   const multiRunningQueue = await mainPushQueue(
-    async () => ({
-      total_count: 3,
-      workflow_runs: [
-        { id: 1, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success' },
-        { id: 2, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'in_progress', conclusion: null },
-        { id: 3, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaRun, status: 'in_progress', conclusion: null },
-      ],
-    }),
-    'repos/gronxb/bake-native',
+    async (path: string) => {
+      if (path.includes('/rules/branches/')) return []
+      return {
+        total_count: 3,
+        workflow_runs: [
+          { id: 1, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'completed', conclusion: 'success' },
+          { id: 2, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaQueued, status: 'in_progress', conclusion: null },
+          { id: 3, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaRun, status: 'in_progress', conclusion: null },
+        ],
+      }
+    },
+    'repos/' + testPolicyRepo,
     shaQueued,
-    'gronxb/bake-native',
+    testPolicyRepo,
     'main',
+    [],
+    { requiredMainWorkflows: testWorkflows },
   )
   assert.equal(multiRunningQueue.safeToAdvance, false)
   assert.equal(multiRunningQueue.reason, 'target_ci_concurrency_queue')
@@ -1396,6 +1608,7 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   ).toString('base64')
   let failContents = true
   const transientGet = async (path: string) => {
+    if (path.includes('/rules/branches/')) return []
     if (path.includes('/contents/.github/workflows/')) {
       if (failContents) throw Error('503 transient')
       return { content: perShaYaml, encoding: 'base64' }
@@ -1404,7 +1617,7 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
       return {
         total_count: 3,
         workflow_runs: [
-          { id: 701, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: transientTip, status: 'in_progress', conclusion: null },
+          { id: 701, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: transientTip, status: 'in_progress', conclusion: null },
           { id: 702, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: transientTip, status: 'queued', conclusion: null },
           { id: 700, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaRun, status: 'in_progress', conclusion: null },
         ],
@@ -1412,12 +1625,16 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
     }
     throw Error('unexpected ' + path)
   }
-  const firstTry = await mainPushQueue(transientGet, 'repos/gronxb/bake-native', transientTip, 'gronxb/bake-native', 'main')
+  const firstTry = await mainPushQueue(transientGet, 'repos/' + testPolicyRepo, transientTip, testPolicyRepo, 'main', [], {
+    requiredMainWorkflows: testWorkflows,
+  })
   assert.equal(firstTry.safeToAdvance, false)
   assert.equal(firstTry.reason, 'target_ci_concurrency_queue')
   assert.equal(firstTry.workflows.every((w) => w.concurrencyMode === 'serial'), true)
   failContents = false
-  const retryTry = await mainPushQueue(transientGet, 'repos/gronxb/bake-native', transientTip, 'gronxb/bake-native', 'main')
+  const retryTry = await mainPushQueue(transientGet, 'repos/' + testPolicyRepo, transientTip, testPolicyRepo, 'main', [], {
+    requiredMainWorkflows: testWorkflows,
+  })
   assert.equal(retryTry.safeToAdvance, true)
   assert.equal(retryTry.workflows.every((w) => w.concurrencyMode === 'per-sha'), true)
 
@@ -1425,12 +1642,13 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
   // while hitting maxConcurrentMainRuns fails closed with target_ci_inflight_cap (and NaN cap falls back safely to 8).
   const perShaTip = 'f'.repeat(40)
   const perShaGet = async (path: string) => {
+    if (path.includes('/rules/branches/')) return []
     if (path.includes('/contents/.github/workflows/')) return { content: perShaYaml, encoding: 'base64' }
     if (path.includes('/actions/runs?')) {
       return {
         total_count: 3,
         workflow_runs: [
-          { id: 701, path: '.github/workflows/parity.yml', event: 'push', head_branch: 'main', head_sha: perShaTip, status: 'in_progress', conclusion: null },
+          { id: 701, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: perShaTip, status: 'in_progress', conclusion: null },
           { id: 702, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: perShaTip, status: 'queued', conclusion: null },
           { id: 700, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: shaRun, status: 'in_progress', conclusion: null },
         ],
@@ -1438,16 +1656,429 @@ test('dashboard exposes direct merge queue, fleet slots and UI helpers without l
     }
     throw Error('unexpected ' + path)
   }
-  const perShaAllowed = await mainPushQueue(perShaGet, 'repos/gronxb/bake-native', perShaTip, 'gronxb/bake-native', 'main', [], { maxConcurrentMainRuns: 4 })
+  const perShaAllowed = await mainPushQueue(perShaGet, 'repos/' + testPolicyRepo, perShaTip, testPolicyRepo, 'main', [], {
+    maxConcurrentMainRuns: 4,
+    requiredMainWorkflows: testWorkflows,
+  })
   assert.equal(perShaAllowed.safeToAdvance, true)
   assert.equal(perShaAllowed.workflows.every((w) => w.concurrencyMode === 'per-sha'), true)
 
-  const perShaCapped = await mainPushQueue(perShaGet, 'repos/gronxb/bake-native', perShaTip, 'gronxb/bake-native', 'main', [], { maxConcurrentMainRuns: 2 })
+  const perShaCapped = await mainPushQueue(perShaGet, 'repos/' + testPolicyRepo, perShaTip, testPolicyRepo, 'main', [], {
+    maxConcurrentMainRuns: 2,
+    requiredMainWorkflows: testWorkflows,
+  })
   assert.equal(perShaCapped.safeToAdvance, false)
   assert.equal(perShaCapped.reason, 'target_ci_inflight_cap')
 
-  const perShaNanFallback = await mainPushQueue(perShaGet, 'repos/gronxb/bake-native', perShaTip, 'gronxb/bake-native', 'main', [], { maxConcurrentMainRuns: Number.NaN })
+  const perShaNanFallback = await mainPushQueue(perShaGet, 'repos/' + testPolicyRepo, perShaTip, testPolicyRepo, 'main', [], {
+    maxConcurrentMainRuns: Number.NaN,
+    requiredMainWorkflows: testWorkflows,
+  })
   assert.equal(perShaNanFallback.safeToAdvance, true)
+
+  // Protection-rules-based unwatched required workflow guard, pinned serial deployment workflow protection,
+  // serial cancel-in-progress=true protection, and full cancelled-SHA (jobs=0) recovery diagnostics.
+  const { inspectWorkflowMainConcurrency } = await import('../delivery.ts')
+  assert.deepEqual(
+    inspectWorkflowMainConcurrency(`concurrency:\n  group: deploy-\${{ github.ref }}\n  cancel-in-progress: true\n`),
+    { mode: 'serial', cancelInProgress: true },
+  )
+  assert.deepEqual(
+    inspectWorkflowMainConcurrency(
+      `concurrency:\n  group: scaffold-\${{ github.ref }}\n  cancel-in-progress: \${{ github.event_name == 'pull_request' }}\n`,
+    ),
+    { mode: 'serial', cancelInProgress: false },
+  )
+
+  const covRepo = 'acme/protected-app'
+  const covShaPrev = '2'.repeat(40)
+  const covShaEvicted = '3'.repeat(40)
+  const covShaTip = '4'.repeat(40)
+  const serialNoCancelYaml = Buffer.from(
+    `concurrency:\n  group: wf-\${{ github.ref }}\n  cancel-in-progress: \${{ github.event_name == 'pull_request' }}\n`,
+    'utf8',
+  ).toString('base64')
+  const serialCancelYaml = Buffer.from(
+    `concurrency:\n  group: deploy-\${{ github.ref }}\n  cancel-in-progress: true\n`,
+    'utf8',
+  ).toString('base64')
+
+  const covGet = async (path: string) => {
+    if (path.includes('/rules/branches/main')) {
+      return [
+        {
+          type: 'required_status_checks',
+          parameters: {
+            required_status_checks: [
+              { context: 'CI gate' },
+              { context: 'Scaffold smoke' },
+              { context: 'Support list' },
+              { context: 'External App Check' },
+            ],
+          },
+        },
+      ]
+    }
+    if (path.includes(`/commits/${covShaTip}/check-runs`)) {
+      // Tip just pushed: only CI gate check-run exists yet; other required checks map via covShaPrev.
+      return {
+        total_count: 1,
+        check_runs: [
+          { name: 'CI gate', check_suite: { id: 9001 }, html_url: 'https://github.com/acme/protected-app/actions/runs/9101/job/1' },
+        ],
+      }
+    }
+    if (path.includes(`/commits/${covShaPrev}/check-runs`)) {
+      return {
+        total_count: 4,
+        check_runs: [
+          { name: 'CI gate', check_suite: { id: 8001 }, html_url: 'https://github.com/acme/protected-app/actions/runs/8101/job/1' },
+          { name: 'Scaffold smoke', check_suite: { id: 8002 }, html_url: 'https://github.com/acme/protected-app/actions/runs/8102/job/2' },
+          { name: 'Support list', check_suite: { id: 8003 }, html_url: 'https://github.com/acme/protected-app/actions/runs/8103/job/3' },
+          { name: 'External App Check', check_suite: { id: 8999 }, html_url: 'https://external.example/checks/42' },
+        ],
+      }
+    }
+    if (path.includes('/contents/.github/workflows/ci.yml') || path.includes('/contents/.github/workflows/macos.yml')) {
+      return { content: perShaYaml, encoding: 'base64' }
+    }
+    if (
+      path.includes('/contents/.github/workflows/scaffold.yml') ||
+      path.includes('/contents/.github/workflows/support.yml')
+    ) {
+      return { content: serialNoCancelYaml, encoding: 'base64' }
+    }
+    if (path.includes('/contents/.github/workflows/release.yml')) {
+      // Even if YAML mistakenly had perShaYaml, serialMainWorkflows pins it strictly serial.
+      return { content: perShaYaml, encoding: 'base64' }
+    }
+    if (path.includes('/actions/runs?')) {
+      return {
+        total_count: 11,
+        workflow_runs: [
+          // Tip SHA: configured ci.yml & macos.yml are per-sha (in_progress), unwatched scaffold.yml is queued while prev is running!
+          { id: 9101, check_suite_id: 9001, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: covShaTip, status: 'in_progress', conclusion: null, html_url: '' },
+          { id: 9102, check_suite_id: 9002, path: '.github/workflows/macos.yml', event: 'push', head_branch: 'main', head_sha: covShaTip, status: 'in_progress', conclusion: null, html_url: '' },
+          { id: 9103, check_suite_id: 9003, path: '.github/workflows/scaffold.yml', event: 'push', head_branch: 'main', head_sha: covShaTip, status: 'queued', conclusion: null, html_url: 'https://github.com/acme/protected-app/actions/runs/9103' },
+          { id: 9104, check_suite_id: 9004, path: '.github/workflows/support.yml', event: 'push', head_branch: 'main', head_sha: covShaTip, status: 'completed', conclusion: 'success', html_url: '' },
+          { id: 9105, check_suite_id: 9005, path: '.github/workflows/release.yml', event: 'push', head_branch: 'main', head_sha: covShaTip, status: 'completed', conclusion: 'success', html_url: '' },
+          // Evicted earlier landed SHA: 3 unwatched workflows (2 required + 1 serial release) cancelled with 0 jobs!
+          { id: 8601, check_suite_id: 8601, path: '.github/workflows/scaffold.yml', event: 'push', head_branch: 'main', head_sha: covShaEvicted, status: 'completed', conclusion: 'cancelled', html_url: 'https://github.com/acme/protected-app/actions/runs/8601' },
+          { id: 8602, check_suite_id: 8602, path: '.github/workflows/support.yml', event: 'push', head_branch: 'main', head_sha: covShaEvicted, status: 'completed', conclusion: 'cancelled', html_url: 'https://github.com/acme/protected-app/actions/runs/8602' },
+          { id: 8603, check_suite_id: 8603, path: '.github/workflows/release.yml', event: 'push', head_branch: 'main', head_sha: covShaEvicted, status: 'completed', conclusion: 'cancelled', html_url: 'https://github.com/acme/protected-app/actions/runs/8603' },
+          // Previous completed SHA used for check-run mapping + active scaffold run
+          { id: 8101, check_suite_id: 8001, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: covShaPrev, status: 'completed', conclusion: 'success', html_url: '' },
+          { id: 8102, check_suite_id: 8002, path: '.github/workflows/scaffold.yml', event: 'push', head_branch: 'main', head_sha: covShaPrev, status: 'in_progress', conclusion: null, html_url: '' },
+          { id: 8103, check_suite_id: 8003, path: '.github/workflows/support.yml', event: 'push', head_branch: 'main', head_sha: covShaPrev, status: 'completed', conclusion: 'success', html_url: '' },
+        ],
+      }
+    }
+    if (path.includes('/actions/runs/8601/jobs') || path.includes('/actions/runs/8602/jobs') || path.includes('/actions/runs/8603/jobs')) {
+      return { total_count: 0, jobs: [] }
+    }
+    throw Error('unexpected ' + path)
+  }
+
+  const covQueue = await mainPushQueue(
+    covGet,
+    'repos/' + covRepo,
+    covShaTip,
+    covRepo,
+    'main',
+    [{ head: covShaEvicted, issues: [1645] }],
+    {
+      requiredMainWorkflows: ['.github/workflows/ci.yml', '.github/workflows/macos.yml'],
+      serialMainWorkflows: ['.github/workflows/release.yml'],
+    },
+  )
+  // Configured ci/macos are per-sha, YET pushQueue STILL blocks because discovered required scaffold.yml has a queued serial run!
+  assert.equal(covQueue.safeToAdvance, false)
+  assert.equal(covQueue.reason, 'target_ci_concurrency_queue')
+  assert.equal(covQueue.workflow, '.github/workflows/scaffold.yml')
+  assert.equal(covQueue.queuedRunId, 9103)
+  assert.equal(covQueue.workflowCoverage?.protectionSource, 'rulesets')
+  assert.deepEqual(
+    covQueue.workflowCoverage?.unwatchedRequiredWorkflows.map((w) => w.workflow),
+    ['.github/workflows/scaffold.yml', '.github/workflows/support.yml'],
+  )
+  assert.deepEqual(covQueue.workflowCoverage?.externalRequiredChecks, ['External App Check'])
+  assert.deepEqual(covQueue.workflowCoverage?.unmappedRequiredChecks, [])
+  // Pinned serial deployment workflow stays serial even when YAML contains github.sha!
+  const releaseState = covQueue.workflows.find((w) => w.workflow === '.github/workflows/release.yml')
+  assert.equal(releaseState?.concurrencyMode, 'serial')
+  assert.equal(releaseState?.pinnedSerial, true)
+  assert.equal(releaseState?.role, 'observed_push')
+  // All 3 unwatched jobs=0 cancelled runs on covShaEvicted are surfaced in cancelledMainRuns AND grouped in cancelledMainShas.
+  assert.equal(covQueue.cancelledMainRuns.length, 3)
+  assert.equal(covQueue.cancelledMainRuns.every((r) => r.evicted && r.requiresApproval), true)
+  assert.equal(covQueue.cancelledMainShas?.length, 1)
+  assert.equal(covQueue.cancelledMainShas?.[0].head, covShaEvicted)
+  assert.deepEqual(covQueue.cancelledMainShas?.[0].issues, [1645])
+  assert.equal(covQueue.cancelledMainShas?.[0].evictedCount, 3)
+  assert.deepEqual(
+    covQueue.cancelledMainShas?.[0].missingRequiredChecks.sort(),
+    ['Scaffold smoke', 'Support list'],
+  )
+  assert.equal(covQueue.cancelledMainShas?.[0].verifiedBlocked, true)
+
+  // Dashboard surfaces both read-only configure_required_main_workflows and recover_cancelled_main_ci actions + guardReasons.
+  const covBoard = dashboard(
+    covRepo,
+    'local-coordinator-only',
+    { ...delivery, main: { sha: covShaTip, state: 'pending', count: 1, problems: [] } },
+    rowsFull,
+    [],
+    4,
+    [],
+    emptyTeam,
+    [],
+    { ...direct, pushQueue: covQueue },
+  )
+  const cfgAction = covBoard.recovery.nextPermittedActions.find((a) => a.action === 'configure_required_main_workflows')
+  assert.ok(cfgAction)
+  assert.equal(cfgAction.readOnly, true)
+  assert.ok(cfgAction.reason.includes('.github/workflows/scaffold.yml'))
+  assert.ok(covBoard.recovery.guardReasons?.includes('unwatched_required_workflow:.github/workflows/scaffold.yml'))
+  assert.equal(covBoard.recovery.main.cancelledMainShas?.[0].evictedCount, 3)
+
+  // Serial workflow with cancel-in-progress: true blocks on even a SINGLE in_progress run (active.length > 0).
+  const cancelInProgressTip = '5'.repeat(40)
+  const cancelInProgressRepo = 'acme/deploy-cancel'
+  const cancelInProgressQueue = await mainPushQueue(
+    async (path: string) => {
+      if (path.includes('/rules/branches/')) return []
+      if (path.includes('/contents/.github/workflows/ci.yml')) return { content: perShaYaml, encoding: 'base64' }
+      if (path.includes('/contents/.github/workflows/deploy.yml')) return { content: serialCancelYaml, encoding: 'base64' }
+      if (path.includes('/actions/runs?')) {
+        return {
+          total_count: 2,
+          workflow_runs: [
+            { id: 9201, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: cancelInProgressTip, status: 'completed', conclusion: 'success' },
+            { id: 9202, path: '.github/workflows/deploy.yml', event: 'push', head_branch: 'main', head_sha: cancelInProgressTip, status: 'in_progress', conclusion: null },
+          ],
+        }
+      }
+      throw Error('unexpected ' + path)
+    },
+    'repos/' + cancelInProgressRepo,
+    cancelInProgressTip,
+    cancelInProgressRepo,
+    'main',
+    [],
+    { requiredMainWorkflows: ['.github/workflows/ci.yml'] },
+  )
+  assert.equal(cancelInProgressQueue.safeToAdvance, false)
+  assert.equal(cancelInProgressQueue.reason, 'target_ci_concurrency_queue')
+  assert.equal(cancelInProgressQueue.workflow, '.github/workflows/deploy.yml')
+
+  // Ruleset transient 503 fails closed (target_ci_concurrency_unknown), while 404 degrades gracefully without crashing.
+  const rulesetErrTip = '6'.repeat(40)
+  const rulesetErrRepo = 'acme/ruleset-err'
+  const rulesetErrQueue = await mainPushQueue(
+    async (path: string) => {
+      if (path.includes('/rules/branches/')) throw Object.assign(Error('503 Service Unavailable'), { status: 503 })
+      if (path.includes('/actions/runs?')) return { total_count: 0, workflow_runs: [] }
+      throw Error('unexpected ' + path)
+    },
+    'repos/' + rulesetErrRepo,
+    rulesetErrTip,
+    rulesetErrRepo,
+    'main',
+    [],
+    { requiredMainWorkflows: ['.github/workflows/ci.yml'] },
+  )
+  assert.equal(rulesetErrQueue.safeToAdvance, false)
+  assert.equal(rulesetErrQueue.reason, 'target_ci_concurrency_unknown')
+  assert.equal(rulesetErrQueue.workflowCoverage?.protectionSource, 'error')
+
+  const ruleset404Tip = '7'.repeat(40)
+  const ruleset404Repo = 'acme/classic-only'
+  const ruleset404Queue = await mainPushQueue(
+    async (path: string) => {
+      if (path.includes('/rules/branches/')) throw Object.assign(Error('404 Not Found'), { status: 404 })
+      if (path.includes('/branches/main')) return { protected: false }
+      if (path.includes('/contents/.github/workflows/ci.yml')) return { content: perShaYaml, encoding: 'base64' }
+      if (path.includes('/actions/runs?')) {
+        return {
+          total_count: 1,
+          workflow_runs: [
+            { id: 9301, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: ruleset404Tip, status: 'completed', conclusion: 'success' },
+          ],
+        }
+      }
+      throw Error('unexpected ' + path)
+    },
+    'repos/' + ruleset404Repo,
+    ruleset404Tip,
+    ruleset404Repo,
+    'main',
+    [],
+    { requiredMainWorkflows: ['.github/workflows/ci.yml'] },
+  )
+  assert.equal(ruleset404Queue.safeToAdvance, true)
+  assert.equal(ruleset404Queue.workflowCoverage?.protectionSource, 'unavailable')
+
+  // Classic branch protection fallback transient 503 fails closed WITHOUT poisoning branchProtectionCache,
+  // and recovers cleanly on the next call.
+  const classicFallbackRepo = 'acme/classic-transient'
+  const classicTip = '8'.repeat(40)
+  let classicFails = true
+  const classicGet = async (path: string) => {
+    if (path.includes('/rules/branches/')) throw Object.assign(Error('404 Not Found'), { status: 404 })
+    if (path.includes('/branches/main')) {
+      if (classicFails) throw Object.assign(Error('503 Service Unavailable'), { status: 503 })
+      return { protected: true, protection: { enabled: true, required_status_checks: { contexts: ['CI gate'] } } }
+    }
+    if (path.includes('/commits/' + classicTip + '/check-runs')) {
+      return {
+        total_count: 1,
+        check_runs: [{ name: 'CI gate', check_suite: { id: 9401 }, html_url: 'https://github.com/acme/classic-transient/actions/runs/9401/job/1' }],
+      }
+    }
+    if (path.includes('/contents/.github/workflows/ci.yml')) return { content: perShaYaml, encoding: 'base64' }
+    if (path.includes('/actions/runs?')) {
+      return {
+        total_count: 1,
+        workflow_runs: [
+          { id: 9401, check_suite_id: 9401, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: classicTip, status: 'completed', conclusion: 'success' },
+        ],
+      }
+    }
+    throw Error('unexpected ' + path)
+  }
+  const classicErr = await mainPushQueue(classicGet, 'repos/' + classicFallbackRepo, classicTip, classicFallbackRepo, 'main', [], {
+    requiredMainWorkflows: ['.github/workflows/ci.yml'],
+  })
+  assert.equal(classicErr.safeToAdvance, false)
+  assert.equal(classicErr.reason, 'target_ci_concurrency_unknown')
+  assert.equal(classicErr.workflowCoverage?.protectionSource, 'error')
+  classicFails = false
+  const classicOk = await mainPushQueue(classicGet, 'repos/' + classicFallbackRepo, classicTip, classicFallbackRepo, 'main', [], {
+    requiredMainWorkflows: ['.github/workflows/ci.yml'],
+  })
+  assert.equal(classicOk.safeToAdvance, true)
+  assert.equal(classicOk.workflowCoverage?.protectionSource, 'branch_protection')
+  assert.deepEqual(classicOk.workflowCoverage?.requiredChecks, ['CI gate'])
+
+  // Historical mapping walks past a partially evicted (jobs=0) intermediate SHA back to an earlier fully-green SHA,
+  // and tipSha check-runs never poison completedCheckRunsCache. Also tests pinned serial spawn-lag hold.
+  const walkRepo = 'acme/walk-past-eviction'
+  const walkShaGreen = 'a1'.repeat(20)
+  const walkShaEvicted = 'a2'.repeat(20)
+  const walkShaTip = 'a3'.repeat(20)
+  let tipCheckRunsCalls = 0
+  const walkGet = async (path: string) => {
+    if (path.includes('/rules/branches/main')) {
+      return [
+        {
+          type: 'required_status_checks',
+          parameters: { required_status_checks: [{ context: 'CI gate' }, { context: 'Scaffold smoke' }] },
+        },
+      ]
+    }
+    if (path.includes(`/commits/${walkShaTip}/check-runs`)) {
+      tipCheckRunsCalls++
+      return {
+        total_count: 1,
+        check_runs: [
+          { name: 'CI gate', check_suite: { id: 9501 }, html_url: 'https://github.com/acme/walk-past-eviction/actions/runs/9501/job/1' },
+        ],
+      }
+    }
+    if (path.includes(`/commits/${walkShaEvicted}/check-runs`)) {
+      // Intermediate SHA had scaffold.yml evicted (jobs=0 -> zero Scaffold smoke check-run!)
+      return {
+        total_count: 1,
+        check_runs: [
+          { name: 'CI gate', check_suite: { id: 9451 }, html_url: 'https://github.com/acme/walk-past-eviction/actions/runs/9451/job/1' },
+        ],
+      }
+    }
+    if (path.includes(`/commits/${walkShaGreen}/check-runs`)) {
+      return {
+        total_count: 2,
+        check_runs: [
+          { name: 'CI gate', check_suite: { id: 9401 }, html_url: 'https://github.com/acme/walk-past-eviction/actions/runs/9401/job/1' },
+          { name: 'Scaffold smoke', check_suite: { id: 9402 }, html_url: 'https://github.com/acme/walk-past-eviction/actions/runs/9402/job/2' },
+        ],
+      }
+    }
+    if (path.includes('/contents/.github/workflows/ci.yml')) return { content: perShaYaml, encoding: 'base64' }
+    if (path.includes('/contents/.github/workflows/scaffold.yml') || path.includes('/contents/.github/workflows/release.yml')) {
+      return { content: serialNoCancelYaml, encoding: 'base64' }
+    }
+    if (path.includes('/actions/runs?')) {
+      return {
+        total_count: 6,
+        workflow_runs: [
+          // Tip: ci.yml completed fast, scaffold.yml NOT spawned yet, release.yml NOT spawned yet while older release.yml is running!
+          { id: 9501, check_suite_id: 9501, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: walkShaTip, status: 'completed', conclusion: 'success' },
+          // Intermediate evicted SHA (newest historical): ci.yml passed, scaffold.yml cancelled (jobs=0), release.yml still running!
+          { id: 9451, check_suite_id: 9451, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: walkShaEvicted, status: 'completed', conclusion: 'success' },
+          { id: 9452, check_suite_id: 9452, path: '.github/workflows/scaffold.yml', event: 'push', head_branch: 'main', head_sha: walkShaEvicted, status: 'completed', conclusion: 'cancelled' },
+          { id: 9453, check_suite_id: 9453, path: '.github/workflows/release.yml', event: 'push', head_branch: 'main', head_sha: walkShaEvicted, status: 'in_progress', conclusion: null },
+          // Earlier fully-green SHA: both ci.yml and scaffold.yml passed!
+          { id: 9401, check_suite_id: 9401, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: walkShaGreen, status: 'completed', conclusion: 'success' },
+          { id: 9402, check_suite_id: 9402, path: '.github/workflows/scaffold.yml', event: 'push', head_branch: 'main', head_sha: walkShaGreen, status: 'completed', conclusion: 'success' },
+        ],
+      }
+    }
+    if (path.includes('/actions/runs/9452/jobs')) return { total_count: 0, jobs: [] }
+    throw Error('unexpected ' + path)
+  }
+  const walkQueue1 = await mainPushQueue(walkGet, 'repos/' + walkRepo, walkShaTip, walkRepo, 'main', [], {
+    requiredMainWorkflows: ['.github/workflows/ci.yml'],
+    serialMainWorkflows: ['.github/workflows/release.yml'],
+  })
+  // Discovered scaffold.yml from walkShaGreen past evicted walkShaEvicted AND blocked on workflow_run_not_spawned!
+  assert.equal(walkQueue1.safeToAdvance, false)
+  assert.equal(walkQueue1.reason, 'workflow_run_not_spawned')
+  assert.equal(walkQueue1.workflow, '.github/workflows/scaffold.yml')
+  assert.deepEqual(walkQueue1.workflowCoverage?.unwatchedRequiredWorkflows.map((w) => w.workflow), [
+    '.github/workflows/scaffold.yml',
+  ])
+  // Pinned serial release.yml also holds spawn-lag window (active on walkShaEvicted, !tipRun on walkShaTip).
+  const walkRelease = walkQueue1.workflows.find((w) => w.workflow === '.github/workflows/release.yml')
+  assert.equal(walkRelease?.safeToAdvance, false)
+  assert.equal(walkRelease?.reason, 'workflow_run_not_spawned')
+  // Second call still queries tipSha check-runs (never cached for tipSha!).
+  await mainPushQueue(walkGet, 'repos/' + walkRepo, walkShaTip, walkRepo, 'main', [], {
+    requiredMainWorkflows: ['.github/workflows/ci.yml'],
+    serialMainWorkflows: ['.github/workflows/release.yml'],
+  })
+  assert.equal(tipCheckRunsCalls, 2)
+
+  // mainChecks fails closed when an unwatched push workflow is cancelled/queued on sha OR a requiredMainChecks context is missing.
+  const { mainChecks: checkMainFn } = await import('../delivery.ts')
+  const unwatchedCancelledMain = await checkMainFn(
+    async (path: string) => {
+      if (path.includes('/check-runs?'))
+        return { total_count: 1, check_runs: [{ id: 1, name: 'CI gate', conclusion: 'success', html_url: '' }] }
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/actions/runs?')) {
+        return {
+          total_count: 2,
+          workflow_runs: [
+            { id: 1, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: covShaEvicted, status: 'completed', conclusion: 'success', html_url: '' },
+            { id: 2, path: '.github/workflows/scaffold.yml', event: 'push', head_branch: 'main', head_sha: covShaEvicted, status: 'completed', conclusion: 'cancelled', html_url: '' },
+          ],
+        }
+      }
+      throw Error('unexpected ' + path)
+    },
+    'repos/' + covRepo,
+    covShaEvicted,
+    covRepo,
+    'main',
+    {
+      requiredMainWorkflows: ['.github/workflows/ci.yml'],
+      requiredMainChecks: ['CI gate', 'Scaffold smoke'],
+    },
+  )
+  assert.equal(unwatchedCancelledMain.state, 'cancelled')
+  assert.deepEqual(unwatchedCancelledMain.missingRequiredChecks, ['Scaffold smoke'])
+  assert.ok(unwatchedCancelledMain.guardReasons?.includes('cancelled_push_workflow:.github/workflows/scaffold.yml'))
+  assert.ok(unwatchedCancelledMain.guardReasons?.includes('missing_required_main_check:Scaffold smoke'))
 })
 
 test('full-fleet multi-host saturation isolates one stale slot and fans out dispatchPlan across all 4 hosts', () => {
@@ -1678,4 +2309,838 @@ test('full-fleet multi-host saturation isolates one stale slot and fans out disp
   assert.equal(staleBlocksAllBoard.recovery.saturation.staleSlots, 1)
   assert.equal(staleBlocksAllBoard.recovery.saturation.shouldDispatch, false)
   assert.equal(staleBlocksAllBoard.recovery.saturation.reason, 'confirm_stop_before_dispatch')
+})
+
+test('per-repository policy defaults fail closed and supports dynamic custom verification gates', async (t) => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { clearRepoPolicyCache, deviceCode, repoPolicy } = await import('../repoPolicy.ts')
+  const { candidates } = await import('../candidates.ts')
+  const { reservations } = await import('../queue.ts')
+  const { activeGatesOf, gateCells } = await import('../src/fleetView.ts')
+
+  // Unconfigured repository fails closed with zero hardcoded target-repo rules.
+  const emptyPolicy = repoPolicy('acme/unconfigured')
+  assert.equal(Boolean(emptyPolicy.statusWrite), false)
+  assert.equal(Boolean(emptyPolicy.priorityWrite), false)
+  assert.equal(Boolean(emptyPolicy.trainPolicy), false)
+  assert.equal(Boolean(emptyPolicy.workflowLifecycle), false)
+  assert.equal(emptyPolicy.requiredMainWorkflows, undefined)
+  assert.equal(deviceCode(['native/android/Main.kt', 'ios/App.swift', 'rust/core.rs']), 'none')
+
+  // Explicit policy file loads per-repo rules cleanly and stays isolated to matching repo only.
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-policy-'))
+  const policyPath = join(dir, 'policy.json')
+  writeFileSync(
+    policyPath,
+    JSON.stringify({
+      'acme/web-app': {
+        gates: ['review', 'web'],
+        statusWrite: true,
+        priorityWrite: true,
+        requiredMainWorkflows: ['.github/workflows/web.yml'],
+        deviceRules: [{ name: 'browser', pattern: '^apps/web/' }],
+      },
+    }),
+  )
+  const prevPolicyEnv = process.env.BAKERY_REPO_POLICY_FILE
+  process.env.BAKERY_REPO_POLICY_FILE = policyPath
+  clearRepoPolicyCache()
+  t.after(() => {
+    if (prevPolicyEnv === undefined) delete process.env.BAKERY_REPO_POLICY_FILE
+    else process.env.BAKERY_REPO_POLICY_FILE = prevPolicyEnv
+    clearRepoPolicyCache()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const webPolicy = repoPolicy('acme/web-app')
+  assert.deepEqual(webPolicy.gates, ['review', 'web'])
+  assert.equal(webPolicy.statusWrite, true)
+  assert.equal(webPolicy.priorityWrite, true)
+  assert.deepEqual(webPolicy.requiredMainWorkflows, ['.github/workflows/web.yml'])
+  assert.equal(deviceCode(['apps/web/index.tsx'], webPolicy.deviceRules), 'browser')
+  assert.equal(repoPolicy('acme/other').statusWrite, undefined)
+
+  // Dynamic 2-gate queue (review + web) stages, prioritizes specialized gate before review,
+  // lands without linux/macos/windows, and exposes only ['review', 'web'] in status, metrics & UI view.
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const queue = candidates(db, 'acme/web-app', { gates: webPolicy.gates })
+  const jobs = reservations(db, 'acme/web-app')
+  const scope = { paths: ['apps/web/app.tsx'], devices: [], dependsOn: [] }
+  const rowItem = {
+    repo: 'acme/web-app',
+    number: 1,
+    url: 'https://github.com/acme/web-app/issues/1',
+    title: 'Web button',
+    group: 'Open' as const,
+    stage: 'Todo' as const,
+    workflow: 'ready' as const,
+    revision: 'r1',
+    labels: ['bakery:ready'],
+    owners: [] as string[],
+    assign: null,
+    priority: 'P1',
+    parent: null,
+    children: 0,
+    scope,
+  }
+  const claim = jobs.claim([rowItem as never], 1, 'web-1@11111111-1111-4111-8111-111111111111', 'req-web-build', 'r1', scope)
+  const shaBase = '1'.repeat(40)
+  const shaHead = '2'.repeat(40)
+  const cid = queue.submit(claim, shaHead, shaBase)
+  const batch = queue.stageBatch({
+    candidateIds: [cid],
+    parent: shaBase,
+    head: shaHead,
+    commits: { [cid]: shaHead },
+    core: false,
+  })
+  assert.deepEqual(queue.missingFor(batch), ['review', 'web'])
+  const firstTake = queue.take('web-2@22222222-2222-4222-8222-222222222222', 'req-v1', ['review', 'web'])!
+  assert.equal(firstTake.gate, 'web', 'scarce non-review gate prioritized first')
+  queue.report(firstTake.agent, firstTake.fence, shaHead, 'pass', 4, 'web suite ok')
+  const secondTake = queue.take('web-2@22222222-2222-4222-8222-222222222222', 'req-v2', ['review', 'web'])!
+  assert.equal(secondTake.gate, 'review')
+  queue.report(secondTake.agent, secondTake.fence, shaHead, 'pass', 1, 'review ok')
+  assert.deepEqual(queue.missingFor(batch), [])
+
+  const st = queue.status()
+  assert.deepEqual(st.gates, ['review', 'web'])
+  const m = queue.metrics([['build', 'web', 'review']])
+  assert.deepEqual(Object.keys(m.gates), ['review', 'web'])
+  assert.deepEqual(activeGatesOf({ ...st, metrics: m, slots: [] } as never), ['review', 'web'])
+  assert.deepEqual(
+    gateCells(st.batches[0] as never, st.gates).map((c) => [c.gate, c.state]),
+    [
+      ['review', 'pass'],
+      ['web', 'pass'],
+    ],
+  )
+  const tel = queue.telemetry({ sinceHours: 24, limit: 10 })
+  assert.deepEqual(Object.keys(tel.latenciesMs.gateDurationByGate), ['review', 'web'])
+
+  // Malformed policy JSON fails closed instead of silently dropping guards; partial map errors stay isolated to the broken repo.
+  writeFileSync(
+    policyPath,
+    JSON.stringify({
+      'acme/web-app': { gates: ['review', 'web'], excludePullLabels: ['release'] },
+      'acme/broken': { gates: ['build'] },
+      'acme/redos': { deviceRules: [{ name: 'bad', pattern: '(a+)+$' }] },
+      'acme/badregex': { deviceRules: [{ name: 'bad', pattern: '[unclosed' }] },
+      'acme/.github': { statusWrite: true },
+    }),
+  )
+  clearRepoPolicyCache()
+  assert.deepEqual(repoPolicy('acme/web-app').gates, ['review', 'web'])
+  assert.equal(repoPolicy('acme/.github').statusWrite, true)
+  assert.throws(() => repoPolicy('acme/broken'), /Invalid repository policy/)
+  assert.throws(() => repoPolicy('acme/redos'), /Invalid repository policy/)
+  assert.throws(() => repoPolicy('acme/badregex'), /Invalid repository policy/)
+  assert.equal(deviceCode(['a.ts'], [{ name: 'bad', pattern: '(a+)+$' }]), 'shared')
+
+  writeFileSync(policyPath, '{ broken json')
+  clearRepoPolicyCache()
+  assert.throws(() => repoPolicy('acme/web-app'), /Invalid JSON/)
+
+  // Restore valid policy and verify PR-mode team.ts excludes bakery:manual and configured excludePullLabels.
+  writeFileSync(
+    policyPath,
+    JSON.stringify({
+      'acme/web-app': { excludePullLabels: ['release'] },
+    }),
+  )
+  clearRepoPolicyCache()
+  const teamDb = new DatabaseSync(':memory:')
+  t.after(() => teamDb.close())
+  const tStore = (await import('../team.ts')).team(teamDb, 'acme/web-app')
+  const tJobs = reservations(teamDb, 'acme/web-app')
+  tStore.register({ agent: 'author', role: 'implement', capabilities: ['build'] })
+  tStore.register({ agent: 'verifier', role: 'verify', capabilities: ['acceptance'] })
+  const tClaim = tJobs.claim([rowItem as never], 1, 'author', 'req-team-1', 'r1', scope)
+  const basePull = {
+    number: 99,
+    head: 'h'.repeat(40),
+    base: 'b'.repeat(40),
+    profile: { size: 'S', lines: 10, files: 1, risk: 'Low risk', evidence: 'ok', slices: ['acceptance'] },
+    issues: [1],
+    labels: [] as string[],
+  }
+  tStore.submit('author', 1, tClaim.fence, basePull, 'ready')
+  const manualSummary = tStore.summary([{ ...basePull, labels: ['bakery:manual'] }])
+  assert.equal(manualSummary.work[0]?.next, 'Parked')
+  assert.equal(tStore.take('verifier', 'req-t-manual', [{ ...basePull, labels: ['bakery:manual'] }]), null)
+  const releaseSummary = tStore.summary([{ ...basePull, labels: ['release'] }])
+  assert.equal(releaseSummary.work[0]?.next, 'Parked')
+  assert.equal(tStore.take('verifier', 'req-t-release', [{ ...basePull, labels: ['release'] }]), null)
+
+  // auth.ts TS-side path traversal guards reject '..' before IPC dispatch.
+  const authMod = await import('../auth.ts')
+  assert.throws(() => authMod.createLabel('1', 'repos/acme/../labels', { name: 'x' }), /Invalid label path/)
+  assert.throws(() => authMod.removePriority('1', 'repos/acme/../issues/1/labels', 'P1'), /Invalid priority/)
+  assert.throws(() => authMod.patchStatus('1', 'repos/acme/../issues/1', 'Done'), /Invalid issue path/)
+  assert.throws(() => authMod.removeStage('1', 'repos/acme/../issues/1/labels', 'bakery:ready'), /Invalid Bakery stage/)
+})
+
+test('PR overlap holds remain fail-closed while surfacing exact overlapping files, actual conflicts, owners, central-registry serial tags, and resolution order', async (t) => {
+  const { clearRepoPolicyCache } = await import('../repoPolicy.ts')
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-overlap-policy-'))
+  const policyPath = join(dir, 'policy.json')
+  const prevPolicyFile = process.env.BAKERY_REPO_POLICY_FILE
+  t.after(() => {
+    if (prevPolicyFile === undefined) delete process.env.BAKERY_REPO_POLICY_FILE
+    else process.env.BAKERY_REPO_POLICY_FILE = prevPolicyFile
+    clearRepoPolicyCache()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const testRepo = 'acme/widget'
+  writeFileSync(
+    policyPath,
+    JSON.stringify({
+      repo: testRepo,
+      serialRegistryPaths: ['registry/device-tests.json'],
+    }),
+  )
+  process.env.BAKERY_REPO_POLICY_FILE = policyPath
+  clearRepoPolicyCache()
+
+  const issue1654 = {
+    number: 1654,
+    title: 'Android feature with central test registry entry',
+    group: 'Open',
+    stage: 'Todo',
+    workflow: 'ready',
+    revision: 'r1',
+    repo: testRepo,
+    priority: 'P1',
+    owners: [],
+    labels: ['bakery:ready'],
+    children: 0,
+    scope: { paths: ['registry/device-tests.json', 'native/android/feature.kt'], devices: [], dependsOn: [] },
+  }
+  const makePull = (num: number, opts: { files: string[]; mergeable: string; draft: boolean; author: string }) => ({
+    number: num,
+    title: `PR #${num}`,
+    url: `https://example.com/${num}`,
+    author: opts.author,
+    draft: opts.draft,
+    head: String(num).padStart(40, 'a'),
+    base: 'b'.repeat(40),
+    target: 'main',
+    source: `branch-${num}`,
+    labels: [],
+    files: opts.files,
+    issues: [],
+    failedChecks: [],
+    ci: 'SUCCESS',
+    review: 'REVIEW_REQUIRED',
+    mergeable: opts.mergeable,
+    nextAction: opts.draft ? 'Finish draft' : 'Review changes',
+    gate: 'review',
+    waitingHours: 1,
+    dependsOn: [],
+    overlaps: [],
+    blocker: false,
+  })
+  const delivery = {
+    branch: 'main',
+    main: { sha: 'b'.repeat(40), state: 'passed', problems: [], count: 1, incomplete: false, passed: ['CI'] },
+    truncated: false,
+    pulls: [
+      makePull(1403, { files: ['native/android/feature.kt', 'native/android/root.kt'], mergeable: 'MERGEABLE', draft: true, author: 'alice' }),
+      makePull(1426, { files: ['registry/device-tests.json'], mergeable: 'CONFLICTING', draft: true, author: 'bob' }),
+      makePull(1448, { files: ['registry/device-tests.json'], mergeable: 'MERGEABLE', draft: true, author: 'carol' }),
+      makePull(1498, { files: ['registry/device-tests.json'], mergeable: 'MERGEABLE', draft: false, author: 'dave' }),
+      makePull(1565, { files: ['registry/device-tests.json'], mergeable: 'MERGEABLE', draft: true, author: 'erin' }),
+    ],
+  }
+  const board = dashboard(testRepo, 'local-coordinator-only', delivery as never, [issue1654 as never], [], 8)
+  // Fail-closed: #1654 stays held and is never dispatched in ready while overlapping PRs exist.
+  assert.equal(board.ready.length, 0)
+  assert.equal(board.held.length, 1)
+  const held = board.held[0]
+  assert.ok(held.reason.includes('Check overlap with PR #1403, #1426, #1448, #1498, #1565'))
+  assert.ok(Array.isArray(held.overlaps) && held.overlaps.length === 5)
+
+  // Resolution order: non-draft clean (#1498) first, then clean drafts (#1403, #1448, #1565), then conflicting draft (#1426).
+  assert.deepEqual(
+    held.overlaps.map((o) => [o.resolutionOrder, o.pull, o.conflicting, o.integrationMode, o.owner]),
+    [
+      [1, 1498, false, 'serial_registry', 'dave'],
+      [2, 1403, false, 'standard_overlap', 'alice'],
+      [3, 1448, false, 'serial_registry', 'carol'],
+      [4, 1565, false, 'serial_registry', 'erin'],
+      [5, 1426, true, 'resolve_conflict_first', 'bob'],
+    ],
+  )
+  // Exact overlapping file matching (only overlapping files, never unrelated PR files like root.kt).
+  const p1403 = held.overlaps.find((o) => o.pull === 1403)!
+  assert.deepEqual(p1403.files, ['native/android/feature.kt'])
+  assert.deepEqual(p1403.registryFiles, [])
+  assert.equal(p1403.centralRegistryOnly, false)
+
+  const p1426 = held.overlaps.find((o) => o.pull === 1426)!
+  assert.deepEqual(p1426.files, ['registry/device-tests.json'])
+  assert.deepEqual(p1426.registryFiles, ['registry/device-tests.json'])
+  assert.equal(p1426.centralRegistryOnly, true)
+  assert.equal(p1426.conflicting, true)
+
+  // Without serialRegistryPaths opt-in, no central-registry classification is hardcoded.
+  writeFileSync(policyPath, JSON.stringify({ repo: testRepo }))
+  clearRepoPolicyCache()
+  const boardNoPolicy = dashboard(testRepo, 'local-coordinator-only', delivery as never, [issue1654 as never], [], 8)
+  const p1498NoPolicy = boardNoPolicy.held[0].overlaps!.find((o) => o.pull === 1498)!
+  assert.deepEqual(p1498NoPolicy.registryFiles, [])
+  assert.equal(p1498NoPolicy.centralRegistryOnly, false)
+  assert.equal(p1498NoPolicy.integrationMode, 'standard_overlap')
+
+  // Live openPulls() requests and preserves `mergeable` when serialRegistryPaths is configured (no deferredCheckPolicy needed).
+  const seenOpenPullsQueries: string[] = []
+  const livePulled = await openPulls(
+    assert.fail,
+    testRepo,
+    async (fields) => {
+      seenOpenPullsQueries.push(fields)
+      return {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 1426,
+              title: 'Draft with conflict',
+              url: 'https://example.com/1426',
+              author: { login: 'bob' },
+              isDraft: true,
+              headRefOid: 'a'.repeat(40),
+              baseRefOid: 'b'.repeat(40),
+              baseRefName: 'main',
+              headRefName: 'draft-1426',
+              isCrossRepository: false,
+              labels: { nodes: [] },
+              reviewDecision: 'REVIEW_REQUIRED',
+              baseRef: { target: { oid: 'b'.repeat(40) } },
+              mergeable: 'CONFLICTING',
+              additions: 5,
+              deletions: 1,
+              updatedAt: '2026-12-30T10:00:00Z',
+              changedFiles: 1,
+              files: { nodes: [{ path: 'registry/device-tests.json' }], pageInfo: { hasNextPage: false, endCursor: null } },
+              closingIssuesReferences: { pageInfo: { hasNextPage: false }, nodes: [] },
+              commits: { nodes: [{ commit: { oid: 'a'.repeat(40), committedDate: '2026-12-30T10:00:00Z', statusCheckRollup: { state: 'SUCCESS', contexts: { pageInfo: { hasPreviousPage: false }, nodes: [] } } } }] },
+            },
+          ],
+        },
+      }
+    },
+    { policy: { serialRegistryPaths: ['./registry/device-tests.json'] } },
+  )
+  assert.ok(seenOpenPullsQueries[0].includes('mergeable'))
+  assert.equal(livePulled.rows[0].mergeable, 'CONFLICTING')
+
+  // UI overlap formatter never reports "No git conflict" when mergeability is UNKNOWN.
+  const { formatOverlapSummary } = await import('../src/fleetView.ts')
+  const unknownBoard = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    {
+      ...delivery,
+      pulls: [
+        makePull(1448, { files: ['registry/device-tests.json'], mergeable: 'UNKNOWN', draft: true, author: 'carol' }),
+        makePull(1498, { files: ['registry/device-tests.json'], mergeable: 'MERGEABLE', draft: false, author: 'dave' }),
+      ],
+    } as never,
+    [issue1654 as never],
+    [],
+    8,
+  )
+  const unknownSummary = formatOverlapSummary(unknownBoard.held[0].overlaps!)
+  assert.ok(unknownSummary.includes('Conflict status unknown (1/2)'), unknownSummary)
+  assert.ok(!unknownSummary.includes('No git conflict'), unknownSummary)
+
+  const conflictAndUnknownBoard = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    {
+      ...delivery,
+      pulls: [
+        makePull(1426, { files: ['registry/device-tests.json'], mergeable: 'CONFLICTING', draft: true, author: 'bob' }),
+        makePull(1448, { files: ['registry/device-tests.json'], mergeable: 'UNKNOWN', draft: true, author: 'carol' }),
+      ],
+    } as never,
+    [issue1654 as never],
+    [],
+    8,
+  )
+  const mixedSummary = formatOverlapSummary(conflictAndUnknownBoard.held[0].overlaps!)
+  assert.ok(mixedSummary.includes('1 conflict (#1426)'), mixedSummary)
+  assert.ok(mixedSummary.includes('1 unknown'), mixedSummary)
+
+  const cleanSummary = formatOverlapSummary(
+    dashboard(
+      testRepo,
+      'local-coordinator-only',
+      {
+        ...delivery,
+        pulls: [makePull(1498, { files: ['registry/device-tests.json'], mergeable: 'MERGEABLE', draft: false, author: 'dave' })],
+      } as never,
+      [issue1654 as never],
+      [],
+      8,
+    ).held[0].overlaps!,
+  )
+  assert.ok(cleanSummary.includes('No git conflict'), cleanSummary)
+})
+
+test('dashboard and swarm prioritize scoped PR edits for blocked/conflicting drafts and hold overlapping issues', async () => {
+  const { dashboard } = await import('../coordinator.ts')
+  const { frame } = await import('../swarm.ts')
+  const { orderPulls } = await import('../delivery.ts')
+  const { row } = await import('../src/mobileData.ts')
+
+  const testRepo = 'acme/widget'
+  const baseSha = 'a'.repeat(40)
+  const head1 = '1'.repeat(40)
+  const head2 = '2'.repeat(40)
+
+  const draftConflictPr = {
+    number: 1578,
+    title: 'Fix markdown suite',
+    url: 'https://github.com/acme/widget/pull/1578',
+    author: 'alice',
+    draft: true,
+    head: head1,
+    base: baseSha,
+    target: 'main',
+    source: 'fix/markdown',
+    labels: [],
+    files: ['packages/markdown/src/render.ts'],
+    issues: [],
+    failedChecks: ['unit'],
+    ci: 'FAILURE',
+    review: 'UNKNOWN',
+    mergeable: 'MERGEABLE',
+  }
+  const cleanIssue = row({
+    number: 1700,
+    title: 'Update exception list',
+    state: 'open',
+    status: { name: 'Todo' },
+    updated_at: 'r1',
+    repository_url: 'https://api.github.com/repos/' + testRepo,
+    labels: [{ name: 'bakery:ready' }],
+    assignees: [],
+    sub_issues_summary: { total: 0 },
+    body: '```bakery\n{"paths":["tools/ci-exceptions.json"]}\n```',
+  })
+  const delivery = {
+    branch: 'main',
+    main: { sha: baseSha, state: 'passed', problems: [], count: 1, incomplete: false, passed: ['CI'] },
+    truncated: false,
+    pulls: orderPulls([draftConflictPr], 'main', baseSha),
+  }
+
+  // 1. Default to inspection: conflicting draft PR is surfaced as inspect_pull with editEligible=true + edit_pull in nextPermittedActions.
+  const initialBoard = dashboard(testRepo, 'local-coordinator-only', delivery as never, [cleanIssue], [], 4)
+  assert.ok(initialBoard.recovery.nextPermittedActions.some((a) => a.action === 'edit_pull' && a.ref === 'PR #1578'))
+  const initialWave = frame(initialBoard, 4)
+  const firstBrief = initialWave.briefs.find((b) => b.kind === 'inspect_pull' && b.number === 1578)
+  assert.ok(firstBrief && firstBrief.kind === 'inspect_pull' && firstBrief.editEligible === true)
+  assert.equal(firstBrief.sourceBranch, 'fix/markdown')
+
+  // 2. Once inspection finishes blocked, swarm emits prioritized edit_pull brief ahead of new issue builds.
+  const blockedRecord = {
+    number: 1578,
+    head: head1,
+    base: baseSha,
+    target: 'main',
+    owner: 'reviewer-1',
+    expires: Date.now() + 600_000,
+    outcome: 'blocked' as const,
+    evidence: 'Remove stale entry in tools/ci-exceptions.json',
+  }
+  const blockedBoard = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    delivery as never,
+    [cleanIssue],
+    [],
+    4,
+    [blockedRecord],
+  )
+  const blockedWave = frame(blockedBoard, 4)
+  assert.equal(blockedWave.briefs[0].kind, 'edit_pull')
+  if (blockedWave.briefs[0].kind === 'edit_pull') {
+    assert.equal(blockedWave.briefs[0].number, 1578)
+    assert.equal(blockedWave.briefs[0].headRef, 'fix/markdown')
+    assert.equal(blockedWave.briefs[0].author, 'alice')
+    assert.equal(blockedWave.briefs[0].readOnly, false)
+  }
+
+  // 3. While PR edit is active on tools/ci-exceptions.json, overlapping issue #1700 is held with pr_edit #1578 and recovery shows activePullEdits.
+  const activeEditRecord = {
+    number: 1578,
+    head: head1,
+    base: baseSha,
+    target: 'main',
+    mode: 'edit' as const,
+    headRef: 'fix/markdown',
+    author: 'alice',
+    paths: ['tools/ci-exceptions.json'],
+    owner: 'editor-1@slot',
+    expires: Date.now() + 600_000,
+    outcome: 'active' as const,
+  }
+  const editingBoard = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    delivery as never,
+    [cleanIssue],
+    [],
+    4,
+    [activeEditRecord],
+  )
+  assert.equal(editingBoard.ready.length, 0)
+  assert.equal(editingBoard.held[0].reason, 'pr_edit #1578')
+  assert.equal(editingBoard.pulls[0].nextAction, 'Editing PR')
+  assert.equal(editingBoard.recovery.work.activePullEdits?.length, 1)
+  assert.equal(editingBoard.recovery.waiting.status, 'active_work')
+
+  // 4. After PR edit finishes with newHead=head2, board marks lastEditedBy and transitions PR back to fresh inspection.
+  const updatedRecord = {
+    ...activeEditRecord,
+    outcome: 'updated' as const,
+    newHead: head2,
+    evidence: 'Removed stale exception',
+  }
+  const updatedDelivery = {
+    ...delivery,
+    pulls: orderPulls([{ ...draftConflictPr, head: head2, mergeable: 'MERGEABLE', ci: 'PENDING', failedChecks: [] }], 'main', baseSha),
+  }
+  const updatedBoard = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    updatedDelivery as never,
+    [cleanIssue],
+    [],
+    4,
+    [updatedRecord],
+  )
+  assert.equal(updatedBoard.ready.length, 1)
+  assert.equal(updatedBoard.pulls[0].inspection, null)
+  assert.equal((updatedBoard.pulls[0] as { lastEditedBy?: string }).lastEditedBy, 'editor-1@slot')
+
+  // 5. Authority & protected-branch consistency:
+  // - directLanding (reservationOnly=true, canEditPull=true) emits edit_pull briefs.
+  const directWave = frame(blockedBoard, 4, true, { canEditPull: true })
+  assert.equal(directWave.briefs[0].kind, 'edit_pull')
+  // - Strict read-only installation (canEditPull=false) omits edit_pull from both nextPermittedActions and swarm briefs.
+  const readOnlyBoard = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    delivery as never,
+    [cleanIssue],
+    [],
+    4,
+    [blockedRecord],
+    null,
+    [],
+    null,
+    { canEditPull: false },
+  )
+  assert.equal(
+    readOnlyBoard.recovery.nextPermittedActions.some((a) => a.action === 'edit_pull'),
+    false,
+  )
+  assert.equal(
+    frame(readOnlyBoard, 4, true, { canEditPull: false }).briefs.some((b) => b.kind === 'edit_pull'),
+    false,
+  )
+  // - Conflicting draft PR sets board.next='inspect_pull_gates' consistently with swarm.ts.
+  assert.equal(initialBoard.next, 'inspect_pull_gates')
+  // - Protected trainBranchPattern PR is excluded from editEligible, nextPermittedActions, and edit_pull briefs.
+  const { clearRepoPolicyCache } = await import('../repoPolicy.ts')
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const prevPolicyFile = process.env.BAKERY_REPO_POLICY_FILE
+  const tmpPolicyDir = mkdtempSync(join(tmpdir(), 'bakery-pr-edit-policy-'))
+  const tmpPolicyFile = join(tmpPolicyDir, 'policy.json')
+  writeFileSync(tmpPolicyFile, JSON.stringify({ repo: testRepo, trainBranchPattern: '^release-train/[0-9]+$' }))
+  process.env.BAKERY_REPO_POLICY_FILE = tmpPolicyFile
+  clearRepoPolicyCache()
+  try {
+    const trainDelivery = {
+      ...delivery,
+      pulls: orderPulls([{ ...draftConflictPr, source: 'release-train/42' }], 'main', baseSha),
+    }
+    const trainBoard = dashboard(
+      testRepo,
+      'local-coordinator-only',
+      trainDelivery as never,
+      [cleanIssue],
+      [],
+      4,
+      [blockedRecord],
+    )
+    assert.equal(trainBoard.pulls[0].editEligible, false)
+    assert.equal(
+      trainBoard.recovery.nextPermittedActions.some((a) => a.action === 'edit_pull'),
+      false,
+    )
+    assert.equal(
+      frame(trainBoard, 4).briefs.some((b) => b.kind === 'edit_pull'),
+      false,
+    )
+  } finally {
+    if (prevPolicyFile === undefined) delete process.env.BAKERY_REPO_POLICY_FILE
+    else process.env.BAKERY_REPO_POLICY_FILE = prevPolicyFile
+    clearRepoPolicyCache()
+    rmSync(tmpPolicyDir, { recursive: true, force: true })
+  }
+  // - lastEditedBy survives a released inspection when updatedEditors is provided.
+  const afterReleaseBoard = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    updatedDelivery as never,
+    [cleanIssue],
+    [],
+    4,
+    [],
+    null,
+    [],
+    null,
+    { updatedEditors: [{ number: 1578, newHead: head2, owner: 'editor-1@slot' }] },
+  )
+  assert.equal((afterReleaseBoard.pulls[0] as { lastEditedBy?: string }).lastEditedBy, 'editor-1@slot')
+
+  // - Long-lived conflicting PR (#617 analog — EVEN WHEN real GitHub advances prBaseSha === mainSha!),
+  //   mergeable='UNKNOWN' PR, and >=300-file failing PR are NEVER recommended as edit_pull,
+  //   while a healthy green >=300-file PR does NOT trigger plan_replacement_from_main,
+  //   and a small non-conflicting failing PR stays incremental_edit.
+  const mainSha = '1'.repeat(40)
+  const staleConflictingPr = {
+    number: 617,
+    title: 'Long-lived stale conflicting PR',
+    url: 'https://github.com/acme/widget/pull/617',
+    head: head1,
+    base: mainSha,
+    prBaseSha: mainSha,
+    target: 'main',
+    source: 'feat/long-lived',
+    author: 'acme',
+    draft: false,
+    mergeable: 'CONFLICTING',
+    labels: [],
+    files: ['src/a.ts', 'src/b.ts'],
+    changedFiles: 12,
+    issues: [],
+    ci: 'FAILURE',
+    failedChecks: ['Unit Tests'],
+    review: 'REVIEW_REQUIRED',
+    nextAction: 'Resolve conflicts',
+    blocker: false,
+    overlaps: [],
+    dependsOn: [],
+    waitingHours: 0,
+  }
+  const hugeFailingPr = {
+    ...staleConflictingPr,
+    number: 618,
+    source: 'feat/huge-pr',
+    mergeable: 'MERGEABLE',
+    prBaseSha: mainSha,
+    changedFiles: 794,
+  }
+  const hugeGreenPr = {
+    ...hugeFailingPr,
+    number: 619,
+    source: 'feat/huge-green-pr',
+    ci: 'SUCCESS',
+    failedChecks: [],
+    review: 'APPROVED',
+    nextAction: 'Verify integration',
+  }
+  const unknownMergeablePr = {
+    ...staleConflictingPr,
+    number: 620,
+    source: 'feat/computing-mergeable',
+    mergeable: 'UNKNOWN',
+    changedFiles: 2,
+  }
+  const smallIncrementalPr = {
+    ...staleConflictingPr,
+    number: 1578,
+    source: 'fix/small-incremental',
+    mergeable: 'MERGEABLE',
+    prBaseSha: mainSha,
+    changedFiles: 2,
+  }
+  const blocked617 = {
+    number: 617,
+    head: head1,
+    base: mainSha,
+    target: 'main',
+    owner: 'insp-1',
+    expires: Date.now() + 600_000,
+    outcome: 'blocked' as const,
+    evidence: '11 merge conflicts on stale base',
+  }
+  const staleOnlyBoard = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: mainSha, state: 'passed', count: 1, problems: [] },
+      truncated: false,
+      pulls: [staleConflictingPr, hugeFailingPr, unknownMergeablePr],
+    } as never,
+    [cleanIssue],
+    [],
+    4,
+    [blocked617],
+  )
+  assert.equal(staleOnlyBoard.pulls[0].editPath, 'replacement_from_main')
+  assert.equal(staleOnlyBoard.pulls[0].editEligible, false)
+  assert.ok(staleOnlyBoard.pulls[0].editInfeasibleReason?.includes('300-file'))
+  assert.equal(staleOnlyBoard.pulls[1].editPath, 'replacement_from_main')
+  assert.equal(staleOnlyBoard.pulls[1].editEligible, false)
+  assert.ok(staleOnlyBoard.pulls[1].editInfeasibleReason?.includes('794'))
+  assert.equal(staleOnlyBoard.pulls[2].editPath, 'ineligible')
+  assert.equal(staleOnlyBoard.pulls[2].editEligible, false)
+  assert.ok(staleOnlyBoard.pulls[2].editInfeasibleReason?.includes('UNKNOWN'))
+  assert.equal(
+    staleOnlyBoard.recovery.nextPermittedActions.some((a) => a.action === 'edit_pull'),
+    false,
+  )
+  const replaceAction = staleOnlyBoard.recovery.nextPermittedActions.find(
+    (a) => a.action === 'plan_replacement_from_main',
+  )
+  assert.ok(replaceAction)
+  assert.equal(replaceAction.readOnly, true)
+  assert.equal(replaceAction.ref, 'PR #617')
+  // Swarm MUST NOT emit an unexecutable edit_pull brief for #617, #618, or #620!
+  assert.equal(
+    frame(staleOnlyBoard, 4).briefs.some((b) => b.kind === 'edit_pull'),
+    false,
+  )
+
+  // Healthy green mergeable >=300-file PR does NOT emit plan_replacement_from_main!
+  const greenHugeBoard = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: mainSha, state: 'passed', count: 1, problems: [] },
+      truncated: false,
+      pulls: [hugeGreenPr],
+    } as never,
+    [cleanIssue],
+    [],
+    4,
+    [],
+  )
+  assert.equal(
+    greenHugeBoard.recovery.nextPermittedActions.some((a) => a.action === 'plan_replacement_from_main'),
+    false,
+  )
+
+  // Contrast: when a small non-conflicting PR (#1578) is alongside #617, ONLY #1578 is recommended for edit_pull!
+  const mixedBoard = dashboard(
+    testRepo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: mainSha, state: 'passed', count: 1, problems: [] },
+      truncated: false,
+      pulls: [staleConflictingPr, smallIncrementalPr],
+    } as never,
+    [cleanIssue],
+    [],
+    4,
+    [blocked617, { ...blocked617, number: 1578, evidence: '1 exception file needs update' }],
+  )
+  const mixedEditAction = mixedBoard.recovery.nextPermittedActions.find((a) => a.action === 'edit_pull')
+  assert.equal(mixedEditAction?.ref, 'PR #1578')
+  const mixedEditBriefs = frame(mixedBoard, 4).briefs.filter((b) => b.kind === 'edit_pull')
+  assert.equal(mixedEditBriefs.length, 1)
+  assert.equal('number' in mixedEditBriefs[0] ? mixedEditBriefs[0].number : 0, 1578)
+
+  // bakery_gate surfaces exact editFeasibility on conflicting PRs AND fails closed on mergeable=null / compare failure!
+  const { gate: inspectGate } = await import('../delivery.ts')
+  const gate617 = await inspectGate(
+    async (path: string) => {
+      if (path === 'repos/' + testRepo) return { default_branch: 'main' }
+      if (path.endsWith('/branches/main')) return { commit: { sha: mainSha } }
+      if (path.endsWith('/pulls/617')) {
+        return {
+          number: 617,
+          state: 'open',
+          draft: false,
+          merged: false,
+          mergeable: false,
+          changed_files: 12,
+          user: { login: 'acme' },
+          labels: [],
+          head: { sha: head1, ref: 'feat/long-lived', repo: { full_name: testRepo } },
+          base: { ref: 'main', sha: mainSha },
+        }
+      }
+      if (path.includes('/compare/' + head1 + '...' + mainSha)) {
+        return {
+          status: 'ahead',
+          ahead_by: 231,
+          files: Array.from({ length: 300 }, (_, i) => ({ filename: `src/f-${i}.ts` })),
+        }
+      }
+      if (path.includes('/check-runs?')) return { total_count: 1, check_runs: [{ id: 1, name: 'CI', conclusion: 'success', html_url: '' }] }
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/reviews?')) return []
+      throw Error('unexpected ' + path)
+    },
+    testRepo,
+    617,
+  )
+  assert.equal(gate617.editFeasibility?.editPath, 'replacement_from_main')
+  assert.equal(gate617.editFeasibility?.editEligible, false)
+  assert.equal(gate617.editFeasibility?.targetDivergenceCommits, 231)
+  assert.equal(gate617.editFeasibility?.targetDivergenceFiles, 300)
+  assert.equal(gate617.editFeasibility?.maxCompareFiles, 300)
+
+  const gateUnknown = await inspectGate(
+    async (path: string) => {
+      if (path === 'repos/' + testRepo) return { default_branch: 'main' }
+      if (path.endsWith('/branches/main')) return { commit: { sha: mainSha } }
+      if (path.endsWith('/pulls/620')) {
+        return {
+          number: 620,
+          state: 'open',
+          draft: false,
+          merged: false,
+          mergeable: null,
+          changed_files: 2,
+          user: { login: 'acme' },
+          labels: [],
+          head: { sha: head1, ref: 'feat/unknown', repo: { full_name: testRepo } },
+          base: { ref: 'main', sha: mainSha },
+        }
+      }
+      if (path.includes('/compare/')) throw Error('503 transient')
+      if (path.includes('/check-runs?')) return { total_count: 1, check_runs: [{ id: 1, name: 'CI', conclusion: 'success', html_url: '' }] }
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/reviews?')) return []
+      throw Error('unexpected ' + path)
+    },
+    testRepo,
+    620,
+  )
+  assert.equal(gateUnknown.editFeasibility?.editPath, 'replacement_from_main')
+  assert.equal(gateUnknown.editFeasibility?.editEligible, false)
+  assert.ok(gateUnknown.editFeasibility?.reason?.includes('Unable to verify'))
+  assert.equal(gateUnknown.editFeasibility?.targetDivergenceFiles, undefined)
 })

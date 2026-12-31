@@ -189,4 +189,11 @@ test('TLA-ts formally verifies bounded auto-rework and read-only check reaping s
   const bad3 = await check({ ...(await compile({ source: prematureRequeue, fileName: 'self-healing-premature.tla.ts' })) })
   assert.equal(bad3.status, 'invariant-violation')
   assert.equal(bad3.violation?.name, 'noRequeueWithActiveCheck')
+
+  // Mutation 4: removing the non-defect guard before auto-requeue MUST violate noAutoReworkOnNonDefect.
+  const reworkNonDefect = source.replace("if (blockClass !== 'defect' && blockClass !== 'none') return", '// allow non-defect rework!')
+  assert.notEqual(reworkNonDefect, source, 'Mutation 4 must alter non-defect guard')
+  const bad4 = await check({ ...(await compile({ source: reworkNonDefect, fileName: 'self-healing-nondefect.tla.ts' })) })
+  assert.equal(bad4.status, 'invariant-violation')
+  assert.equal(bad4.violation?.name, 'noAutoReworkOnNonDefect')
 })

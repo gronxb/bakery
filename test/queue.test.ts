@@ -160,7 +160,23 @@ test('swarm bounds the wave and withholds writers on observer hosts and stale sn
     brief.briefs.map((b) => b.kind === 'candidate' && [b.kind, b.number, b.claimRequired]),
     [['candidate', 1, true]],
   )
-  assert.equal(brief.truncated, true)
+  // Frame limit cap is separated from incomplete GitHub board truncation (consistent with next/team).
+  assert.equal(brief.truncated, false)
+  assert.equal(brief.boardTruncated, false)
+  assert.equal(brief.briefsTruncated, true)
+  assert.equal(brief.totalBriefs, 2)
+  const truncatedBoard = dashboard(
+    'org/repo',
+    'local-coordinator-only',
+    { ...delivery, truncated: true },
+    rows,
+    [],
+    8,
+  )
+  const truncatedFrame = frame(truncatedBoard, 8)
+  assert.equal(truncatedFrame.truncated, true)
+  assert.equal(truncatedFrame.boardTruncated, true)
+  assert.equal(truncatedFrame.briefsTruncated, false)
   const observer = frame({ ...board, authority: 'recommendation-only' }, 8)
   assert.deepEqual(
     observer.briefs.map((b) => b.kind === 'triage' && [b.number, b.readOnly]),

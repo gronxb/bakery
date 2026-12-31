@@ -13,7 +13,7 @@ const number = integer({ min: 1, metavar: 'PR' })
 const limit = withDefault(option('-l', '--limit', integer({ min: 1, max: 64 })), 8)
 const port = withDefault(option('--port', integer({ min: 1024, max: 65535 })), 4388)
 const bind = withDefault(option('--bind', choice(['auto', 'both', 'tailscale', 'loopback'] as const)), 'auto' as const)
-const cap = choice(['build', 'review', 'linux', 'macos', 'windows'] as const)
+const cap = string({ metavar: 'ROLE' })
 
 const slotCommand = command(
   'slot',
@@ -24,7 +24,7 @@ const slotCommand = command(
         action: constant('slot_enroll' as const),
         repo,
         name: argument(string({ metavar: 'NAME' })),
-        caps: multiple(option('--cap', cap), { min: 1, max: 5 }),
+        caps: multiple(option('--cap', cap), { min: 1, max: 16 }),
         device: optional(option('--device', string({ metavar: 'TAILSCALE_ID' }))),
         noToken: option('--no-token'),
         count: withDefault(option('--count', integer({ min: 1, max: 16 })), 1),
@@ -82,6 +82,43 @@ const candidateCommand = command(
   { brief: message`Manage direct candidates on the coordinator host.` },
 )
 
+const mobileCommand = command(
+  'mobile',
+  or(
+    command(
+      'pair',
+      object({
+        action: constant('mobile_pair' as const),
+        repo: optional(repo),
+        port: optional(option('--port', integer({ min: 1024, max: 65535 }))),
+        publicHost: optional(option('--public-host', string({ metavar: 'HOSTNAME' }))),
+        url: optional(option('--url', string({ metavar: 'URL' }))),
+        lan: option('--lan'),
+        json: option('--json'),
+      }),
+      {
+        brief: message`Create a 5-minute one-time pairing QR code for the Bakery iOS/mobile app.`,
+      },
+    ),
+    command(
+      'list',
+      object({
+        action: constant('mobile_list' as const),
+      }),
+      { brief: message`List paired mobile viewer devices without printing secrets.` },
+    ),
+    command(
+      'revoke',
+      object({
+        action: constant('mobile_revoke' as const),
+        sessionId: argument(string({ metavar: 'SESSION_ID' })),
+      }),
+      { brief: message`Immediately disconnect a paired mobile viewer device.` },
+    ),
+  ),
+  { brief: message`Pair and manage mobile viewer devices for this Bakery host.` },
+)
+
 const parser = or(
   command(
     'host',
@@ -90,10 +127,12 @@ const parser = or(
       repo,
       port,
       bind,
+      lan: option('--lan'),
+      qr: option('--qr'),
       publicHost: optional(option('--public-host', string({ metavar: 'HOSTNAME' }))),
     }),
     {
-      brief: message`Serve registered worker slots on loopback, Tailscale, or both.`,
+      brief: message`Serve registered worker slots and paired mobile viewers on loopback, Tailscale, or LAN.`,
     },
   ),
   command(
@@ -113,6 +152,7 @@ const parser = or(
   ),
   slotCommand,
   candidateCommand,
+  mobileCommand,
   command(
     'agent',
     object({
@@ -152,14 +192,91 @@ const parser = or(
   command('gate', object({ action: constant('gate' as const), repo, number: argument(number) }), {
     brief: message`Inspect one PR against the current base.`,
   }),
+  or(
+    command(
+      'train',
+      object({
+        action: constant('train' as const),
+        repo,
+        ifApproved: multiple(option('--if-approved', number), { max: 100 }),
+      }),
+      { brief: message`Preview train order. Repeat --if-approved for each hypothetical PR.` },
+    ),
+    command(
+      'preflight',
+      object({
+        action: constant('preflight' as const),
+        repo,
+      }),
+      {
+        brief: message`Read-only onboarding and automation readiness check (App or local_gh permissions, non-author approvers/auditors, merge methods, writer heartbeat).`,
+      },
+    ),
+    command(
+      'events',
+      object({
+        action: constant('events' as const),
+        repo,
+        after: withDefault(option('--after', integer({ min: 0 })), 0),
+        wait: withDefault(option('--wait', integer({ min: 0, max: 25 })), 0),
+        limit: withDefault(option('--limit', integer({ min: 1, max: 100 })), 50),
+        consumer: optional(option('--consumer', string({ metavar: 'CONSUMER_ID' }))),
+      }),
+      {
+        brief: message`Read or event-wait for local coordination wake events (main_recovered, slot_released, approval_arrived, repair_audit_arrived, batch_landed).`,
+      },
+    ),
+  ),
   command(
-    'train',
-    object({
-      action: constant('train' as const),
-      repo,
-      ifApproved: multiple(option('--if-approved', number), { max: 100 }),
-    }),
-    { brief: message`Preview train order. Repeat --if-approved for each hypothetical PR.` },
+    'permit',
+    or(
+      command(
+        'status',
+        object({
+          action: constant('permit_status' as const),
+          resource: argument(string()),
+          max: optional(option('--max', integer({ min: 1, max: 16 }))),
+          dir: optional(option('--dir', string())),
+        }),
+        { brief: message`Inspect live local per-host holders for a heavy-step resource.` },
+      ),
+      command(
+        'acquire',
+        object({
+          action: constant('permit_acquire' as const),
+          resource: argument(string()),
+          max: optional(option('--max', integer({ min: 1, max: 16 }))),
+          waitSeconds: withDefault(option('--wait-seconds', integer({ min: 0, max: 60 })), 0),
+          owner: withDefault(option('--owner', string()), `cli-${process.pid}`),
+          pid: optional(option('--pid', integer({ min: 2 }))),
+          dir: optional(option('--dir', string())),
+        }),
+        { brief: message`Try or wait-acquire a local per-host heavy-step permit (pass --pid $$ in shell subshells/pipelines; agents should prefer bakery_host_permit MCP tool).` },
+      ),
+      command(
+        'renew',
+        object({
+          action: constant('permit_renew' as const),
+          resource: argument(string()),
+          id: option('--id', string()),
+          pid: optional(option('--pid', integer({ min: 2 }))),
+          dir: optional(option('--dir', string())),
+        }),
+        { brief: message`Extend an active local host permit lease.` },
+      ),
+      command(
+        'release',
+        object({
+          action: constant('permit_release' as const),
+          resource: argument(string()),
+          id: option('--id', string()),
+          pid: optional(option('--pid', integer({ min: 2 }))),
+          dir: optional(option('--dir', string())),
+        }),
+        { brief: message`Release a local host permit by its permitId.` },
+      ),
+    ),
+    { brief: message`Zero-daemon per-host heavy-step semaphore (keeps slot caps unchanged while preventing CPU/IO overload).` },
   ),
 )
 const args = run(parser, { programName: 'bakery', help: 'both', completion: 'command' })
@@ -174,10 +291,11 @@ if (args.action === 'worker') {
     tokenFile: args.tokenFile,
   })
 } else if (args.action === 'host') {
-  const { host } = await import('../fleet.ts')
+  const { host, openCoordinationDb } = await import('../fleet.ts')
   const started = await host(args.repo, {
     port: args.port,
     bind: args.bind,
+    lan: args.lan,
     publicHost: args.publicHost,
   })
   let closing = false
@@ -193,6 +311,88 @@ if (args.action === 'worker') {
   process.once('SIGTERM', shutdown)
   process.once('SIGINT', shutdown)
   console.log('Bakery coordinator listening on ' + started.addresses.join(', '))
+  if (args.qr) {
+    const { mobileViewers } = await import('../mobileHost.ts')
+    const { qrTerminal } = await import('../src/qr.ts')
+    const db = openCoordinationDb()
+    try {
+      const ticket = mobileViewers(db).createPairing({
+        urls: started.viewerUrls,
+        repo: args.repo,
+      })
+      console.log('\nScan this QR code in Bakery Mobile (expires in 5m):\n')
+      console.log(qrTerminal(ticket.pairingUrl))
+      console.log('\nPairing link: ' + ticket.pairingUrl)
+    } finally {
+      db.close()
+    }
+  }
+} else if (args.action === 'mobile_pair' || args.action === 'mobile_list' || args.action === 'mobile_revoke') {
+  const { openCoordinationDb, tailscaleIPv4 } = await import('../fleet.ts')
+  const { discoverHostUrls, discoverLanIPv4s, mobileViewers } = await import('../mobileHost.ts')
+  const db = openCoordinationDb()
+  try {
+    const viewers = mobileViewers(db)
+    if (args.action === 'mobile_list') {
+      console.log(JSON.stringify(viewers.listSessions(), null, 2))
+    } else if (args.action === 'mobile_revoke') {
+      console.log(JSON.stringify(viewers.revokeSession(args.sessionId), null, 2))
+    } else {
+      const probeLocal = async (p: number) => {
+        try {
+          const res = await fetch(`http://127.0.0.1:${p}/viewer/health`, {
+            signal: AbortSignal.timeout(1000),
+          })
+          if (!res.ok) return false
+          const data = (await res.json()) as { ok?: boolean; service?: string }
+          return data.ok === true && data.service === 'bakery-host'
+        } catch {
+          return false
+        }
+      }
+      let targetPort = args.port ?? 4388
+      let listenerLive = false
+      if (!args.url) {
+        if (await probeLocal(targetPort)) {
+          listenerLive = true
+        } else if (args.port === undefined && (await probeLocal(4389))) {
+          targetPort = 4389
+          listenerLive = true
+        }
+      }
+      const tsIp = await tailscaleIPv4()
+      const urls = args.url
+        ? [args.url]
+        : discoverHostUrls(targetPort, {
+            publicHost: args.publicHost,
+            tailscaleIp: tsIp,
+            lanIps: args.lan || targetPort === 4389 ? discoverLanIPv4s() : [],
+          })
+      const ticket = viewers.createPairing({
+        urls,
+        repo: args.repo,
+      })
+      if (args.json) {
+        console.log(JSON.stringify({ ...ticket, listenerLive }, null, 2))
+      } else {
+        if (!args.url && !listenerLive) {
+          console.error(
+            `Warning: No Bakery host listener detected on 127.0.0.1:${targetPort}. Start \`bakery host ${args.repo || 'OWNER/REPO'} --port ${targetPort}\` (or enable Mobile companion in Bakery Desktop Settings) before scanning.`,
+          )
+        }
+        const { qrTerminal } = await import('../src/qr.ts')
+        console.log('Scan this QR code in Bakery Mobile (expires in 5m):\n')
+        console.log(qrTerminal(ticket.pairingUrl))
+        console.log('\nHost URLs: ' + ticket.urls.join(', '))
+        console.log('Pairing link: ' + ticket.pairingUrl)
+      }
+    }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Mobile pairing command failed.')
+    process.exitCode = 1
+  } finally {
+    db.close()
+  }
 } else if (
   args.action === 'slot_enroll' ||
   args.action === 'slot_revoke' ||
@@ -216,10 +416,16 @@ if (args.action === 'worker') {
     } else if (args.action === 'fleet_metrics') {
       const { summarizeTelemetry } = await import('../telemetry.ts')
       const { runtimeStatus } = await import('../runtime.ts')
+      const { repoPolicy } = await import('../repoPolicy.ts')
+      const policy = repoPolicy(repoSlug)
       console.log(
         JSON.stringify(
           {
-            ...summarizeTelemetry(db, repoSlug, { sinceHours: args.hours, limit: args.limit }),
+            ...summarizeTelemetry(db, repoSlug, {
+              sinceHours: args.hours,
+              limit: args.limit,
+              gates: policy.gates,
+            }),
             runtime: runtimeStatus(),
           },
           null,
@@ -227,22 +433,76 @@ if (args.action === 'worker') {
         ),
       )
     } else if (args.action === 'fleet_status') {
-      const { candidates } = await import('../candidates.ts')
+      const { buildQueueMetricsContext, candidates } = await import('../candidates.ts')
+      const { observedRepairAfterShaLineage, readObservedBoardContext, readWriterHeartbeat } = await import('../fleet.ts')
+      const { effectiveRepairMode, repoPolicy, resolveGates } = await import('../repoPolicy.ts')
+      const { reservations } = await import('../queue.ts')
+      const { summarizeHostContention } = await import('../telemetry.ts')
       let config
       if (process.env.BAKERY_FLEET_FILE) {
-        const { fleetConfig } = await import('../landing.ts')
-        config = fleetConfig(repoSlug)
+        try {
+          const { fleetConfig } = await import('../landing.ts')
+          config = fleetConfig(repoSlug)
+        } catch {
+          // Never block status for another repository when BAKERY_FLEET_FILE points elsewhere.
+        }
       }
+      const effectivePolicy = repoPolicy(repoSlug, config)
       const listed = fleetSlots(db, repoSlug).list(config)
-      const queue = candidates(db, repoSlug)
+      const queue = candidates(db, repoSlug, {
+        gates: effectivePolicy.gates,
+        consumerRules: effectivePolicy.consumerVerificationRules,
+      })
       const activeCaps = listed.filter((s) => !s.revoked).map((s) => s.roles)
+      const hostContention = summarizeHostContention(
+        listed,
+        reservations(db, repoSlug).list(),
+        queue.receipts(),
+        queue.batches(),
+        queue.list(),
+        effectivePolicy.deviceRules,
+      )
+      const writer = readWriterHeartbeat(db, repoSlug)
+      const observedBoard = readObservedBoardContext(db, repoSlug)
+      const status = queue.status()
+      const metricsCtx = buildQueueMetricsContext({
+        batches: queue.batches(),
+        records: queue.receipts(),
+        gates: resolveGates(effectivePolicy.gates),
+        policy: effectivePolicy,
+        repairMode: effectiveRepairMode(effectivePolicy, true, {
+          failingSha: observedBoard.context?.mainSha,
+          hasOpenRepairPull: Boolean(observedBoard.context?.repairPulls?.length),
+          directRepairAfterShaLineage: observedRepairAfterShaLineage(
+            observedBoard,
+            effectivePolicy,
+            observedBoard.context?.mainSha,
+          ),
+        }),
+        main: observedBoard.context
+          ? {
+              branch: observedBoard.context.branch,
+              sha: observedBoard.context.mainSha,
+              state: observedBoard.context.mainState,
+            }
+          : undefined,
+        repairPulls: observedBoard.context?.repairPulls,
+        writer,
+        lastLandedHead: status.lastLandedHead,
+        continuousLanding: config?.continuousLanding,
+        contextSource: observedBoard.context ? 'cached_board' : 'local_queue_only',
+        contextStale: observedBoard.context ? observedBoard.stale : undefined,
+        contextSyncedAt: observedBoard.context?.observedAt,
+      })
       console.log(
         JSON.stringify(
           {
             repo: repoSlug,
-            ...queue.status(),
-            metrics: queue.metrics(activeCaps),
+            ...status,
+            metrics: queue.metrics(activeCaps, metricsCtx),
             telemetry: queue.telemetry({ sinceHours: 24, limit: 0 }),
+            hostContention,
+            writer,
             slots: listed,
           },
           null,
@@ -276,14 +536,178 @@ if (args.action === 'worker') {
       } else {
         let config
         if (process.env.BAKERY_FLEET_FILE) {
-          const { fleetConfig } = await import('../landing.ts')
-          config = fleetConfig(repoSlug)
+          try {
+            const { fleetConfig } = await import('../landing.ts')
+            config = fleetConfig(repoSlug)
+          } catch {
+            // Never block slot list for another repository when BAKERY_FLEET_FILE points elsewhere.
+          }
         }
         console.log(JSON.stringify(slots.list(config), null, 2))
       }
     }
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Coordinator command failed.')
+    process.exitCode = 1
+  } finally {
+    db?.close()
+  }
+} else if (
+  args.action === 'permit_status' ||
+  args.action === 'permit_acquire' ||
+  args.action === 'permit_renew' ||
+  args.action === 'permit_release'
+) {
+  const { acquirePermit, permitStatus, releasePermit, renewPermit } = await import('../hostSemaphore.ts')
+  try {
+    const resolveCliPid = (explicit?: number) => {
+      const target = explicit ?? process.ppid
+      if (!Number.isInteger(target) || target <= 1)
+        throw Error('Pass explicit --pid <ownerPid> (e.g. --pid $$) when parent PID is unavailable.')
+      return target
+    }
+    if (args.action === 'permit_status') {
+      console.log(JSON.stringify(permitStatus({ resource: args.resource, max: args.max, dir: args.dir }), null, 2))
+    } else if (args.action === 'permit_acquire') {
+      const res = await acquirePermit({
+        resource: args.resource,
+        owner: args.owner,
+        max: args.max,
+        waitSeconds: args.waitSeconds,
+        pid: resolveCliPid(args.pid),
+        dir: args.dir,
+      })
+      console.log(JSON.stringify(res, null, 2))
+      if (!res.acquired) process.exitCode = 2
+    } else if (args.action === 'permit_renew') {
+      console.log(
+        JSON.stringify(
+          renewPermit({ resource: args.resource, permitId: args.id, pid: resolveCliPid(args.pid), dir: args.dir }),
+          null,
+          2,
+        ),
+      )
+    } else {
+      console.log(
+        JSON.stringify(
+          releasePermit({ resource: args.resource, permitId: args.id, pid: resolveCliPid(args.pid), dir: args.dir }),
+          null,
+          2,
+        ),
+      )
+    }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Host permit command failed.')
+    process.exitCode = 1
+  }
+} else if (args.action === 'events') {
+  const { existsSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { dataDir } = await import('../paths.ts')
+  const { normalizeRepoSlug } = await import('../repoPolicy.ts')
+  const {
+    isValidConsumerId,
+    readOrchestratorConsumerHeartbeat,
+    readWakeEvents,
+    readWakeToken,
+    recordOrchestratorConsumerHeartbeat,
+    waitForWake,
+    WAKE_CONSUMER_STALE_MS,
+  } = await import('../telemetry.ts')
+  const { openCoordinationDb } = await import('../fleet.ts')
+  let db: InstanceType<typeof DatabaseSync> | null = null
+  try {
+    const repoSlug = normalizeRepoSlug(args.repo)
+    const consumerId = args.consumer?.trim()
+    if (consumerId && !isValidConsumerId(consumerId)) {
+      throw Error('Invalid --consumer ID; use 1-64 alphanumeric, dot, dash, or underscore characters.')
+    }
+    const dbPath = join(dataDir, 'coordination.sqlite')
+    if (consumerId) {
+      db = openCoordinationDb()
+    } else if (existsSync(dbPath)) {
+      db = new DatabaseSync(dbPath, { readOnly: true })
+      db.exec('PRAGMA busy_timeout=5000')
+    }
+    if (!db) {
+      console.log(
+        JSON.stringify(
+          {
+            repo: repoSlug,
+            observable: false,
+            changed: false,
+            lastEventId: 0,
+            events: [],
+            triggers: [],
+            consumer: {
+              observable: false,
+              connected: false,
+              liveness: 'unknown',
+              staleAfterMs: WAKE_CONSUMER_STALE_MS,
+            },
+          },
+          null,
+          2,
+        ),
+      )
+    } else {
+      const stop = new AbortController()
+      const requestStop = () => stop.abort()
+      process.once('SIGTERM', requestStop)
+      process.once('SIGINT', requestStop)
+      try {
+        let snap = readWakeEvents(db, repoSlug, { afterId: args.after, limit: args.limit })
+        if (consumerId) {
+          recordOrchestratorConsumerHeartbeat(db, repoSlug, consumerId, {
+            state: 'active',
+            lastEventId: snap.lastEventId,
+          })
+        }
+        if (args.wait > 0 && snap.events.length === 0 && !stop.signal.aborted) {
+          const deadline = performance.now() + args.wait * 1000
+          let tokenBefore = readWakeToken()
+          while (snap.events.length === 0 && performance.now() < deadline && !stop.signal.aborted) {
+            const remaining = Math.max(0, deadline - performance.now())
+            if (remaining <= 0) break
+            await waitForWake(Math.min(500, remaining), stop.signal, undefined, tokenBefore)
+            tokenBefore = readWakeToken()
+            snap = readWakeEvents(db, repoSlug, { afterId: args.after, limit: args.limit })
+          }
+          if (consumerId && !stop.signal.aborted) {
+            recordOrchestratorConsumerHeartbeat(db, repoSlug, consumerId, {
+              state: 'active',
+              lastEventId: snap.lastEventId,
+            })
+          }
+        }
+        const consumer = readOrchestratorConsumerHeartbeat(db, repoSlug)
+        console.log(
+          JSON.stringify(
+            {
+              repo: repoSlug,
+              observable: true,
+              changed: snap.events.length > 0,
+              lastEventId: snap.lastEventId,
+              ...(snap.hasMore ? { hasMore: true } : {}),
+              events: snap.events,
+              triggers: [...new Set(snap.events.map((e) => e.kind))],
+              consumer,
+              ...(stop.signal.aborted
+                ? { callCancelled: true, workersAffected: false, autoResume: false }
+                : {}),
+            },
+            null,
+            2,
+          ),
+        )
+      } finally {
+        process.off('SIGTERM', requestStop)
+        process.off('SIGINT', requestStop)
+      }
+    }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Events command failed.')
     process.exitCode = 1
   } finally {
     db?.close()
@@ -313,23 +737,38 @@ if (args.action === 'worker') {
   const { closeAuth } = await import('../auth.ts')
   try {
     if (args.action === 'integrate' && args.watch) {
+      const { randomUUID } = await import('node:crypto')
+      const { markWriterStopped, openCoordinationDb } = await import('../fleet.ts')
       const { readWakeToken, waitForWake } = await import('../telemetry.ts')
+      const writerInstanceId = randomUUID()
       const stop = new AbortController()
       const requestStop = () => stop.abort()
       process.once('SIGTERM', requestStop)
       process.once('SIGINT', requestStop)
-      while (!stop.signal.aborted) {
-        const tokenBefore = readWakeToken()
+      try {
+        while (!stop.signal.aborted) {
+          const tokenBefore = readWakeToken()
+          try {
+            const result = (await coordinate('integrate', { ...args, writerInstanceId })) as { next: string }
+            console.log(JSON.stringify(result))
+            if (stop.signal.aborted) break
+            if (result.next === 'wait') await waitForWake(15000, stop.signal, undefined, tokenBefore)
+            else if (result.next === 'idle') await waitForWake(30000, stop.signal, undefined, tokenBefore)
+          } catch (error) {
+            if (stop.signal.aborted) break
+            console.error(error instanceof Error ? error.message : 'Reconcile before retrying.')
+            await waitForWake(30000, stop.signal, undefined, tokenBefore)
+          }
+        }
+      } finally {
+        let stopDb
         try {
-          const result = (await coordinate('integrate', args)) as { next: string }
-          console.log(JSON.stringify(result))
-          if (stop.signal.aborted) break
-          if (result.next === 'wait') await waitForWake(15000, stop.signal, undefined, tokenBefore)
-          else if (result.next === 'idle') await waitForWake(30000, stop.signal, undefined, tokenBefore)
-        } catch (error) {
-          if (stop.signal.aborted) break
-          console.error(error instanceof Error ? error.message : 'Reconcile before retrying.')
-          await waitForWake(30000, stop.signal, undefined, tokenBefore)
+          stopDb = openCoordinationDb()
+          markWriterStopped(stopDb, args.repo, writerInstanceId, 'stopped')
+        } catch {
+          // Best-effort clean shutdown heartbeat marker.
+        } finally {
+          stopDb?.close()
         }
       }
     } else {

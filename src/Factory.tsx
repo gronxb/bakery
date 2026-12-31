@@ -3,11 +3,11 @@ import { Icon } from './Icon'
 import { openLink } from './mobile'
 import type { Ticket } from './issues.ts'
 import {
+  activeGatesOf,
   buildLoopColumns,
   factoryHealth,
   fleetAlerts,
   formatSyncAge,
-  gateOrder,
   groupSlotsByMachine,
   hasDirectActivity,
   humanBottleneck,
@@ -38,7 +38,7 @@ function openIssueFallback(
 }
 
 function GateBadge({ gate, state }: { gate: string; state: GateState }) {
-  const label = humanGateLabel(gate as (typeof gateOrder)[number])
+  const label = humanGateLabel(gate)
   const suffix =
     state === 'pass'
       ? ' ✓'
@@ -305,12 +305,13 @@ export function FactoryMapView({
   const health = factoryHealth(data, repo, clock)
   const direct = data.direct
   const directActive = hasDirectActivity(direct)
+  const activeGates = activeGatesOf(direct)
   const shaShort = data.main.sha ? ' ' + data.main.sha.slice(0, 7) : ''
-  const maxGateSlots = Math.max(1, ...gateOrder.map((g) => direct?.metrics.gates[g]?.slots ?? 0))
+  const maxGateSlots = Math.max(1, ...activeGates.map((g) => direct?.metrics.gates[g]?.slots ?? 0))
   const predictions = predictedNextAssignments(
     data,
     clock,
-    Math.max(24, overview.activeSlots + (direct?.batches.length ?? 0) * gateOrder.length),
+    Math.max(24, overview.activeSlots + (direct?.batches.length ?? 0) * activeGates.length),
   )
   const nextBySlot = new Map<string, (typeof predictions)[number]>()
   for (const pred of predictions) {
@@ -328,7 +329,7 @@ export function FactoryMapView({
       <view className="p-4 gap-4 shrink-0">
         {/* Top Overview Surface: quiet metrics + coordinator state + 4-gate capacity */}
         <view className={boardWide ? 'flex-row items-stretch gap-3' : 'gap-3'}>
-          <view className="factoryCard p-3.5 flex-row items-center gap-6 shrink-0">
+          <view className="factoryCard p-3.5 flex-row flex-wrap items-center gap-5 shrink-0">
             <view className="gap-0.5">
               <text className="text-[20px] font-semibold text-ink leading-6">{overview.landed}</text>
               <text className="text-[11px] text-muted">Landed to {data.branch}</text>
@@ -381,7 +382,7 @@ export function FactoryMapView({
           {direct && directActive && (
             <view className="factoryCard p-3.5 gap-1.5 shrink-0 min-w-[210px]">
               <text className="text-[11px] font-medium text-muted">Verification gates</text>
-              {gateOrder.map((gate) => {
+              {activeGates.map((gate) => {
                 const stat = direct.metrics.gates[gate]
                 const slots = stat?.slots ?? 0
                 const waiting = stat?.waiting ?? 0
@@ -579,7 +580,8 @@ export function FactoryMapView({
                                   <SlotDot busy={s.busy} needsStop={s.needsStop} />
                                   <text
                                     className={
-                                      'font-mono text-[11px] w-[104px] shrink-0 ' +
+                                      'font-mono text-[11px] shrink-0 ' +
+                                      (wide ? 'w-[104px] ' : 'max-w-[96px] ') +
                                       (s.busy ? 'font-medium text-ink' : 'text-heading')
                                     }
                                     numberOfLines={1}

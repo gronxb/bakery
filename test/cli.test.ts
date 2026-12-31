@@ -14,12 +14,20 @@ test('Optique rejects malformed work requests before connecting to GitHub',()=>{
   }
 })
 test('the CLI starts the real MCP transport from outside the checkout',async t=>{
+  const { LOADED_BUILD_ID } = await import('../runtime.ts')
   const client=new Client({name:'bakery-cli-test',version:'1'})
   t.after(()=>client.close())
   await client.connect(new StdioClientTransport({command:process.execPath,args:[cli,'mcp'],cwd:process.env.HOME}))
+  assert.ok(client.getServerVersion()?.version.endsWith('+' + LOADED_BUILD_ID))
+  const instructions = client.getInstructions() ?? ''
+  assert.ok(instructions.includes(LOADED_BUILD_ID))
+  assert.ok(instructions.includes('staleSession'))
   const {tools}=await client.listTools()
   assert.ok(tools.find(t=>t.name==='bakery_train')?.annotations.readOnlyHint)
+  assert.ok(tools.find(t=>t.name==='bakery_preflight')?.annotations.readOnlyHint)
   assert.ok(tools.find(t=>t.name==='bakery_claim')?.annotations.readOnlyHint===false)
+  assert.ok(tools.find(t=>t.name==='bakery_renew_pull')?.annotations.readOnlyHint===false)
+  assert.ok(tools.find(t=>t.name==='bakery_attest_pull')?.annotations.readOnlyHint===false)
 })
 
 test('both MCP launch modes are idempotent and never replace a conflicting command', async t => {

@@ -16,6 +16,7 @@ let buildLease: 'none' | 'active' | 'expired' = 'none'
 
 // Candidate & batch lifecycle
 let candState: 'none' | 'checking' | 'blocked' | 'withdrawn' | 'landed' = 'none'
+let blockClass: 'none' | 'defect' | 'environment' | 'upstream' | 'undetermined' = 'none'
 let reworkAttempts: 0 | 1 | 2 | 3 = 0
 
 // Read-only verification check on the current batch
@@ -26,6 +27,7 @@ let writableReapedViolation = false
 let liveUnexpiredReapedViolation = false
 let lateReportAcceptedViolation = false
 let requeueWithActiveCheckViolation = false
+let nonDefectRequeuedViolation = false
 
 export const claimBuild = () => {
   if (buildLease !== 'none' || candState === 'checking' || candState === 'blocked' || candState === 'landed') return
@@ -65,10 +67,35 @@ export const elapseGrace = () => {
   checkState = 'expired_past_grace'
 }
 
-// Batch fails on a gate (e.g. windows) -> single candidate becomes blocked.
-export const failGateAndIsolate = () => {
+// Batch fails on a gate -> single candidate becomes blocked with its diagnosed failure class.
+export const failGateDefectAndIsolate = () => {
   if (candState !== 'checking') return
   candState = 'blocked'
+  blockClass = 'defect'
+}
+
+export const failGateLegacyAndIsolate = () => {
+  if (candState !== 'checking') return
+  candState = 'blocked'
+  blockClass = 'none'
+}
+
+export const failGateNonDefectAndIsolate = () => {
+  if (candState !== 'checking') return
+  candState = 'blocked'
+  blockClass = 'environment'
+}
+
+export const failGateUpstreamAndIsolate = () => {
+  if (candState !== 'checking') return
+  candState = 'blocked'
+  blockClass = 'upstream'
+}
+
+export const failGateUndeterminedAndIsolate = () => {
+  if (candState !== 'checking') return
+  candState = 'blocked'
+  blockClass = 'undetermined'
 }
 
 // Opt-in candidates.ts:reapStaleChecks(now, graceMs):
@@ -98,18 +125,24 @@ export const passAndLand = () => {
   if (candState !== 'checking' || checkState !== 'live') return
   checkState = 'reported'
   candState = 'landed'
+  blockClass = 'none'
   reworkAttempts = 0
 }
 
 // Opt-in candidates.ts:requeueBlocked(maxAttempts):
-// Only withdraws blocked candidate when zero active checks remain AND reworkAttempts < MAX_AUTO_REWORK.
+// Only withdraws blocked candidate when zero active checks remain, blockClass is 'defect' or legacy 'none',
+// AND reworkAttempts < MAX_AUTO_REWORK. Non-defect blocks (environment/upstream/undetermined)
+// are NEVER auto-reworked so builders never mutate unrelated files.
 export const autoRequeueBlocked = () => {
   if (candState !== 'blocked') return
+  if (blockClass !== 'defect' && blockClass !== 'none') return
   const hasActiveCheck =
     checkState === 'live' || checkState === 'expired_in_grace' || checkState === 'expired_past_grace'
   if (hasActiveCheck) return
   if (reworkAttempts >= MAX_AUTO_REWORK) return
   candState = 'withdrawn'
+  if (blockClass !== 'defect' && blockClass !== 'none') nonDefectRequeuedViolation = true
+  blockClass = 'none'
   reworkAttempts = (reworkAttempts + 1) as 0 | 1 | 2 | 3
   if (hasActiveCheck) requeueWithActiveCheckViolation = true
   checkState = 'none'
@@ -118,6 +151,7 @@ export const autoRequeueBlocked = () => {
 // --- Safety Invariants (checked across every reachable state) ---
 
 export const noInfiniteReworkLoop = () => reworkAttempts <= MAX_AUTO_REWORK
+export const noAutoReworkOnNonDefect = () => !nonDefectRequeuedViolation
 
 export const writableLeaseNeverAutoReaped = () => !writableReapedViolation
 
