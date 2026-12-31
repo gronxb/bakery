@@ -1578,7 +1578,7 @@ export function candidates(
     return { released: true }
   }
 
-  function bisect(batchId: string) {
+  function bisect(batchId: string, options?: { earlySpeculativeSelfDefect?: boolean }) {
     return atomic(() => {
       const allBatches = batches()
       const b = allBatches.find((x) => x.id === batchId)
@@ -1612,6 +1612,7 @@ export function candidates(
           action: 'isolated',
           gate: sanitizedGate,
           interaction,
+          ...(options?.earlySpeculativeSelfDefect ? { earlySpeculativeSelfDefect: true } : {}),
           ...(b.blockDiagnostic ? { failureClass: b.blockDiagnostic.failure.class } : {}),
         })
         pendingWake = true
@@ -1620,6 +1621,7 @@ export function candidates(
           candidateId: c.id,
           issue: c.claim.number,
           reason,
+          ...(options?.earlySpeculativeSelfDefect ? { earlySpeculativeSelfDefect: true as const } : {}),
           ...(b.blockDiagnostic ? { blockDiagnostic: b.blockDiagnostic } : {}),
           ...(b.blockDiagnostics?.length ? { blockDiagnostics: b.blockDiagnostics } : {}),
           pruned,
@@ -1783,6 +1785,43 @@ export function candidates(
       }
       return reaped
     })
+  }
+
+  function canAutoReworkCandidate(candidateId: string, maxAttempts: number): boolean {
+    if (maxAttempts <= 0) return false
+    const allCandidates = list()
+    const c = allCandidates.find((x) => x.id === candidateId)
+    if (!c || c.repair || (c.state !== 'batched' && c.state !== 'blocked')) return false
+    const allBatches = batches()
+    const allReceipts = receipts()
+    const candidateBatchIds = new Set(
+      allBatches.filter((b) => b.candidateIds.includes(c.id)).map((b) => b.id),
+    )
+    if (hasNonDefectBlockDiagnostic(c)) return false
+    if (
+      allReceipts.some(
+        (r) =>
+          r.outcome === 'blocked' &&
+          candidateBatchIds.has(r.id) &&
+          r.failure &&
+          r.failure.class !== 'defect',
+      )
+    ) {
+      return false
+    }
+    if (allReceipts.some((r) => r.outcome === 'active' && candidateBatchIds.has(r.id))) return false
+    if (jobs.list().some((j) => !j.candidate && j.number === c.claim.number)) return false
+    if (
+      allCandidates.some(
+        (other) =>
+          other.id !== c.id &&
+          other.claim.number === c.claim.number &&
+          (other.state === 'queued' || other.state === 'batched' || other.state === 'landed'),
+      )
+    ) {
+      return false
+    }
+    return (reworkInfo(c.claim.number)?.attempts ?? 0) < maxAttempts
   }
 
   // Bounded autonomous rework: withdraw blocked non-repair candidates up to maxAttempts once zero
@@ -2182,6 +2221,7 @@ export function candidates(
     withdraw,
     operatorWithdraw,
     reapStaleChecks,
+    canAutoReworkCandidate,
     requeueBlocked,
     reworkInfo,
     beginBatch,

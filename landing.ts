@@ -11,10 +11,12 @@ import {
   slotLabel,
   type Batch,
   type Candidate,
+  type Receipt,
   type candidates,
 } from './candidates.ts'
-import type { Claim } from './queue.ts'
+import { pathMatches, type Claim } from './queue.ts'
 import { fleetRoleSchema, repoPolicyFields, resolveGates } from './repoPolicy.ts'
+import { slotHost } from './telemetry.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -733,6 +735,192 @@ export function reapOrphanCheckRefs(
   return { ...diagnosis, pruned, failed }
 }
 
+function normalizeComparablePath(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null
+  const clean = trimmed
+    .replaceAll('\\', '/')
+    .replace(/^(?:\.\/|\/)+/, '')
+    .replace(/\/+$/, '')
+  if (!clean || clean === '.' || clean.includes('*') || clean.includes('?')) return null
+  const segments = clean.split('/')
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) return null
+  return clean.normalize().toLowerCase()
+}
+
+export function normalizeFailureLocationFile(location: string | undefined): string | null {
+  if (typeof location !== 'string') return null
+  const trimmed = location.trim()
+  if (!trimmed || /\s/.test(trimmed) || /[\x00-\x1f\x7f]/.test(trimmed)) return null
+  const stripped = trimmed
+    .replaceAll('\\', '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/(?::\d+(?:[:,-]\d+)*|#L\d+(?:-L\d+)?)$/i, '')
+    .replace(/\/+$/, '')
+  if (!stripped || stripped.startsWith('/')) return null
+  return normalizeComparablePath(stripped)
+}
+
+// Fail-closed heuristic guard for early singleton rework separation behind an unverified predecessor.
+// Only returns true when all blocked receipts corroborate an exact self-owned file, the entire
+// singleton footprint is strictly disjoint from every unverified predecessor's files/scopes (failing
+// closed on root/glob/missing footprints), across >= 2 distinct gates and >= 2 distinct physical hosts
+// (case-insensitive, non-author, non-unknown), with zero active receipts, zero non-defect/upstream
+// diagnostics, no prior solo-pass, and at least one corroborated gate already green (and honoring
+// consumer rules when missingFor is supplied) on every unverified predecessor in the chain.
+// Cross-file semantic coupling cannot be mathematically ruled out without verifying predecessors,
+// so callers MUST gate this to recoverable auto-rework attempts (never terminal quarantine).
+export function isCorroboratedSelfFileSingletonDefect(input: {
+  batch: Batch
+  verifiedHeads: ReadonlySet<string>
+  allBatches: readonly Batch[]
+  allCandidates: readonly Candidate[]
+  allReceipts: readonly Receipt[]
+  missingFor?: (batch: Batch) => readonly string[]
+}): boolean {
+  const { batch, verifiedHeads, allBatches, allCandidates, allReceipts, missingFor } = input
+  if (
+    batch.state !== 'checking' ||
+    !batch.blockReason ||
+    batch.repair ||
+    batch.candidateIds.length !== 1 ||
+    verifiedHeads.has(batch.parent)
+  ) {
+    return false
+  }
+  const cand = allCandidates.find((c) => c.id === batch.candidateIds[0])
+  if (!cand || cand.repair || cand.passedAloneOn || cand.state !== 'batched' || cand.batchId !== batch.id) {
+    return false
+  }
+  if (allReceipts.some((r) => r.id === batch.id && r.head === batch.head && r.outcome === 'active')) return false
+
+  const unverifiedPredecessors: Batch[] = []
+  const seenHeads = new Set<string>([batch.head])
+  let curHead = batch.parent
+  while (!verifiedHeads.has(curHead)) {
+    if (seenHeads.has(curHead)) return false
+    seenHeads.add(curHead)
+    const pred = allBatches.find(
+      (b) => b.id !== batch.id && b.head === curHead && (b.state === 'checking' || b.state === 'publishing'),
+    )
+    if (!pred || pred.repair || pred.blockReason) return false
+    if (allReceipts.some((r) => r.id === pred.id && r.head === pred.head && r.outcome === 'blocked')) return false
+    unverifiedPredecessors.push(pred)
+    curHead = pred.parent
+  }
+  if (!unverifiedPredecessors.length) return false
+
+  if (hasNonDefectBlockDiagnostic(batch)) return false
+  const diagList = batch.blockDiagnostics?.length
+    ? batch.blockDiagnostics
+    : batch.blockDiagnostic
+      ? [batch.blockDiagnostic]
+      : []
+  if (diagList.some((d) => Boolean(d.failure.predecessorSha))) return false
+
+  const normSlot = (agent: string) => slotLabel(agent).trim().toLowerCase()
+  const authorSlots = new Set(
+    [...batch.authors, cand.claim.owner].map(normSlot).filter(Boolean),
+  )
+  if (!authorSlots.size) return false
+
+  const blockedReceipts = allReceipts.filter(
+    (r) => r.id === batch.id && r.head === batch.head && r.outcome === 'blocked',
+  )
+  if (blockedReceipts.length < 2) return false
+  for (const r of blockedReceipts) {
+    const slot = normSlot(r.agent)
+    if (!slot || authorSlots.has(slot)) return false
+    if (r.failure?.class !== 'defect') return false
+    if (r.failure.predecessorSha) return false
+  }
+
+  const rawSelfFiles = batch.files?.length ? batch.files : (cand.files ?? [])
+  if (!rawSelfFiles.length) return false
+  const selfFiles = new Set<string>()
+  for (const f of rawSelfFiles) {
+    const norm = normalizeFailureLocationFile(f)
+    if (!norm) return false
+    selfFiles.add(norm)
+  }
+
+  const rawSelfFootprint = [...rawSelfFiles, ...(batch.paths ?? []), ...(cand.claim.scope?.paths ?? [])]
+  const selfFootprint: string[] = []
+  for (const p of rawSelfFootprint) {
+    const norm = normalizeComparablePath(p)
+    if (!norm) return false
+    selfFootprint.push(norm)
+  }
+
+  const candById = new Map(allCandidates.map((c) => [c.id, c]))
+  const predecessorFootprint: string[] = []
+  for (const pred of unverifiedPredecessors) {
+    const rawPredPaths: string[] = [...(pred.files ?? []), ...(pred.paths ?? [])]
+    for (const cid of pred.candidateIds) {
+      const pc = candById.get(cid)
+      if (!pc) return false
+      if (pc.files?.length) rawPredPaths.push(...pc.files)
+      if (pc.claim.scope?.paths?.length) rawPredPaths.push(...pc.claim.scope.paths)
+    }
+    if (!rawPredPaths.length) return false
+    for (const p of rawPredPaths) {
+      const norm = normalizeComparablePath(p)
+      if (!norm) return false
+      predecessorFootprint.push(norm)
+    }
+  }
+
+  // Whole-batch footprint must be strictly disjoint from every unverified predecessor.
+  if (selfFootprint.some((sf) => predecessorFootprint.some((pf) => pathMatches(sf, pf)))) return false
+
+  const byFile = new Map<string, { gates: Set<string>; hosts: Set<string> }>()
+  for (const r of blockedReceipts) {
+    const file = normalizeFailureLocationFile(r.failure?.location)
+    if (!file) return false
+    if (predecessorFootprint.some((p) => pathMatches(file, p))) return false
+    if (!selfFiles.has(file)) return false
+    const host = slotHost(r.agent).trim().toLowerCase()
+    if (!host || host === 'unknown') return false
+    let entry = byFile.get(file)
+    if (!entry) {
+      entry = { gates: new Set(), hosts: new Set() }
+      byFile.set(file, entry)
+    }
+    entry.gates.add(r.gate)
+    entry.hosts.add(host)
+  }
+
+  const predecessorPassedGate = (pred: Batch, gate: string) => {
+    if (missingFor && missingFor(pred).includes(gate)) return false
+    const predAuthorList = [...pred.authors]
+    for (const cid of pred.candidateIds) {
+      const pc = candById.get(cid)
+      if (pc?.claim.owner) predAuthorList.push(pc.claim.owner)
+    }
+    const predAuthors = new Set(predAuthorList.map(normSlot).filter(Boolean))
+    return allReceipts.some(
+      (r) =>
+        r.id === pred.id &&
+        r.head === pred.head &&
+        r.gate === gate &&
+        r.outcome === 'pass' &&
+        (r.count ?? 0) > 0 &&
+        !predAuthors.has(normSlot(r.agent)),
+    )
+  }
+
+  for (const { gates: corroboratedGates, hosts } of byFile.values()) {
+    if (corroboratedGates.size < 2 || hosts.size < 2) continue
+    for (const gate of corroboratedGates) {
+      if (unverifiedPredecessors.every((pred) => predecessorPassedGate(pred, gate))) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 export async function integrate(
   queue: ReturnType<typeof candidates>,
   git: ReturnType<typeof landingGit>,
@@ -964,22 +1152,42 @@ async function cycle(
   const pausedNonDefectIds = new Set<string>()
   while (true) {
     const verifiedHeads = verifiedChainHeads()
-    const failedReady = queue
-      .batches()
-      .find(
+    const allBatches = queue.batches()
+    let earlySelfDefect = false
+    let failedReady = allBatches.find(
+      (b) =>
+        b.state === 'checking' &&
+        b.blockReason &&
+        verifiedHeads.has(b.parent) &&
+        !pausedNonDefectIds.has(b.id),
+    )
+    if (!failedReady && options?.maxAutoRework && options.maxAutoRework > 0) {
+      const allCandidates = queue.list()
+      const allReceipts = queue.receipts()
+      const maxAutoRework = options.maxAutoRework
+      failedReady = allBatches.find(
         (b) =>
-          b.state === 'checking' &&
-          b.blockReason &&
-          verifiedHeads.has(b.parent) &&
-          !pausedNonDefectIds.has(b.id),
+          !pausedNonDefectIds.has(b.id) &&
+          b.candidateIds.length === 1 &&
+          queue.canAutoReworkCandidate(b.candidateIds[0], maxAutoRework) &&
+          isCorroboratedSelfFileSingletonDefect({
+            batch: b,
+            verifiedHeads,
+            allBatches,
+            allCandidates,
+            allReceipts,
+            missingFor: queue.missingFor,
+          }),
       )
+      if (failedReady) earlySelfDefect = true
+    }
     if (!failedReady) break
     if (failedReady.candidateIds.length > 1 && hasNonDefectBlockDiagnostic(failedReady)) {
       pausedNonDefectIds.add(failedReady.id)
       for (const h of queue.supersedeDownstream(failedReady.head, 'upstream_blocked_non_defect')) git.prune(h)
       continue
     }
-    const res = queue.bisect(failedReady.id)
+    const res = queue.bisect(failedReady.id, earlySelfDefect ? { earlySpeculativeSelfDefect: true } : undefined)
     for (const h of res.pruned) git.prune(h)
     bisected ??= res
   }

@@ -7184,3 +7184,506 @@ test('GitHub push CI telemetry separates per-SHA push queue/exec latencies and j
   assert.equal(cliJson.githubPushCi?.reason, 'offline')
   assert.equal(cliJson.holds?.totalHolds, 0)
 })
+
+test('early speculative singleton defect isolation separates corroborated self-file defect behind unverified predecessor without touching predecessor or breaking fail-closed guards', async (t) => {
+  const { candidates: makeCandidates } = await import('../candidates.ts')
+  const { integrate: runIntegrate, isCorroboratedSelfFileSingletonDefect } = await import('../landing.ts')
+  const { reservations } = await import('../queue.ts')
+
+  const repo = 'acme/widget'
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const jobs = reservations(db, repo)
+  const queue = makeCandidates(db, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+
+  const tip = '1'.repeat(40)
+  const head1678 = '2'.repeat(40)
+  const head1681 = '3'.repeat(40)
+  const headDownstream = '4'.repeat(40)
+
+  const makeTicket = (number: number, paths: string[]) => ({
+    repo,
+    number,
+    url: `https://github.com/${repo}/issues/${number}`,
+    title: `Issue #${number}`,
+    revision: `rev-${number}`,
+    stage: 'Todo',
+    githubStatus: 'Todo',
+    stateReason: null,
+    workflow: 'ready' as const,
+    assign: null,
+    scope: { paths, devices: [], dependsOn: [] },
+    group: 'Open' as const,
+    labels: ['bakery:ready'],
+    priority: 'P1',
+    owners: [],
+    parent: null,
+    children: 0,
+  })
+
+  const makeMockGit = (restackedHead: string, prunedHeads: string[]) => ({
+    tip: () => tip,
+    tipAsync: async () => tip,
+    anchorTip: () => {},
+    anchorTipIfNewerAsync: async () => {},
+    cleanupStaleTmpPacks: () => [],
+    fetchCommit: () => {},
+    ensureLocalCommit: () => {},
+    ensureLocalCommitAsync: async () => {},
+    hasAncestor: () => true,
+    isAncestor: () => {},
+    isAncestorAsync: async () => {},
+    inspect: () => [],
+    inspectAsync: async () => [],
+    stack: () => restackedHead,
+    stage: () => {},
+    prune: (h: string) => {
+      prunedHeads.push(h)
+      return true
+    },
+    listCheckRefs: () => [],
+    listBranchNumbers: () => [],
+    advance: () => {},
+    assembleTrain: () => restackedHead,
+    verifyMergeTreeMatches: () => true,
+    anchorSpeculativeBase: (_t: string, h: string) => h,
+    pushNewBranch: () => {},
+    deleteRemoteBranch: () => true,
+    exclusive: async <T>(fn: () => Promise<T>) => fn(),
+  })
+
+  const t1678 = makeTicket(1678, ['.github/workflows/ci.yml', 'tools/gate.ts'])
+  const t1681 = makeTicket(1681, ['packages/compiler/src/ui-issues.ts', 'packages/compiler/test/ui.test.ts'])
+  const t1682 = makeTicket(1682, ['docs/readme.md'])
+
+  // Predecessor #1678 (core=true) passes review/linux/windows, still running macos (unverified!).
+  const c1678 = jobs.claim([t1678 as never], 1678, 'host-a-1@u1', '11111111-1111-4111-8111-111111111678', 'rev-1678', t1678.scope)
+  const id1678 = queue.submit(c1678, head1678, tip, { core: true, files: ['.github/workflows/ci.yml', 'tools/gate.ts'] })
+  const b1678 = queue.stageBatch({
+    candidateIds: [id1678],
+    parent: tip,
+    head: head1678,
+    commits: { [id1678]: head1678 },
+    core: true,
+  })
+  const pRev = queue.take('host-b-2@u2', '22222222-2222-4222-8222-222222221678', ['review'])!
+  queue.report('host-b-2@u2', pRev.fence, b1678.head, 'pass', 1, 'review ok')
+  const pLin = queue.take('host-b-1@u3', '22222222-2222-4222-8222-222222221679', ['linux'])!
+  queue.report('host-b-1@u3', pLin.fence, b1678.head, 'pass', 1, 'linux ok')
+  const pWin = queue.take('host-c-2@u4', '22222222-2222-4222-8222-222222221680', ['windows'])!
+  queue.report('host-c-2@u4', pWin.fence, b1678.head, 'pass', 1, 'windows ok')
+  const pMacActive = queue.take('host-d-2@u5', '22222222-2222-4222-8222-222222221681', ['macos'])!
+  assert.ok(pMacActive)
+
+  // Speculative singleton #1681 stacked on unverified #1678, plus downstream #1682 stacked on #1681.
+  const c1681 = jobs.claim([t1681 as never], 1681, 'host-a-2@u6', '11111111-1111-4111-8111-111111111681', 'rev-1681', t1681.scope)
+  const id1681 = queue.submit(c1681, head1681, tip, {
+    core: false,
+    files: ['packages/compiler/src/ui-issues.ts', 'packages/compiler/test/ui.test.ts'],
+  })
+  const b1681 = queue.stageBatch({
+    candidateIds: [id1681],
+    parent: head1678,
+    head: head1681,
+    commits: { [id1681]: head1681 },
+    core: false,
+  })
+  const c1682 = jobs.claim([t1682 as never], 1682, 'host-a-3@u7', '11111111-1111-4111-8111-111111111682', 'rev-1682', t1682.scope)
+  const id1682 = queue.submit(c1682, headDownstream, tip, { core: false, files: ['docs/readme.md'] })
+  const b1682 = queue.stageBatch({
+    candidateIds: [id1682],
+    parent: head1681,
+    head: headDownstream,
+    commits: { [id1682]: headDownstream },
+    core: false,
+  })
+
+  // Claim BOTH macos (host-a-4) and review (host-c-3) on #1681 in parallel!
+  const rMac = queue.take('host-a-4@u8', '33333333-3333-4333-8333-333333331681', ['macos'], undefined, undefined, { targetHead: head1681 })!
+  const rRev = queue.take('host-c-3@u9', '33333333-3333-4333-8333-333333331682', ['review'], undefined, undefined, { targetHead: head1681 })!
+  assert.ok(rMac && rRev)
+
+  // Step A: After ONLY 1 gate (macos) blocks #1681 (while review is still active) -> MUST NOT isolate early!
+  queue.report('host-a-4@u8', rMac.fence, head1681, 'blocked', 1, 'ios defect', {
+    failure: { class: 'defect', test: 'shadowed import', location: 'packages/compiler/src/ui-issues.ts:241,329' },
+  })
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: queue.batches().find((b) => b.id === b1681.id)!,
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches(),
+      allCandidates: queue.list(),
+      allReceipts: queue.receipts(),
+      missingFor: queue.missingFor,
+    }),
+    false,
+    'single gate + active receipt must stay fail-closed',
+  )
+
+  // Step B: Second independent host + gate (host-c-3 review) corroborates the SAME self file!
+  queue.report('host-c-3@u9', rRev.fence, head1681, 'blocked', 1, 'confirmed defect', {
+    failure: { class: 'defect', test: 'same shadowed import', location: 'packages/compiler/src/ui-issues.ts' },
+  })
+  const b1681Blocked = queue.batches().find((b) => b.id === b1681.id)!
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: b1681Blocked,
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches(),
+      allCandidates: queue.list(),
+      allReceipts: queue.receipts(),
+      missingFor: queue.missingFor,
+    }),
+    true,
+    'two distinct gates + hosts corroborating exact self-owned file with innocent predecessor must qualify',
+  )
+
+  // Negative fail-closed unit checks on isCorroboratedSelfFileSingletonDefect:
+  // (1) Same host (including mixed-case Host-A-3 vs host-a-4) -> REJECTED!
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: b1681Blocked,
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches(),
+      allCandidates: queue.list(),
+      allReceipts: queue.receipts().map((r) => (r.request === rRev.request ? { ...r, agent: 'Host-A-3@u9' } : r)),
+    }),
+    false,
+    'mixed-case same host corroboration must fail closed',
+  )
+  // (2) 'Unknown' host -> REJECTED!
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: b1681Blocked,
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches(),
+      allCandidates: queue.list(),
+      allReceipts: queue.receipts().map((r) => (r.request === rRev.request ? { ...r, agent: 'Unknown@u9' } : r)),
+    }),
+    false,
+    'Unknown host must fail closed',
+  )
+  // (3) Case-insensitive author self-report -> REJECTED!
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: b1681Blocked,
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches(),
+      allCandidates: queue.list(),
+      allReceipts: queue.receipts().map((r) => (r.request === rRev.request ? { ...r, agent: 'HOST-A-2@u9' } : r)),
+    }),
+    false,
+    'case-insensitive author self-report must fail closed',
+  )
+  // (4) Location in predecessor file (`tools/gate.ts`) -> REJECTED!
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: b1681Blocked,
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches(),
+      allCandidates: queue.list(),
+      allReceipts: queue.receipts().map((r) =>
+        r.id === b1681.id && r.outcome === 'blocked'
+          ? { ...r, failure: { class: 'defect' as const, location: 'tools/gate.ts:10' } }
+          : r,
+      ),
+    }),
+    false,
+    'location outside self files / in predecessor files must fail closed',
+  )
+  // (5) Predecessor root/glob/backslash path footprints -> REJECTED!
+  for (const dangerousPredPath of ['.', './', '/', 'packages/**', 'packages/*', 'packages\\compiler\\src\\ui-issues.ts']) {
+    assert.equal(
+      isCorroboratedSelfFileSingletonDefect({
+        batch: b1681Blocked,
+        verifiedHeads: new Set([tip]),
+        allBatches: queue.batches().map((b) =>
+          b.id === b1678.id ? { ...b, paths: [dangerousPredPath] } : b,
+        ),
+        allCandidates: queue.list(),
+        allReceipts: queue.receipts(),
+      }),
+      false,
+      `dangerous predecessor path "${dangerousPredPath}" must fail closed`,
+    )
+  }
+  // (6) Missing predecessor candidate record -> REJECTED!
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: b1681Blocked,
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches(),
+      allCandidates: queue.list().filter((c) => c.id !== id1678),
+      allReceipts: queue.receipts(),
+    }),
+    false,
+    'missing predecessor candidate record must fail closed',
+  )
+  // (7) Direct non-location file overlap between batch and predecessor (`shared.ts`) -> REJECTED!
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: { ...b1681Blocked, files: [...(b1681Blocked.files ?? []), 'packages/compiler/src/shared.ts'] },
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches().map((b) =>
+        b.id === b1678.id ? { ...b, files: [...(b.files ?? []), 'packages/compiler/src/shared.ts'] } : b,
+      ),
+      allCandidates: queue.list(),
+      allReceipts: queue.receipts(),
+    }),
+    false,
+    'non-location file overlap between batch and predecessor must fail closed',
+  )
+  // (8) predecessorSha attribution in failure / blockDiagnostics -> REJECTED!
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: {
+        ...b1681Blocked,
+        blockDiagnostics: (b1681Blocked.blockDiagnostics ?? []).map((d, i) =>
+          i === 0 ? { ...d, failure: { ...d.failure, predecessorSha: head1678 } } : d,
+        ),
+      },
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches(),
+      allCandidates: queue.list(),
+      allReceipts: queue.receipts(),
+    }),
+    false,
+    'predecessorSha attribution must fail closed',
+  )
+  // (9) Predecessor has NOT passed any corroborated gate -> REJECTED!
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: b1681Blocked,
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches(),
+      allCandidates: queue.list(),
+      allReceipts: queue.receipts().filter((r) => !(r.id === b1678.id && r.gate === 'review')),
+    }),
+    false,
+    'missing predecessor innocence proof on corroborated gate must fail closed',
+  )
+  // (10) Consumer-rule missingFor rejects predecessor gate -> REJECTED!
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: b1681Blocked,
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches(),
+      allCandidates: queue.list(),
+      allReceipts: queue.receipts(),
+      missingFor: (b) => (b.id === b1678.id ? ['review', 'macos'] : []),
+    }),
+    false,
+    'missingFor consumer-rule failure on predecessor gate must fail closed',
+  )
+  // (11) Candidate had passedAloneOn (potential interaction conflict with predecessor) -> REJECTED!
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: b1681Blocked,
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches(),
+      allCandidates: queue.list().map((c) => (c.id === id1681 ? { ...c, passedAloneOn: tip } : c)),
+      allReceipts: queue.receipts(),
+    }),
+    false,
+    'candidate that previously passed alone must wait for verified parent to diagnose interaction conflict',
+  )
+  // (12) Non-defect receipt (environment) present -> REJECTED!
+  assert.equal(
+    isCorroboratedSelfFileSingletonDefect({
+      batch: b1681Blocked,
+      verifiedHeads: new Set([tip]),
+      allBatches: queue.batches(),
+      allCandidates: queue.list(),
+      allReceipts: [
+        ...queue.receipts(),
+        {
+          id: b1681.id,
+          head: b1681.head,
+          agent: 'host-b-4@u10',
+          request: 'req-env',
+          gate: 'linux',
+          fence: 'f-env',
+          expires: Date.now() + 60_000,
+          outcome: 'blocked' as const,
+          failure: { class: 'environment' as const, location: 'packages/compiler/src/ui-issues.ts' },
+        },
+      ],
+    }),
+    false,
+    'any non-defect receipt must fail closed',
+  )
+
+  // (13) Multi-hop unverified chain (tip -> P1 -> P2 -> S):
+  // P1 passed review, P2 has NOT -> REJECTED; both P1 & P2 passed review -> QUALIFIES; P2 blocked -> REJECTED!
+  {
+    const headP2 = '6'.repeat(40)
+    const fakeP2Cand = {
+      ...queue.list().find((c) => c.id === id1682)!,
+      id: 'cand-p2',
+      files: ['scripts/helper.ts'],
+      claim: { ...queue.list().find((c) => c.id === id1682)!.claim, number: 1690, scope: { paths: ['scripts/helper.ts'], devices: [], dependsOn: [] } },
+    }
+    const fakeP2Batch = {
+      ...b1682,
+      id: 'batch-p2',
+      candidateIds: ['cand-p2'],
+      issues: [1690],
+      paths: ['scripts/helper.ts'],
+      files: ['scripts/helper.ts'],
+      parent: head1678,
+      head: headP2,
+    }
+    const sBehindP2 = { ...b1681Blocked, parent: headP2 }
+    const multiBatches = [...queue.batches().filter((b) => b.id !== b1681.id), fakeP2Batch, sBehindP2]
+    const multiCands = [...queue.list(), fakeP2Cand]
+    assert.equal(
+      isCorroboratedSelfFileSingletonDefect({
+        batch: sBehindP2,
+        verifiedHeads: new Set([tip]),
+        allBatches: multiBatches,
+        allCandidates: multiCands,
+        allReceipts: queue.receipts(),
+      }),
+      false,
+      'multi-hop chain where P2 has not passed corroborated gate must fail closed',
+    )
+    const p2ReviewPass = {
+      id: fakeP2Batch.id,
+      head: fakeP2Batch.head,
+      gate: 'review',
+      agent: 'host-b-2@u2',
+      request: 'req-p2-rev',
+      fence: 'f-p2-rev',
+      expires: Date.now() + 60_000,
+      outcome: 'pass' as const,
+      count: 1,
+    }
+    assert.equal(
+      isCorroboratedSelfFileSingletonDefect({
+        batch: sBehindP2,
+        verifiedHeads: new Set([tip]),
+        allBatches: multiBatches,
+        allCandidates: multiCands,
+        allReceipts: [...queue.receipts(), p2ReviewPass],
+      }),
+      true,
+      'multi-hop chain where both P1 and P2 passed corroborated gate qualifies',
+    )
+    assert.equal(
+      isCorroboratedSelfFileSingletonDefect({
+        batch: sBehindP2,
+        verifiedHeads: new Set([tip]),
+        allBatches: multiBatches.map((b) => (b.id === fakeP2Batch.id ? { ...b, blockReason: 'linux: failed' } : b)),
+        allCandidates: multiCands,
+        allReceipts: [...queue.receipts(), p2ReviewPass],
+      }),
+      false,
+      'multi-hop chain with blocked predecessor P2 must fail closed',
+    )
+  }
+
+  // Step C1: maxAutoRework === 0 (disabled) MUST stay fail-closed (no terminal quarantine behind unverified #1678)!
+  // Note: existing failedSpec downstream cleanup already prunes & restacks clean downstream #1682 onto healthy #1678.
+  {
+    const prunedDisabled: string[] = []
+    await runIntegrate(queue, makeMockGit('5'.repeat(40), prunedDisabled) as never, async () => {}, {
+      pipelineDepth: 3,
+      maxBatchSize: 3,
+      maxAutoRework: 0,
+      targetChecks: async () => ({ sha: tip, state: 'passed' }),
+    })
+    assert.equal(queue.batches().find((b) => b.id === b1681.id)?.state, 'checking', 'maxAutoRework=0 must not early-quarantine #1681')
+    assert.equal(queue.list().find((c) => c.id === id1681)?.state, 'batched', '#1681 stays batched when auto-rework is disabled')
+    assert.ok(prunedDisabled.includes(headDownstream), 'downstream #1682 old head pruned and restacked onto healthy #1678')
+  }
+
+  // Step C2: Separate isolated DB proves exhausted maxAutoRework (attempts=2/2) stays fail-closed,
+  // AND when predecessor #1678 later fails macos, parent-change invalidation cleanly restores #1681 to queued!
+  {
+    const db2 = new DatabaseSync(':memory:')
+    t.after(() => db2.close())
+    const jobs2 = reservations(db2, repo)
+    const queue2 = makeCandidates(db2, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+    const cP = jobs2.claim([t1678 as never], 1678, 'host-a-1@u1', '44444444-1111-4111-8111-111111111678', 'rev-1678', t1678.scope)
+    const idP = queue2.submit(cP, head1678, tip, { core: true, files: ['.github/workflows/ci.yml', 'tools/gate.ts'] })
+    const bP = queue2.stageBatch({ candidateIds: [idP], parent: tip, head: head1678, commits: { [idP]: head1678 }, core: true })
+    const pR = queue2.take('host-b-2@u2', '44444444-2222-4222-8222-222222221678', ['review'])!
+    queue2.report('host-b-2@u2', pR.fence, bP.head, 'pass', 1, 'review ok')
+    const pM = queue2.take('host-d-2@u5', '44444444-2222-4222-8222-222222221681', ['macos'])!
+
+    const cS = jobs2.claim([t1681 as never], 1681, 'host-a-2@u6', '44444444-1111-4111-8111-111111111681', 'rev-1681', t1681.scope)
+    const idS = queue2.submit(cS, head1681, tip, { core: false, files: ['packages/compiler/src/ui-issues.ts'] })
+    const bS = queue2.stageBatch({ candidateIds: [idS], parent: head1678, head: head1681, commits: { [idS]: head1681 }, core: false })
+    // Exhaust rework budget (2/2) for #1681.
+    db2
+      .prepare('INSERT INTO candidate_rework(repo,number,payload) VALUES(?,?,?)')
+      .run(repo, 1681, JSON.stringify({ number: 1681, attempts: 2, lastHead: head1681, lastCategory: 'defect', updatedAt: Date.now() }))
+    const sM = queue2.take('host-a-4@u8', '44444444-3333-4333-8333-333333331681', ['macos'], undefined, undefined, { targetHead: head1681 })!
+    const sR = queue2.take('host-c-3@u9', '44444444-3333-4333-8333-333333331682', ['review'], undefined, undefined, { targetHead: head1681 })!
+    queue2.report('host-a-4@u8', sM.fence, head1681, 'blocked', 1, 'ios defect', {
+      failure: { class: 'defect', location: 'packages/compiler/src/ui-issues.ts:241' },
+    })
+    queue2.report('host-c-3@u9', sR.fence, head1681, 'blocked', 1, 'confirmed defect', {
+      failure: { class: 'defect', location: 'packages/compiler/src/ui-issues.ts' },
+    })
+
+    const prunedExhausted: string[] = []
+    await runIntegrate(queue2, makeMockGit('7'.repeat(40), prunedExhausted) as never, async () => {}, {
+      pipelineDepth: 3,
+      maxBatchSize: 3,
+      maxAutoRework: 2,
+      targetChecks: async () => ({ sha: tip, state: 'passed' }),
+    })
+    assert.equal(queue2.batches().find((b) => b.id === bS.id)?.state, 'checking', 'exhausted maxAutoRework must not early-quarantine #1681')
+
+    // Now predecessor #1678 fails macos -> bisect(bP) supersedes #1681 back to queued & restacks cleanly on tip!
+    queue2.report('host-d-2@u5', pM.fence, bP.head, 'blocked', 1, 'predecessor macos failed', {
+      failure: { class: 'defect', location: 'tools/gate.ts:12' },
+    })
+    const restackedOnTip = '8'.repeat(40)
+    await runIntegrate(queue2, makeMockGit(restackedOnTip, prunedExhausted) as never, async () => {}, {
+      pipelineDepth: 3,
+      maxBatchSize: 3,
+      maxAutoRework: 2,
+      targetChecks: async () => ({ sha: tip, state: 'passed' }),
+    })
+    assert.equal(queue2.batches().find((b) => b.id === bP.id)?.state, 'bisected', 'broken predecessor #1678 isolated')
+    assert.equal(queue2.batches().find((b) => b.id === bS.id)?.state, 'superseded', '#1681 old speculative batch superseded')
+    assert.equal(
+      queue2.batches().some((b) => b.state === 'checking' && b.parent === tip && b.issues.includes(1681)),
+      true,
+      '#1681 was NOT permanently quarantined and restacks cleanly onto verified tip after predecessor fails',
+    )
+  }
+
+  // Step D: Run full integrate cycle with maxAutoRework=2 while #1678 macos is STILL active!
+  // Expect: #1681 is isolated early, auto-requeued (attempt 1/2 -> withdrawn so builder can immediately reclaim!),
+  // #1682 is superseded & restacked directly behind healthy #1678, and #1678 stays untouched & checking!
+  const prunedHeads: string[] = []
+  const restackedHead1682 = '5'.repeat(40)
+  const cycleRes = await runIntegrate(queue, makeMockGit(restackedHead1682, prunedHeads) as never, async () => {}, {
+    pipelineDepth: 3,
+    maxBatchSize: 3,
+    maxAutoRework: 2,
+    targetChecks: async () => ({ sha: tip, state: 'passed' }),
+  })
+  assert.equal(queue.batches().find((b) => b.id === b1678.id)?.state, 'checking', 'predecessor #1678 stays untouched')
+  assert.equal(
+    queue.receipts().some((r) => r.request === pMacActive.request && r.outcome === 'active'),
+    true,
+    'predecessor #1678 active macos check stays untouched',
+  )
+  assert.equal(queue.batches().find((b) => b.id === b1681.id)?.state, 'bisected', '#1681 batch isolated early')
+  assert.equal(
+    queue.list().find((c) => c.id === id1681)?.state,
+    'withdrawn',
+    '#1681 auto-reworked immediately (within maxAutoRework=2) while #1678 macos still running',
+  )
+  assert.ok(prunedHeads.includes(head1681), '#1681 old batch head pruned')
+  assert.equal(
+    queue.batches().some((b) => b.state === 'checking' && b.parent === head1678 && b.issues.includes(1682)),
+    true,
+    'clean downstream #1682 stays restacked directly onto healthy #1678',
+  )
+  assert.ok((cycleRes as { autoRequeued?: { number: number; attempt: number }[] }).autoRequeued?.some((r) => r.number === 1681 && r.attempt === 1))
+})
