@@ -1867,6 +1867,7 @@ export type PullSummary = {
   ci: string
   review: string
   failedChecks: string[]
+  actionRequired?: boolean
 }
 
 export type RepairPullFullCiStatus =
@@ -2528,6 +2529,16 @@ export async function openPulls(
         }
       }
       if (p.closingIssuesReferences.pageInfo.hasNextPage) truncated = true
+      const dedupedRollupContexts =
+        commit?.oid === p.headRefOid
+          ? dedupeSupersededCheckRuns(
+              commit?.statusCheckRollup?.contexts.nodes ?? [],
+              deferredPolicy?.checkName,
+            )
+          : []
+      const hasActionRequired = dedupedRollupContexts.some(
+        (c) => (c.conclusion ?? c.state) === 'ACTION_REQUIRED',
+      )
       pulls.set(p.number, {
         number: p.number,
         title: p.title,
@@ -2553,19 +2564,14 @@ export async function openPulls(
           .filter((i) => i.repository.nameWithOwner.toLowerCase() === repo.toLowerCase())
           .map((i) => i.number),
         ci: commit?.oid === p.headRefOid ? (commit?.statusCheckRollup?.state ?? 'UNKNOWN') : 'UNKNOWN',
-        failedChecks:
-          commit?.oid === p.headRefOid
-            ? (dedupeSupersededCheckRuns(
-                commit?.statusCheckRollup?.contexts.nodes ?? [],
-                deferredPolicy?.checkName,
-              )
-                .filter((c) =>
-                  ['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(
-                    c.conclusion ?? c.state,
-                  ),
-                )
-                .map((c) => c.name ?? c.context) ?? [])
-            : [],
+        failedChecks: dedupedRollupContexts
+          .filter((c) =>
+            ['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(
+              c.conclusion ?? c.state,
+            ),
+          )
+          .map((c) => c.name ?? c.context),
+        ...(hasActionRequired ? { actionRequired: true } : {}),
         review: p.reviewDecision ?? 'UNKNOWN',
       })
     }

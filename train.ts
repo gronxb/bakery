@@ -806,3 +806,139 @@ export function planTrains(
     canApprove: false,
   }
 }
+
+// Pure, fail-closed PR supply classifier mirroring `planTrains` for default-branch PRs.
+// Uses GraphQL PullSummary casing (UPPERCASE `ci`/`review`), deferred-check semantics (`train.fast`/
+// `previousFailure`), mergeability, base/file freshness, and repair PR dual-control rules.
+export function classifyObservedPullSupply(
+  pulls: readonly PullSummary[],
+  input: {
+    branch: string
+    mainSha: string
+    mainState: string
+    policy: Pick<RepoPolicy, 'trainPolicy' | 'trainApprovalMode' | 'deferredCheckPolicy' | 'excludePullLabels'>
+    approvals?: Approval[]
+    repairAudits?: RepairAudit[]
+    now?: number
+  },
+) {
+  const defaultBranchPulls = pulls.filter((p) => p.target === input.branch)
+  const mainFailing =
+    input.mainState === 'failed' || input.mainState === 'cancelled' || input.mainState === 'action_required'
+  const mainShaLc = input.mainSha.trim().toLowerCase()
+  const counts = {
+    openTotal: defaultBranchPulls.length,
+    excluded: 0,
+    draft: 0,
+    conflicting: 0,
+    checksFailed: 0,
+    checksPending: 0,
+    actionRequired: 0,
+    needsIndependentReviewOrApproval: 0,
+    eligibleForTrain: 0,
+    observedAt: input.now ?? Date.now(),
+  }
+
+  for (const p of defaultBranchPulls) {
+    if (isExcludedPull(p.labels, input.policy)) {
+      counts.excluded++
+      continue
+    }
+    if (p.draft) {
+      counts.draft++
+      continue
+    }
+    if (p.mergeable === 'CONFLICTING') {
+      counts.conflicting++
+      continue
+    }
+    if (p.mergeable !== 'MERGEABLE') {
+      counts.checksPending++
+      continue
+    }
+    if (p.actionRequired) {
+      counts.actionRequired++
+      continue
+    }
+
+    const ciUpper = (p.ci ?? 'UNKNOWN').toUpperCase()
+    if (input.policy.deferredCheckPolicy || p.train) {
+      if (p.train?.previousFailure || p.train?.fast === 'failed') {
+        counts.checksFailed++
+        continue
+      }
+      if (p.train?.fast !== 'passed') {
+        counts.checksPending++
+        continue
+      }
+    } else {
+      if (ciUpper === 'FAILURE' || ciUpper === 'ERROR') {
+        counts.checksFailed++
+        continue
+      }
+      if (ciUpper !== 'SUCCESS') {
+        counts.checksPending++
+        continue
+      }
+    }
+
+    if (!p.files?.length || !p.head || !p.base || (mainShaLc && p.base.toLowerCase() !== mainShaLc)) {
+      counts.checksPending++
+      continue
+    }
+
+    const reviewUpper = (p.review ?? 'UNKNOWN').toUpperCase()
+    if (reviewUpper === 'CHANGES_REQUESTED') {
+      counts.needsIndependentReviewOrApproval++
+      continue
+    }
+
+    const isRepair = p.labels.includes('queue: repair') || p.labels.includes('bakery:repair')
+    if (isRepair) {
+      if (!mainFailing) {
+        counts.excluded++
+        continue
+      }
+      const fullCiPassed = p.train
+        ? p.train.fast === 'passed' && !p.train.previousFailure && p.train.scope === 'full'
+        : ciUpper === 'SUCCESS'
+      if (!fullCiPassed) {
+        counts.checksPending++
+        continue
+      }
+      if (input.policy.trainPolicy) {
+        if (input.policy.trainApprovalMode === 'independent_subagent') {
+          const aud = repairAudit(p, input.repairAudits ?? [])
+          const dec = approval(p, input.approvals ?? [])
+          if (aud && dec && !sameDualControlHostOrDevice(aud, dec)) counts.eligibleForTrain++
+          else counts.needsIndependentReviewOrApproval++
+        } else if (p.labels.includes('queue: repair') && p.labels.includes('queue: approved')) {
+          counts.eligibleForTrain++
+        } else {
+          counts.needsIndependentReviewOrApproval++
+        }
+      } else if (reviewUpper === 'APPROVED') {
+        counts.eligibleForTrain++
+      } else {
+        counts.needsIndependentReviewOrApproval++
+      }
+      continue
+    }
+
+    if (input.policy.trainPolicy) {
+      if (input.policy.trainApprovalMode === 'independent_subagent') {
+        if (approval(p, input.approvals ?? [])) counts.eligibleForTrain++
+        else counts.needsIndependentReviewOrApproval++
+      } else if (p.labels.includes('queue: approved')) {
+        counts.eligibleForTrain++
+      } else {
+        counts.needsIndependentReviewOrApproval++
+      }
+    } else if (reviewUpper === 'APPROVED') {
+      counts.eligibleForTrain++
+    } else {
+      counts.needsIndependentReviewOrApproval++
+    }
+  }
+  return counts
+}

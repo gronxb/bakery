@@ -7895,3 +7895,382 @@ test('small-sample nearest-rank p95/max bottlenecks, permit wait, and unclassifi
     )
   }
 })
+
+test('activeMainWait isolates sole in-progress blocking job/step on main and throughputDiagnosis separates main CI wait from eligible PR shortage', async (t) => {
+  const {
+    diagnoseThroughputBottleneck,
+    summarizeGithubPushCi,
+    summarizeTelemetry,
+    unavailableGithubPushCi,
+  } = await import('../telemetry.ts')
+  const { readObservedBoardContext, recordObservedBoardContext } = await import('../fleet.ts')
+
+  const repo = 'acme/widget'
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+
+  const now = 1_800_000_000_000
+  const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString()
+  const mainSha = 'a'.repeat(40)
+  const olderSha = 'b'.repeat(40)
+
+  // 6 push workflows on mainSha: 5 completed/success (including a slower 1200s completed workflow!),
+  // and 1 sole remaining in-progress workflow "CI" whose sole in-progress job "Mobile Host & API"
+  // is at 867s elapsed (active step "full check" at 773s), alongside an already-completed 950s job!
+  const runs = [
+    { id: 1001, name: 'Platform Slow Done', path: '.github/workflows/slow.yml', head_sha: mainSha, status: 'completed', conclusion: 'success', created_at: iso(-1_200_000), run_started_at: iso(-1_180_000), updated_at: iso(0) },
+    { id: 1002, name: 'Lint', path: '.github/workflows/lint.yml', head_sha: mainSha, status: 'completed', conclusion: 'success', created_at: iso(-900_000), run_started_at: iso(-890_000), updated_at: iso(-700_000) },
+    { id: 1003, name: 'Docs', path: '.github/workflows/docs.yml', head_sha: mainSha, status: 'completed', conclusion: 'success', created_at: iso(-900_000), run_started_at: iso(-895_000), updated_at: iso(-800_000) },
+    { id: 1004, name: 'Schema', path: '.github/workflows/schema.yml', head_sha: mainSha, status: 'completed', conclusion: 'success', created_at: iso(-900_000), run_started_at: iso(-895_000), updated_at: iso(-750_000) },
+    { id: 1005, name: 'Support', path: '.github/workflows/support.yml', head_sha: mainSha, status: 'completed', conclusion: 'success', created_at: iso(-900_000), run_started_at: iso(-895_000), updated_at: iso(-760_000) },
+    { id: 1006, name: 'CI', path: '.github/workflows/ci.yml', head_sha: mainSha, status: 'in_progress', conclusion: null, created_at: iso(-900_000), run_started_at: iso(-880_000), updated_at: iso(-5_000) },
+    // Older SHA also has an unrelated in-progress run to verify mainSha pinning.
+    { id: 999, name: 'CI', path: '.github/workflows/ci.yml', head_sha: olderSha, status: 'in_progress', conclusion: null, created_at: iso(-3_000_000), run_started_at: iso(-2_990_000), updated_at: iso(-5_000) },
+  ]
+  const jobsByRunId = new Map([
+    [
+      1006,
+      [
+        {
+          id: 2001,
+          name: 'Already Done Heavy Job',
+          status: 'completed',
+          conclusion: 'success',
+          created_at: iso(-950_000),
+          started_at: iso(-940_000),
+          completed_at: iso(0),
+          steps: [{ name: 'heavy build', number: 1, status: 'completed', conclusion: 'success', started_at: iso(-940_000), completed_at: iso(-10_000) }],
+        },
+        {
+          id: 2002,
+          name: 'Mobile Host & API',
+          status: 'in_progress',
+          conclusion: null,
+          created_at: iso(-867_000),
+          started_at: iso(-850_000),
+          completed_at: null,
+          steps: [
+            { name: 'setup', number: 1, status: 'completed', conclusion: 'success', started_at: iso(-850_000), completed_at: iso(-773_000) },
+            { name: 'full check', number: 2, status: 'in_progress', conclusion: null, started_at: iso(-773_000), completed_at: null },
+          ],
+        },
+      ],
+    ],
+  ])
+
+  const pushCi = summarizeGithubPushCi({
+    branch: 'main',
+    mainSha,
+    windowHours: 1,
+    now,
+    runs,
+    jobsByRunId,
+    requiredWorkflows: ['.github/workflows/ci.yml'],
+  })
+
+  assert.equal(pushCi.observable, true)
+  assert.ok(pushCi.activeMainWait, 'activeMainWait must surface sole in-progress workflow even when completed workflow took longer')
+  assert.equal(pushCi.activeMainWait.sha, mainSha)
+  assert.equal(pushCi.activeMainWait.totalWorkflows, 6)
+  assert.equal(pushCi.activeMainWait.passedWorkflows, 5)
+  assert.equal(pushCi.activeMainWait.inProgressWorkflows, 1)
+  assert.equal(pushCi.activeMainWait.parallelLocalVerificationAllowed, true)
+  assert.equal(pushCi.activeMainWait.longestBlockingWorkflow.workflow, 'CI')
+  assert.equal(pushCi.activeMainWait.longestBlockingWorkflow.inProgressJobsCount, 1)
+  assert.equal(pushCi.activeMainWait.longestBlockingWorkflow.longestBlockingJob?.jobName, 'Mobile Host & API')
+  assert.equal(pushCi.activeMainWait.longestBlockingWorkflow.longestBlockingJob?.totalMs, 867_000)
+  assert.equal(pushCi.activeMainWait.longestBlockingWorkflow.longestBlockingJob?.activeStep?.name, 'full check')
+  assert.equal(pushCi.activeMainWait.longestBlockingWorkflow.longestBlockingJob?.activeStep?.durationMs, 773_000)
+  assert.ok(
+    pushCi.bottlenecks[0]?.includes('1/6 in-progress') &&
+      pushCi.bottlenecks[0]?.includes('5 passed') &&
+      pushCi.bottlenecks[0]?.includes('Mobile Host & API') &&
+      pushCi.bottlenecks[0]?.includes('full check'),
+    `unexpected top push CI bottleneck: ${pushCi.bottlenecks[0]}`,
+  )
+
+  // Stale older-SHA protection: when mainSha is a newer SHA absent from push runs, do NOT attribute olderSha's in-progress run to main!
+  const newerSha = 'c'.repeat(40)
+  const pinnedNewer = summarizeGithubPushCi({
+    branch: 'main',
+    mainSha: newerSha,
+    windowHours: 1,
+    now,
+    runs,
+    jobsByRunId,
+  })
+  assert.equal(pinnedNewer.activeMainWait, undefined, 'older SHA in-progress run must not leak as activeMainWait for newer mainSha')
+
+  // Persist pullSupply via recordObservedBoardContext and confirm subsequent main-only update preserves pullSupply + its observedAt!
+  recordObservedBoardContext(db, repo, {
+    branch: 'main',
+    mainSha,
+    mainState: 'pending',
+    pullSupply: {
+      openTotal: 19,
+      excluded: 0,
+      draft: 18,
+      conflicting: 0,
+      checksFailed: 0,
+      checksPending: 0,
+      actionRequired: 1,
+      needsIndependentReviewOrApproval: 0,
+      eligibleForTrain: 0,
+      observedAt: now - 30_000,
+    },
+    now: now - 30_000,
+  })
+  recordObservedBoardContext(db, repo, {
+    branch: 'main',
+    mainSha,
+    mainState: 'pending',
+    now: now - 5_000,
+  })
+  const observed = readObservedBoardContext(db, repo, { now })
+  assert.equal(observed.stale, false)
+  assert.equal(observed.context?.pullSupply?.openTotal, 19)
+  assert.equal(observed.context?.pullSupply?.observedAt, now - 30_000)
+
+  const localTel = summarizeTelemetry(db, repo, { sinceHours: 1, now })
+  // Case A: Both main push CI wait (1/6 in-progress job 867s / step 773s) AND eligible PR shortage (0/19)!
+  const diagBoth = diagnoseThroughputBottleneck({
+    rolling60m: localTel.rolling60m,
+    githubPushCi: pushCi,
+    observedBoard: observed,
+    now,
+  })
+  assert.deepEqual(diagBoth.primaryCauses, ['main_push_ci_in_progress', 'eligible_pr_shortage'])
+  assert.equal(diagBoth.mainWait.blocking, true)
+  assert.equal(diagBoth.mainWait.longestBlockingJob, 'Mobile Host & API')
+  assert.equal(diagBoth.mainWait.longestBlockingJobElapsedMs, 867_000)
+  assert.equal(diagBoth.mainWait.longestBlockingStep, 'full check')
+  assert.equal(diagBoth.mainWait.longestBlockingStepElapsedMs, 773_000)
+  assert.equal(diagBoth.mainWait.parallelLocalVerificationAllowed, true)
+  assert.equal(diagBoth.prSupply.shortage, true)
+  assert.equal(diagBoth.prSupply.byBlocker?.draft, 18)
+  assert.equal(diagBoth.prSupply.byBlocker?.actionRequired, 1)
+
+  // Case B: main is green, ONLY eligible PR shortage!
+  const passedPushCi = summarizeGithubPushCi({
+    branch: 'main',
+    mainSha,
+    windowHours: 1,
+    now,
+    runs: runs.filter((r) => r.id >= 1001 && r.id <= 1005),
+  })
+  const diagShortageOnly = diagnoseThroughputBottleneck({
+    rolling60m: localTel.rolling60m,
+    githubPushCi: passedPushCi,
+    observedBoard: {
+      stale: false,
+      context: { ...observed.context!, mainState: 'passed' },
+    },
+    now,
+  })
+  assert.deepEqual(diagShortageOnly.primaryCauses, ['eligible_pr_shortage'])
+  assert.equal(diagShortageOnly.mainWait.blocking, false)
+  assert.equal(diagShortageOnly.prSupply.shortage, true)
+
+  // Case C: main waiting on CI, 3 eligible PRs ARE ready -> ONLY main_push_ci_in_progress (not PR shortage)!
+  const diagMainWaitOnly = diagnoseThroughputBottleneck({
+    rolling60m: localTel.rolling60m,
+    githubPushCi: pushCi,
+    observedBoard: {
+      stale: false,
+      context: {
+        ...observed.context!,
+        pullSupply: { ...observed.context!.pullSupply!, openTotal: 5, draft: 2, actionRequired: 0, eligibleForTrain: 3 },
+      },
+    },
+    now,
+  })
+  assert.deepEqual(diagMainWaitOnly.primaryCauses, ['main_push_ci_in_progress'])
+  assert.equal(diagMainWaitOnly.prSupply.shortage, false)
+  assert.equal(diagMainWaitOnly.prSupply.eligibleForTrain, 3)
+
+  // Case D: Offline + stale pullSupply fails closed (shortage: null, never guesses 0 eligible PRs!).
+  const diagOfflineStale = diagnoseThroughputBottleneck({
+    rolling60m: localTel.rolling60m,
+    githubPushCi: unavailableGithubPushCi(1, 'offline', 'main'),
+    observedBoard: { stale: true, context: observed.context },
+    now: now + 30 * 60_000,
+  })
+  assert.deepEqual(diagOfflineStale.primaryCauses, ['pr_supply_unobserved_or_stale', 'github_push_ci_unobservable'])
+  assert.equal(diagOfflineStale.prSupply.shortage, null)
+  assert.equal(diagOfflineStale.mainWait.state, 'unobservable')
+
+  // Case E: Live githubPushCi beats stale cached observedBoard (pending -> live failed / live passed / newer shaNew push),
+  // plus simultaneous failed + in-progress workflows and /jobs partial degradation (inProgressJobsCount === null).
+  {
+    const failedLiveCi = summarizeGithubPushCi({
+      branch: 'main',
+      mainSha,
+      mainShaObservedAt: now - 30_000,
+      windowHours: 1,
+      now,
+      runs: [
+        { id: 1001, name: 'CI', path: '.github/workflows/ci.yml', head_sha: mainSha, status: 'completed', conclusion: 'failure', created_at: iso(-900_000), run_started_at: iso(-880_000), updated_at: iso(-5_000) },
+      ],
+    })
+    const diagLiveFail = diagnoseThroughputBottleneck({
+      rolling60m: localTel.rolling60m,
+      githubPushCi: failedLiveCi,
+      observedBoard: { stale: false, context: { ...observed.context!, mainState: 'pending', observedAt: now - 30_000 } },
+      now,
+    })
+    assert.equal(diagLiveFail.mainWait.state, 'failed', 'live failed push run must override cached pending board')
+    assert.equal(diagLiveFail.mainWait.parallelLocalVerificationAllowed, false)
+    assert.ok(diagLiveFail.primaryCauses.includes('main_ci_failed'))
+
+    const passedAfterBoardCi = summarizeGithubPushCi({
+      branch: 'main',
+      mainSha,
+      mainShaObservedAt: now - 30_000,
+      windowHours: 1,
+      now,
+      runs: [
+        { id: 1001, name: 'CI', path: '.github/workflows/ci.yml', head_sha: mainSha, status: 'completed', conclusion: 'success', created_at: iso(-900_000), run_started_at: iso(-880_000), updated_at: iso(-5_000) },
+      ],
+    })
+    const diagLivePass = diagnoseThroughputBottleneck({
+      rolling60m: localTel.rolling60m,
+      githubPushCi: passedAfterBoardCi,
+      observedBoard: { stale: false, context: { ...observed.context!, mainState: 'pending', observedAt: now - 30_000 } },
+      now,
+    })
+    assert.equal(diagLivePass.mainWait.state, 'passed', 'live completion after observedAt must override cached pending board')
+    assert.equal(diagLivePass.mainWait.blocking, false)
+
+    // Newer push shaNew created AFTER cached shaOld observedAt must NOT be suppressed by old mainSha!
+    const shaNew = 'd'.repeat(40)
+    const newerPushCi = summarizeGithubPushCi({
+      branch: 'main',
+      mainSha,
+      mainShaObservedAt: now - 120_000,
+      windowHours: 1,
+      now,
+      runs: [
+        { id: 1001, name: 'CI', path: '.github/workflows/ci.yml', head_sha: mainSha, status: 'completed', conclusion: 'success', created_at: iso(-900_000), run_started_at: iso(-880_000), updated_at: iso(-300_000) },
+        { id: 2001, name: 'CI', path: '.github/workflows/ci.yml', head_sha: shaNew, status: 'in_progress', conclusion: null, run_attempt: 1, created_at: iso(-60_000), run_started_at: iso(-50_000), updated_at: iso(-5_000) },
+      ],
+    })
+    assert.equal(newerPushCi.activeMainWait?.sha, shaNew, 'strictly newer push after mainShaObservedAt must surface in activeMainWait')
+    assert.equal(newerPushCi.activeMainWait?.longestBlockingWorkflow.inProgressJobsCount, null, 'uninspected /jobs reports null rather than 0')
+
+    // Simultaneous failed + in-progress workflows sets state=failed, parallelLocalVerificationAllowed=false, and mentions failed count.
+    const mixedCi = summarizeGithubPushCi({
+      branch: 'main',
+      mainSha,
+      windowHours: 1,
+      now,
+      runs: [
+        { id: 3001, name: 'Fast', path: '.github/workflows/fast.yml', head_sha: mainSha, status: 'completed', conclusion: 'failure', created_at: iso(-300_000), run_started_at: iso(-290_000), updated_at: iso(-100_000) },
+        { id: 3002, name: 'Slow', path: '.github/workflows/slow.yml', head_sha: mainSha, status: 'in_progress', conclusion: null, created_at: iso(-300_000), run_started_at: iso(-280_000), updated_at: iso(-5_000) },
+      ],
+    })
+    const diagMixed = diagnoseThroughputBottleneck({
+      rolling60m: localTel.rolling60m,
+      githubPushCi: mixedCi,
+      observedBoard: observed,
+      now,
+    })
+    assert.equal(diagMixed.mainWait.state, 'failed')
+    assert.equal(diagMixed.mainWait.parallelLocalVerificationAllowed, false)
+    assert.ok(diagMixed.mainWait.summary.includes('1 failed/cancelled'))
+  }
+
+  // Case F: Direct GraphQL PullSummary classifier tests (UPPERCASE ci/review, deferred checks, mergeable,
+  // CHANGES_REQUESTED, stale base, repair PR dual-control on green vs red main, non-train repo).
+  {
+    const { classifyObservedPullSupply } = await import('../train.ts')
+    const basePr = (num: number, overrides: Record<string, unknown> = {}) => ({
+      number: num,
+      title: `PR #${num}`,
+      url: `https://github.com/${repo}/pull/${num}`,
+      author: 'alice',
+      draft: false,
+      head: String(num).padStart(40, '1'),
+      base: mainSha,
+      target: 'main',
+      source: `branch-${num}`,
+      labels: [] as string[],
+      files: [`src/f${num}.ts`],
+      issues: [num],
+      mergeable: 'MERGEABLE',
+      ci: 'FAILURE',
+      review: 'REVIEW_REQUIRED',
+      failedChecks: [] as string[],
+      train: { deferred: true, fast: 'passed', scope: 'fast', previousFailure: false },
+      ...overrides,
+    })
+
+    const policyTrain = {
+      trainPolicy: true,
+      trainApprovalMode: 'independent_subagent' as const,
+      deferredCheckPolicy: { checkName: 'CI gate', message: 'only a train merges' },
+      excludePullLabels: ['bakery:manual'],
+    }
+    const prReady = basePr(10)
+    const prFastFailed = basePr(11, { train: { deferred: true, fast: 'failed', scope: 'fast', previousFailure: false } })
+    const prFastRunning = basePr(12, { train: { deferred: true, fast: 'running', scope: 'fast', previousFailure: false } })
+    const prPrevFail = basePr(13, { train: { deferred: true, fast: 'passed', scope: 'fast', previousFailure: true } })
+    const prActionReq = basePr(14, { actionRequired: true })
+    const prMergeUnknown = basePr(15, { mergeable: 'UNKNOWN' })
+    const prChangesReq = basePr(16, { review: 'CHANGES_REQUESTED' })
+    const prStaleBase = basePr(17, { base: olderSha })
+    const prRepair = basePr(18, { labels: ['bakery:repair'], train: { deferred: true, fast: 'passed', scope: 'full', previousFailure: false } })
+    const prRepairFastOnly = basePr(19, { labels: ['bakery:repair'], train: { deferred: true, fast: 'passed', scope: 'fast', previousFailure: false } })
+    const prDraft = basePr(20, { draft: true })
+    const prExcluded = basePr(21, { labels: ['bakery:manual'] })
+    const prConflict = basePr(22, { mergeable: 'CONFLICTING' })
+
+    const approvals = [
+      { number: 10, head: prReady.head, base: mainSha, target: 'main', at: now - 1000, actor: 'host-b-1', actorHost: 'host-b', authorized: true, action: 'approve' as const, source: 'bakery_independent_review' as const },
+      { number: 18, head: prRepair.head, base: mainSha, target: 'main', at: now - 1000, actor: 'host-b-1', actorHost: 'host-b', authorized: true, action: 'approve' as const, source: 'bakery_independent_review' as const },
+    ]
+    const repairAudits = [
+      { number: 18, head: prRepair.head, base: mainSha, target: 'main', at: now - 1000, actor: 'host-c-1', actorHost: 'host-c', authorized: true, action: 'designate' as const, source: 'bakery_independent_review' as const },
+    ]
+
+    // On green main: #10 is eligible; repair PRs #18/#19 are excluded (reconcile_repair, never normal eligible).
+    const onGreen = classifyObservedPullSupply(
+      [prReady, prFastFailed, prFastRunning, prPrevFail, prActionReq, prMergeUnknown, prChangesReq, prStaleBase, prRepair, prRepairFastOnly, prDraft, prExcluded, prConflict] as never,
+      { branch: 'main', mainSha, mainState: 'passed', policy: policyTrain, approvals, repairAudits, now },
+    )
+    assert.equal(onGreen.openTotal, 13)
+    assert.equal(onGreen.eligibleForTrain, 1, 'only #10 is eligible on green main')
+    assert.equal(onGreen.excluded, 3, 'excluded #21 + repair #18/#19 on green main')
+    assert.equal(onGreen.draft, 1)
+    assert.equal(onGreen.conflicting, 1)
+    assert.equal(onGreen.actionRequired, 1)
+    assert.equal(onGreen.checksFailed, 2, 'fast=failed #11 + previousFailure #13')
+    assert.equal(onGreen.checksPending, 3, 'fast=running #12 + mergeable=UNKNOWN #15 + stale base #17')
+    assert.equal(onGreen.needsIndependentReviewOrApproval, 1, 'CHANGES_REQUESTED #16')
+
+    // On failing main: #18 (full CI + distinct audit & approval) becomes eligible, #19 (fast-only) stays checksPending!
+    const onRed = classifyObservedPullSupply([prRepair, prRepairFastOnly] as never, {
+      branch: 'main',
+      mainSha,
+      mainState: 'failed',
+      policy: policyTrain,
+      approvals,
+      repairAudits,
+      now,
+    })
+    assert.equal(onRed.eligibleForTrain, 1, 'full-CI audited+approved repair #18 eligible on red main')
+    assert.equal(onRed.checksPending, 1, 'fast-only repair #19 not eligible on red main')
+
+    // Non-train repo with UPPERCASE GraphQL ci='SUCCESS' and review='APPROVED'
+    const nonTrainPr = basePr(30, { train: undefined, ci: 'SUCCESS', review: 'APPROVED' })
+    const nonTrainFail = basePr(31, { train: undefined, ci: 'FAILURE', review: 'APPROVED' })
+    const nonTrainSupply = classifyObservedPullSupply([nonTrainPr, nonTrainFail] as never, {
+      branch: 'main',
+      mainSha,
+      mainState: 'passed',
+      policy: { trainPolicy: false, excludePullLabels: [] },
+      now,
+    })
+    assert.equal(nonTrainSupply.eligibleForTrain, 1, 'non-train repo recognizes UPPERCASE SUCCESS + APPROVED')
+    assert.equal(nonTrainSupply.checksFailed, 1, 'non-train repo recognizes UPPERCASE FAILURE')
+  }
+})

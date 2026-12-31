@@ -1471,6 +1471,7 @@ export type GithubPushCriticalJob = {
   executionMs: number
   totalMs: number
   runCreatedToJobEndMs: number
+  activeStep?: GithubPushStepTiming
   slowestStep?: GithubPushStepTiming
   topSteps: GithubPushStepTiming[]
 }
@@ -1491,14 +1492,39 @@ export type GithubPushWorkflowRunSummary = {
   executionMs: number
   totalMs: number
   jobsCount: number | null
+  inProgressJobsCount: number | null
   criticalJob?: GithubPushCriticalJob
+  activeBlockingJob?: GithubPushCriticalJob
   url?: string
+}
+
+export type GithubActiveMainWait = {
+  sha: string
+  issues: number[]
+  totalWorkflows: number
+  passedWorkflows: number
+  inProgressWorkflows: number
+  failedOrCancelledWorkflows: number
+  elapsedMs: number
+  longestBlockingWorkflow: {
+    runId: number
+    workflow: string
+    workflowPath: string | null
+    required: boolean
+    elapsedMs: number
+    queueWaitMs: number
+    executionMs: number
+    inProgressJobsCount: number | null
+    longestBlockingJob?: GithubPushCriticalJob
+  }
+  parallelLocalVerificationAllowed: boolean
 }
 
 export type GithubPushShaSummary = {
   sha: string
   issues: number[]
   runCount: number
+  passedRuns: number
   inProgressRuns: number
   completedRuns: number
   failedOrCancelledRuns: number
@@ -1519,6 +1545,20 @@ export type GithubPushShaSummary = {
     executionMs: number
     totalMs: number
     criticalJob?: GithubPushCriticalJob
+  }
+  activeBlockingWorkflow?: {
+    runId: number
+    workflow: string
+    workflowPath: string | null
+    required: boolean
+    status: string
+    conclusion: string | null
+    inProgress: true
+    queueWaitMs: number
+    executionMs: number
+    totalMs: number
+    inProgressJobsCount: number | null
+    activeBlockingJob?: GithubPushCriticalJob
   }
   workflows: GithubPushWorkflowRunSummary[]
 }
@@ -1586,6 +1626,7 @@ export type GithubPushCiTelemetry = {
   }
   byWorkflow: Record<string, GithubPushWorkflowAggregate>
   bySha: GithubPushShaSummary[]
+  activeMainWait?: GithubActiveMainWait
   topSlowJobs: GithubPushSlowJobSummary[]
   topSlowSteps: GithubPushSlowStepSummary[]
   bottlenecks: string[]
@@ -1673,6 +1714,8 @@ export function summarizeGithubPushCi(input: {
   branch: string
   windowHours: number
   now?: number
+  mainSha?: string
+  mainShaObservedAt?: number
   runs: readonly GithubWorkflowRunInput[]
   jobsByRunId?: ReadonlyMap<number, readonly GithubWorkflowJobInput[]>
   requiredWorkflows?: readonly string[]
@@ -1775,6 +1818,8 @@ export function summarizeGithubPushCi(input: {
     const effectiveCreatedAt =
       runAttempt > 1 ? (minJobCreatedMs ?? parsedRunStart ?? createdAt) : createdAt
     let criticalJob: GithubPushCriticalJob | undefined
+    let activeBlockingJob: GithubPushCriticalJob | undefined
+    let inProgressJobsCount: number | null = null
     let maxCompletedJobEndMs: number | null = null
     let allJobsCompleted = false
 
@@ -1857,6 +1902,7 @@ export function summarizeGithubPushCi(input: {
           if (stepInProgress) sAgg.inProgressCount++
         }
         stepTimings.sort((a, b) => b.durationMs - a.durationMs || a.number - b.number)
+        const activeStep = stepTimings.find((s) => s.inProgress)
 
         evaluatedJobs.push({
           jobId: job.id,
@@ -1868,6 +1914,7 @@ export function summarizeGithubPushCi(input: {
           executionMs: Math.round(jobExecutionMs),
           totalMs: Math.round(jobTotalMs),
           runCreatedToJobEndMs: Math.round(runCreatedToJobEndMs),
+          ...(activeStep ? { activeStep } : {}),
           ...(stepTimings[0] ? { slowestStep: stepTimings[0] } : {}),
           topSteps: stepTimings.slice(0, 3),
         })
@@ -1886,6 +1933,11 @@ export function summarizeGithubPushCi(input: {
         critJobExecutions.push(criticalJob.executionMs)
         critJobTotals.push(criticalJob.totalMs)
       }
+      const liveJobs = evaluatedJobs
+        .filter((j) => j.inProgress)
+        .sort((a, b) => b.totalMs - a.totalMs || b.executionMs - a.executionMs || a.jobName.localeCompare(b.jobName))
+      inProgressJobsCount = liveJobs.length
+      activeBlockingJob = liveJobs[0]
     }
 
     const completedAt = !inProgress
@@ -1926,7 +1978,9 @@ export function summarizeGithubPushCi(input: {
       executionMs: Math.round(executionMs),
       totalMs: Math.round(totalMs),
       jobsCount: rawJobs ? rawJobs.length : null,
+      inProgressJobsCount,
       ...(criticalJob ? { criticalJob } : {}),
+      ...(activeBlockingJob ? { activeBlockingJob } : {}),
       ...(url ? { url } : {}),
     }
 
@@ -1988,11 +2042,21 @@ export function summarizeGithubPushCi(input: {
     const shaWallClockMs = Math.max(0, lastEndedAt - firstCreatedAt)
     shaWallClocks.push(shaWallClockMs)
     const critWf = wfRuns[0]
+    const passedRuns = wfRuns.filter((r) => !r.inProgress && r.conclusion === 'success').length
+    const activeWf = [...wfRuns]
+      .filter((r) => r.inProgress)
+      .sort(
+        (a, b) =>
+          (b.activeBlockingJob?.totalMs ?? b.totalMs) - (a.activeBlockingJob?.totalMs ?? a.totalMs) ||
+          b.totalMs - a.totalMs ||
+          a.workflow.localeCompare(b.workflow),
+      )[0]
     const linkedIssues = [...new Set(input.issuesBySha?.get(sha) ?? [])].sort((a, b) => a - b)
     bySha.push({
       sha,
       issues: linkedIssues,
       runCount: wfRuns.length,
+      passedRuns,
       inProgressRuns: wfRuns.filter((r) => r.inProgress).length,
       completedRuns: wfRuns.filter((r) => !r.inProgress).length,
       failedOrCancelledRuns: wfRuns.filter((r) => r.conclusion && FAILED_OR_CANCELLED_CONCLUSIONS.has(r.conclusion)).length,
@@ -2018,10 +2082,72 @@ export function summarizeGithubPushCi(input: {
             },
           }
         : {}),
+      ...(activeWf
+        ? {
+            activeBlockingWorkflow: {
+              runId: activeWf.runId,
+              workflow: activeWf.workflow,
+              workflowPath: activeWf.workflowPath,
+              required: activeWf.required,
+              status: activeWf.status,
+              conclusion: activeWf.conclusion,
+              inProgress: true as const,
+              queueWaitMs: activeWf.queueWaitMs,
+              executionMs: activeWf.executionMs,
+              totalMs: activeWf.totalMs,
+              inProgressJobsCount: activeWf.inProgressJobsCount,
+              ...(activeWf.activeBlockingJob ? { activeBlockingJob: activeWf.activeBlockingJob } : {}),
+            },
+          }
+        : {}),
       workflows: wfRuns,
     })
   }
   bySha.sort((a, b) => b.firstCreatedAt - a.firstCreatedAt || a.sha.localeCompare(b.sha))
+
+  const normalizedMainSha =
+    typeof input.mainSha === 'string' && /^[a-f0-9]{40}$/i.test(input.mainSha.trim())
+      ? input.mainSha.trim().toLowerCase()
+      : undefined
+  const newestBySha = bySha[0]
+  const newestIsStrictlyNewerPush = Boolean(
+    normalizedMainSha &&
+      newestBySha &&
+      newestBySha.sha !== normalizedMainSha &&
+      typeof input.mainShaObservedAt === 'number' &&
+      Number.isFinite(input.mainShaObservedAt) &&
+      newestBySha.workflows.some((w) => w.runAttempt === 1 && w.createdAt > input.mainShaObservedAt!),
+  )
+  const tipShaSummary = normalizedMainSha
+    ? newestIsStrictlyNewerPush
+      ? newestBySha
+      : bySha.find((s) => s.sha === normalizedMainSha)
+    : newestBySha
+  let activeMainWait: GithubActiveMainWait | undefined
+  if (tipShaSummary && tipShaSummary.inProgressRuns > 0 && tipShaSummary.activeBlockingWorkflow) {
+    const aw = tipShaSummary.activeBlockingWorkflow
+    activeMainWait = {
+      sha: tipShaSummary.sha,
+      issues: tipShaSummary.issues,
+      totalWorkflows: tipShaSummary.runCount,
+      passedWorkflows: tipShaSummary.passedRuns,
+      inProgressWorkflows: tipShaSummary.inProgressRuns,
+      failedOrCancelledWorkflows: tipShaSummary.failedOrCancelledRuns,
+      elapsedMs: tipShaSummary.shaWallClockMs,
+      longestBlockingWorkflow: {
+        runId: aw.runId,
+        workflow: aw.workflow,
+        workflowPath: aw.workflowPath,
+        required: aw.required,
+        elapsedMs: aw.totalMs,
+        queueWaitMs: aw.queueWaitMs,
+        executionMs: aw.executionMs,
+        inProgressJobsCount: aw.inProgressJobsCount,
+        ...(aw.activeBlockingJob ? { longestBlockingJob: aw.activeBlockingJob } : {}),
+      },
+      parallelLocalVerificationAllowed: tipShaSummary.failedOrCancelledRuns === 0,
+    }
+  }
 
   const byWorkflow: Record<string, GithubPushWorkflowAggregate> = {}
   const rankedFindings: { score: number; text: string }[] = []
@@ -2108,6 +2234,21 @@ export function summarizeGithubPushCi(input: {
         `(max ${formatDuration(s.durationMs.max)}, n=${s.count}${s.inProgressCount ? `, ${s.inProgressCount} in-progress` : ''})`,
     })
   }
+  if (activeMainWait) {
+    const bw = activeMainWait.longestBlockingWorkflow
+    const bj = bw.longestBlockingJob
+    const activeStep = bj?.activeStep ?? bj?.slowestStep
+    const jobPart = bj
+      ? ` job "${bj.jobName}" ${formatDuration(bj.totalMs)} elapsed` +
+        (activeStep ? ` (${activeStep.inProgress ? 'active' : 'slowest'} step "${activeStep.name}" ${formatDuration(activeStep.durationMs)})` : '')
+      : ` ${formatDuration(bw.elapsedMs)} elapsed`
+    rankedFindings.push({
+      score: 1e12 + (bj?.totalMs ?? bw.elapsedMs),
+      text:
+        `main ${activeMainWait.sha.slice(0, 7)} waiting on ${activeMainWait.inProgressWorkflows}/${activeMainWait.totalWorkflows} ` +
+        `in-progress workflow(s) (${activeMainWait.passedWorkflows} passed): "${bw.workflow}"${jobPart}`,
+    })
+  }
   rankedFindings.sort((a, b) => b.score - a.score)
 
   return {
@@ -2134,9 +2275,302 @@ export function summarizeGithubPushCi(input: {
     },
     byWorkflow,
     bySha,
+    ...(activeMainWait ? { activeMainWait } : {}),
     topSlowJobs,
     topSlowSteps,
     bottlenecks: rankedFindings.slice(0, 5).map((f) => f.text),
+  }
+}
+
+export type ThroughputDiagnosisCause =
+  | 'main_push_ci_in_progress'
+  | 'main_ci_failed'
+  | 'eligible_pr_shortage'
+  | 'pr_supply_unobserved_or_stale'
+  | 'github_push_ci_unobservable'
+  | 'below_target_rate'
+  | 'on_track'
+
+export type ThroughputDiagnosis = {
+  primaryCauses: ThroughputDiagnosisCause[]
+  mainWait: {
+    blocking: boolean
+    state: 'in_progress' | 'failed' | 'passed' | 'unobservable'
+    sha?: string
+    passedWorkflows?: number
+    totalWorkflows?: number
+    inProgressWorkflows?: number
+    longestBlockingWorkflow?: string
+    longestBlockingJob?: string
+    longestBlockingJobElapsedMs?: number
+    longestBlockingStep?: string
+    longestBlockingStepElapsedMs?: number
+    parallelLocalVerificationAllowed: boolean
+    summary: string
+  }
+  prSupply: {
+    observable: boolean
+    stale: boolean
+    shortage: boolean | null
+    eligibleForTrain?: number
+    openTotal?: number
+    byBlocker?: {
+      draft: number
+      conflicting: number
+      checksFailed: number
+      checksPending: number
+      actionRequired: number
+      needsIndependentReviewOrApproval: number
+      excluded: number
+    }
+    summary: string
+  }
+  summary: string
+}
+
+// Separates active default-branch push CI waiting (with longest in-progress job/step elapsed)
+// from an actual shortage of eligible open PRs when diagnosing rolling 60m PR merge throughput.
+export function diagnoseThroughputBottleneck(input: {
+  rolling60m: {
+    githubMergedPulls: number
+    directLandedCandidates: number
+    target50PrsPerHour: { target: number; meetsTarget: boolean }
+  }
+  githubPushCi: GithubPushCiTelemetry
+  observedBoard?: {
+    context?: {
+      mainSha?: string
+      mainState?: string
+      observedAt?: number
+      pullSupply?: {
+        openTotal: number
+        excluded: number
+        draft: number
+        conflicting: number
+        checksFailed: number
+        checksPending: number
+        actionRequired: number
+        needsIndependentReviewOrApproval: number
+        eligibleForTrain: number
+        observedAt: number
+      }
+    }
+    stale: boolean
+  }
+  now?: number
+  staleAfterMs?: number
+}): ThroughputDiagnosis {
+  const now = input.now ?? Date.now()
+  const staleAfterMs = input.staleAfterMs ?? 10 * 60_000
+  const { githubPushCi, observedBoard, rolling60m } = input
+
+  let mainWait: ThroughputDiagnosis['mainWait']
+  if (githubPushCi.observable && githubPushCi.activeMainWait) {
+    const aw = githubPushCi.activeMainWait
+    const bw = aw.longestBlockingWorkflow
+    const bj = bw.longestBlockingJob
+    const step = bj?.activeStep ?? bj?.slowestStep
+    const state = aw.failedOrCancelledWorkflows > 0 ? 'failed' : 'in_progress'
+    const jobPart = bj
+      ? ` job "${bj.jobName}" ${formatDuration(bj.totalMs)} elapsed` +
+        (step ? ` (${step.inProgress ? 'active' : 'slowest'} step "${step.name}" ${formatDuration(step.durationMs)})` : '')
+      : ` ${formatDuration(bw.elapsedMs)} elapsed`
+    const failedPart = aw.failedOrCancelledWorkflows
+      ? `, ${aw.failedOrCancelledWorkflows} failed/cancelled`
+      : ''
+    mainWait = {
+      blocking: true,
+      state,
+      sha: aw.sha,
+      passedWorkflows: aw.passedWorkflows,
+      totalWorkflows: aw.totalWorkflows,
+      inProgressWorkflows: aw.inProgressWorkflows,
+      longestBlockingWorkflow: bw.workflow,
+      ...(bj ? { longestBlockingJob: bj.jobName, longestBlockingJobElapsedMs: bj.totalMs } : {}),
+      ...(step ? { longestBlockingStep: step.name, longestBlockingStepElapsedMs: step.durationMs } : {}),
+      parallelLocalVerificationAllowed: aw.parallelLocalVerificationAllowed,
+      summary:
+        `main ${aw.sha.slice(0, 7)} waiting on ${aw.inProgressWorkflows}/${aw.totalWorkflows} in-progress workflow(s) ` +
+        `(${aw.passedWorkflows} passed${failedPart}): "${bw.workflow}"${jobPart}` +
+        (aw.parallelLocalVerificationAllowed ? '; independent local verification may continue in parallel.' : '.'),
+    }
+  } else {
+    const freshBoard = Boolean(observedBoard && !observedBoard.stale && observedBoard.context?.mainSha)
+    const boardSha = freshBoard ? observedBoard!.context!.mainSha!.toLowerCase() : undefined
+    const boardObservedAt = freshBoard ? observedBoard!.context!.observedAt : undefined
+    const boardState = freshBoard ? observedBoard!.context!.mainState : undefined
+    const newestBySha = githubPushCi.observable ? githubPushCi.bySha[0] : undefined
+    const newestPushAfterBoard = Boolean(
+      newestBySha &&
+        boardSha &&
+        newestBySha.sha !== boardSha &&
+        typeof boardObservedAt === 'number' &&
+        Number.isFinite(boardObservedAt) &&
+        newestBySha.workflows.some((w) => w.runAttempt === 1 && w.createdAt > boardObservedAt),
+    )
+    const liveTipSha = githubPushCi.observable
+      ? boardSha
+        ? newestPushAfterBoard
+          ? newestBySha
+          : githubPushCi.bySha.find((s) => s.sha === boardSha)
+        : newestBySha
+      : undefined
+    const sameShaBoardFailing = Boolean(
+      freshBoard &&
+        boardState &&
+        ['failed', 'cancelled', 'action_required'].includes(boardState) &&
+        (!liveTipSha || liveTipSha.sha === boardSha),
+    )
+
+    if (liveTipSha && liveTipSha.failedOrCancelledRuns > 0) {
+      mainWait = {
+        blocking: true,
+        state: 'failed',
+        sha: liveTipSha.sha,
+        passedWorkflows: liveTipSha.passedRuns,
+        totalWorkflows: liveTipSha.runCount,
+        inProgressWorkflows: liveTipSha.inProgressRuns,
+        parallelLocalVerificationAllowed: false,
+        summary: `main ${liveTipSha.sha.slice(0, 7)} has ${liveTipSha.failedOrCancelledRuns}/${liveTipSha.runCount} failed/cancelled push workflow(s); normal merges are blocked pending repair.`,
+      }
+    } else if (liveTipSha && liveTipSha.inProgressRuns > 0) {
+      mainWait = {
+        blocking: true,
+        state: 'in_progress',
+        sha: liveTipSha.sha,
+        passedWorkflows: liveTipSha.passedRuns,
+        totalWorkflows: liveTipSha.runCount,
+        inProgressWorkflows: liveTipSha.inProgressRuns,
+        parallelLocalVerificationAllowed: true,
+        summary: `main ${liveTipSha.sha.slice(0, 7)} has ${liveTipSha.inProgressRuns}/${liveTipSha.runCount} in-progress push workflow(s) (${liveTipSha.passedRuns} passed); independent local verification may continue in parallel.`,
+      }
+    } else if (sameShaBoardFailing && boardSha && boardState) {
+      mainWait = {
+        blocking: true,
+        state: 'failed',
+        sha: boardSha,
+        parallelLocalVerificationAllowed: false,
+        summary: `main ${boardSha.slice(0, 7)} CI is ${boardState}; normal merges are blocked pending repair.`,
+      }
+    } else if (
+      liveTipSha &&
+      liveTipSha.passedRuns > 0 &&
+      (!freshBoard ||
+        boardState === 'passed' ||
+        newestPushAfterBoard ||
+        (typeof boardObservedAt === 'number' && liveTipSha.lastEndedAt > boardObservedAt))
+    ) {
+      mainWait = {
+        blocking: false,
+        state: 'passed',
+        sha: liveTipSha.sha,
+        passedWorkflows: liveTipSha.passedRuns,
+        totalWorkflows: liveTipSha.runCount,
+        inProgressWorkflows: 0,
+        parallelLocalVerificationAllowed: true,
+        summary: `main ${liveTipSha.sha.slice(0, 7)} push workflows completed (${liveTipSha.passedRuns}/${liveTipSha.runCount} passed; not blocking merges).`,
+      }
+    } else if (freshBoard && boardSha && boardState) {
+      if (boardState === 'pending') {
+        mainWait = {
+          blocking: true,
+          state: 'in_progress',
+          sha: boardSha,
+          parallelLocalVerificationAllowed: true,
+          summary: `main ${boardSha.slice(0, 7)} CI is pending; independent local verification may continue in parallel.`,
+        }
+      } else if (boardState === 'passed') {
+        mainWait = {
+          blocking: false,
+          state: 'passed',
+          sha: boardSha,
+          parallelLocalVerificationAllowed: true,
+          summary: `main ${boardSha.slice(0, 7)} CI passed (not blocking merges).`,
+        }
+      } else {
+        mainWait = {
+          blocking: false,
+          state: 'unobservable',
+          sha: boardSha,
+          parallelLocalVerificationAllowed: false,
+          summary: `main ${boardSha.slice(0, 7)} CI state is unknown.`,
+        }
+      }
+    } else {
+      mainWait = {
+        blocking: false,
+        state: 'unobservable',
+        parallelLocalVerificationAllowed: false,
+        summary: `Default-branch push CI is unobservable (${githubPushCi.reason ?? 'no_runs'}).`,
+      }
+    }
+  }
+
+  const ps = observedBoard?.context?.pullSupply
+  const psValid = Boolean(
+    ps &&
+      typeof ps.observedAt === 'number' &&
+      Number.isFinite(ps.observedAt) &&
+      ps.observedAt <= now + 60_000 &&
+      now - ps.observedAt <= staleAfterMs,
+  )
+  let prSupply: ThroughputDiagnosis['prSupply']
+  if (ps && psValid) {
+    const shortage = ps.eligibleForTrain === 0
+    const blockerParts = [
+      ps.draft ? `${ps.draft} draft` : '',
+      ps.conflicting ? `${ps.conflicting} conflicting` : '',
+      ps.actionRequired ? `${ps.actionRequired} action_required` : '',
+      ps.checksFailed ? `${ps.checksFailed} checks_failed` : '',
+      ps.checksPending ? `${ps.checksPending} checks_pending` : '',
+      ps.needsIndependentReviewOrApproval
+        ? `${ps.needsIndependentReviewOrApproval} awaiting_independent_review_or_approval`
+        : '',
+      ps.excluded ? `${ps.excluded} excluded` : '',
+    ].filter(Boolean)
+    prSupply = {
+      observable: true,
+      stale: false,
+      shortage,
+      eligibleForTrain: ps.eligibleForTrain,
+      openTotal: ps.openTotal,
+      byBlocker: {
+        draft: ps.draft,
+        conflicting: ps.conflicting,
+        checksFailed: ps.checksFailed,
+        checksPending: ps.checksPending,
+        actionRequired: ps.actionRequired,
+        needsIndependentReviewOrApproval: ps.needsIndependentReviewOrApproval,
+        excluded: ps.excluded,
+      },
+      summary: shortage
+        ? `0 eligible PR(s) ready out of ${ps.openTotal} open on default branch${blockerParts.length ? ` (${blockerParts.join(', ')})` : ''}.`
+        : `${ps.eligibleForTrain} eligible PR(s) ready out of ${ps.openTotal} open on default branch${blockerParts.length ? ` (${blockerParts.join(', ')})` : ''}.`,
+    }
+  } else {
+    prSupply = {
+      observable: Boolean(ps),
+      stale: true,
+      shortage: null,
+      summary: 'Open PR supply is unobserved or stale; refresh the board to verify eligible PR count.',
+    }
+  }
+
+  const primaryCauses: ThroughputDiagnosisCause[] = []
+  if (mainWait.state === 'failed') primaryCauses.push('main_ci_failed')
+  else if (mainWait.state === 'in_progress') primaryCauses.push('main_push_ci_in_progress')
+  if (prSupply.shortage === true) primaryCauses.push('eligible_pr_shortage')
+  else if (prSupply.shortage === null) primaryCauses.push('pr_supply_unobserved_or_stale')
+  if (!githubPushCi.observable) primaryCauses.push('github_push_ci_unobservable')
+  if (!primaryCauses.length) {
+    primaryCauses.push(rolling60m.target50PrsPerHour.meetsTarget ? 'on_track' : 'below_target_rate')
+  }
+
+  return {
+    primaryCauses,
+    mainWait,
+    prSupply,
+    summary: `${mainWait.summary} ${prSupply.summary}`,
   }
 }
 
@@ -2221,6 +2655,8 @@ export async function collectGithubPushCiTelemetry(input: {
   root: string
   repo: string
   branch?: string
+  mainSha?: string
+  mainShaObservedAt?: number
   windowHours?: number
   now?: number
   db?: DatabaseSync | null
@@ -2294,13 +2730,23 @@ export async function collectGithubPushCiTelemetry(input: {
       .map((w) => normalizeWorkflowPathKey(w)?.toLowerCase())
       .filter((w): w is string => Boolean(w)),
   )
-  // Prioritize job inspection for: (1) in-progress runs, (2) required workflows, (3) longest total duration.
+  const mainShaLc =
+    typeof input.mainSha === 'string' && /^[a-f0-9]{40}$/i.test(input.mainSha.trim())
+      ? input.mainSha.trim().toLowerCase()
+      : undefined
+  // Prioritize job inspection for: (1) current mainSha in-progress runs, (2) other in-progress runs,
+  // (3) required workflows, (4) longest total duration.
   const rankedForJobs = [...selectedRuns]
     .filter((r) => Number.isSafeInteger(r.id) && r.id > 0)
     .sort((a, b) => {
       const aProg = (a.status ?? '').toLowerCase() !== 'completed' ? 1 : 0
       const bProg = (b.status ?? '').toLowerCase() !== 'completed' ? 1 : 0
       if (aProg !== bProg) return bProg - aProg
+      if (aProg && mainShaLc) {
+        const aTip = (a.head_sha ?? '').trim().toLowerCase() === mainShaLc ? 1 : 0
+        const bTip = (b.head_sha ?? '').trim().toLowerCase() === mainShaLc ? 1 : 0
+        if (aTip !== bTip) return bTip - aTip
+      }
       const aPath = normalizeWorkflowPathKey(a.path)?.toLowerCase() ?? ''
       const bPath = normalizeWorkflowPathKey(b.path)?.toLowerCase() ?? ''
       const aName = sanitizeTelemetryName(a.name, '', 120).toLowerCase()
@@ -2342,6 +2788,8 @@ export async function collectGithubPushCiTelemetry(input: {
     branch,
     windowHours,
     now,
+    mainSha: input.mainSha,
+    mainShaObservedAt: input.mainShaObservedAt,
     runs: selectedRuns,
     jobsByRunId,
     requiredWorkflows: input.requiredWorkflows,

@@ -451,6 +451,19 @@ export type ObservedPredecessorFailure = {
   detectedAt: number
 }
 
+export type ObservedPullSupply = {
+  openTotal: number
+  excluded: number
+  draft: number
+  conflicting: number
+  checksFailed: number
+  checksPending: number
+  actionRequired: number
+  needsIndependentReviewOrApproval: number
+  eligibleForTrain: number
+  observedAt: number
+}
+
 export type ObservedBoardContext = {
   repo: string
   branch: string
@@ -463,6 +476,7 @@ export type ObservedBoardContext = {
   directRepairAfterSha?: string
   directRepairAfterShaLineage?: RepairAfterShaLineage
   predecessorFailure?: ObservedPredecessorFailure
+  pullSupply?: ObservedPullSupply
 }
 
 const safeBranchRe = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]{0,127}$/
@@ -497,6 +511,52 @@ function sanitizeObservedPredecessorFailure(
   return { sha, state, failingChecks, suspectIssues, affectedDescendants, detectedAt }
 }
 
+function sanitizeObservedPullSupply(
+  raw: Partial<ObservedPullSupply> | null | undefined,
+): ObservedPullSupply | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const nn = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 100_000 ? v : null)
+  const openTotal = nn(raw.openTotal)
+  const excluded = nn(raw.excluded)
+  const draft = nn(raw.draft)
+  const conflicting = nn(raw.conflicting)
+  const checksFailed = nn(raw.checksFailed)
+  const checksPending = nn(raw.checksPending)
+  const actionRequired = nn(raw.actionRequired)
+  const needsIndependentReviewOrApproval = nn(raw.needsIndependentReviewOrApproval)
+  const eligibleForTrain = nn(raw.eligibleForTrain)
+  const observedAt =
+    typeof raw.observedAt === 'number' && Number.isFinite(raw.observedAt) && raw.observedAt > 0
+      ? raw.observedAt
+      : null
+  if (
+    openTotal === null ||
+    excluded === null ||
+    draft === null ||
+    conflicting === null ||
+    checksFailed === null ||
+    checksPending === null ||
+    actionRequired === null ||
+    needsIndependentReviewOrApproval === null ||
+    eligibleForTrain === null ||
+    observedAt === null
+  ) {
+    return undefined
+  }
+  return {
+    openTotal,
+    excluded,
+    draft,
+    conflicting,
+    checksFailed,
+    checksPending,
+    actionRequired,
+    needsIndependentReviewOrApproval,
+    eligibleForTrain,
+    observedAt,
+  }
+}
+
 function ensureObservedBoardTable(db: DatabaseSync) {
   db.exec(`CREATE TABLE IF NOT EXISTS observed_board_context (
     repo TEXT PRIMARY KEY,
@@ -517,6 +577,7 @@ export function recordObservedBoardContext(
     directRepairAfterSha?: string
     directRepairAfterShaLineage?: RepairAfterShaLineage
     predecessorFailure?: ObservedPredecessorFailure | null
+    pullSupply?: ObservedPullSupply | null
     now?: number
   },
 ): ObservedBoardContext | null {
@@ -613,6 +674,12 @@ export function recordObservedBoardContext(
       : undefined
     const lastPassedMainSha = mainState === 'passed' ? mainSha : priorPassedSha
     const lastPassedMainAt = mainState === 'passed' ? now : priorPassedAt
+    const pullSupply =
+      input.pullSupply !== undefined
+        ? sanitizeObservedPullSupply(input.pullSupply)
+        : priorSameBranch
+          ? sanitizeObservedPullSupply(prior.context?.pullSupply)
+          : undefined
     context = {
       repo,
       branch,
@@ -626,6 +693,7 @@ export function recordObservedBoardContext(
         ? { directRepairAfterSha, directRepairAfterShaLineage }
         : {}),
       ...(predecessorFailure ? { predecessorFailure } : {}),
+      ...(pullSupply ? { pullSupply } : {}),
     }
     db.prepare(
       `INSERT INTO observed_board_context (repo, payload, updated_at)
@@ -813,6 +881,7 @@ export function readObservedBoardContext(
         ? (parsed.directRepairAfterShaLineage as RepairAfterShaLineage)
         : undefined
     const predecessorFailure = sanitizeObservedPredecessorFailure(parsed.predecessorFailure)
+    const pullSupply = sanitizeObservedPullSupply(parsed.pullSupply)
     const lastPassedMainSha =
       typeof parsed.lastPassedMainSha === 'string' && safeShaRe.test(parsed.lastPassedMainSha.trim())
         ? parsed.lastPassedMainSha.trim().toLowerCase()
@@ -839,6 +908,7 @@ export function readObservedBoardContext(
           ? { directRepairAfterSha, directRepairAfterShaLineage }
           : {}),
         ...(predecessorFailure && parsed.mainState !== 'passed' ? { predecessorFailure } : {}),
+        ...(pullSupply ? { pullSupply } : {}),
       },
       stale: isObservedTimestampStale(parsed.observedAt, now, staleAfterMs),
       ageMs,

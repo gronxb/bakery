@@ -414,14 +414,23 @@ if (args.action === 'worker') {
       const { candidates } = await import('../candidates.ts')
       console.log(JSON.stringify(candidates(db, repoSlug).operatorWithdraw(args.candidate), null, 2))
     } else if (args.action === 'fleet_metrics') {
-      const { collectGithubPushCiTelemetry, summarizeTelemetry, unavailableGithubPushCi } = await import('../telemetry.ts')
+      const {
+        collectGithubPushCiTelemetry,
+        diagnoseThroughputBottleneck,
+        summarizeTelemetry,
+        unavailableGithubPushCi,
+      } = await import('../telemetry.ts')
+      const { readObservedBoardContext } = await import('../fleet.ts')
       const { runtimeStatus } = await import('../runtime.ts')
       const { repoPolicy } = await import('../repoPolicy.ts')
       const policy = repoPolicy(repoSlug)
+      const now = Date.now()
+      const observedBoard = readObservedBoardContext(db, repoSlug, { now })
       const localSummary = summarizeTelemetry(db, repoSlug, {
         sinceHours: args.hours,
         limit: args.limit,
         gates: policy.gates,
+        now,
       })
       let githubPushCi =
         process.env.BAKERY_OFFLINE === '1'
@@ -440,7 +449,10 @@ if (args.action === 'worker') {
               root,
               repo: repoSlug,
               branch: policy.branch,
+              mainSha: observedBoard.stale ? undefined : observedBoard.context?.mainSha,
+              mainShaObservedAt: observedBoard.stale ? undefined : observedBoard.context?.observedAt,
               windowHours: args.hours,
+              now,
               db,
               requiredWorkflows: policy.requiredMainWorkflows,
             })
@@ -451,11 +463,18 @@ if (args.action === 'worker') {
           closeAuthFn?.()
         }
       }
+      const throughputDiagnosis = diagnoseThroughputBottleneck({
+        rolling60m: localSummary.rolling60m,
+        githubPushCi,
+        observedBoard,
+        now,
+      })
       console.log(
         JSON.stringify(
           {
             ...localSummary,
             githubPushCi,
+            throughputDiagnosis,
             runtime: runtimeStatus(),
           },
           null,

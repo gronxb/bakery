@@ -1373,12 +1373,21 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
   }
   if (action === 'metrics') {
     if (!configured) throw Error('Connect to the designated coordinator.')
-    const { collectGithubPushCiTelemetry, summarizeTelemetry, unavailableGithubPushCi } = await import('./telemetry.ts')
+    const {
+      collectGithubPushCiTelemetry,
+      diagnoseThroughputBottleneck,
+      summarizeTelemetry,
+      unavailableGithubPushCi,
+    } = await import('./telemetry.ts')
+    const { readObservedBoardContext } = await import('./fleet.ts')
     const sinceHours = args.hours ?? 24
+    const now = Date.now()
+    const observedBoard = readObservedBoardContext(db, repo, { now })
     const localSummary = summarizeTelemetry(db, repo, {
       sinceHours,
       limit: args.limit ?? 20,
       gates: policy.gates,
+      now,
     })
     const githubPushCi =
       process.env.BAKERY_OFFLINE === '1'
@@ -1389,14 +1398,24 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               root,
               repo,
               branch: policy.branch,
+              mainSha: observedBoard.stale ? undefined : observedBoard.context?.mainSha,
+              mainShaObservedAt: observedBoard.stale ? undefined : observedBoard.context?.observedAt,
               windowHours: sinceHours,
+              now,
               db,
               requiredWorkflows: policy.requiredMainWorkflows,
             })
           : unavailableGithubPushCi(sinceHours, 'unauthenticated', policy.branch)
+    const throughputDiagnosis = diagnoseThroughputBottleneck({
+      rolling60m: localSummary.rolling60m,
+      githubPushCi,
+      observedBoard,
+      now,
+    })
     return {
       ...localSummary,
       githubPushCi,
+      throughputDiagnosis,
       runtime: runtimeStatus(),
     }
   }
@@ -1805,18 +1824,56 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           : undefined
     if (local && !snapshot.delivery.truncated && snapshot.delivery.main.sha) {
       try {
-        recordObservedBoardContext(db, repo, {
-          branch: snapshot.delivery.branch,
-          mainSha: snapshot.delivery.main.sha,
-          mainState: snapshot.delivery.main.incomplete ? 'unknown' : snapshot.delivery.main.state,
-          repairPulls: liveRepairPulls,
-          ...(boardEffectivePolicy.directRepairAfterSha && boardRepairLineage
-            ? {
-                directRepairAfterSha: boardEffectivePolicy.directRepairAfterSha,
-                directRepairAfterShaLineage: boardRepairLineage,
-              }
-            : {}),
-        })
+        const mainStateValue = snapshot.delivery.main.incomplete ? 'unknown' : snapshot.delivery.main.state
+        if (linksOnly) {
+          recordObservedBoardContext(db, repo, {
+            branch: snapshot.delivery.branch,
+            mainSha: snapshot.delivery.main.sha,
+            mainState: mainStateValue,
+            preserveRepairPullsOnSameSha: true,
+            ...(boardEffectivePolicy.directRepairAfterSha && boardRepairLineage
+              ? {
+                  directRepairAfterSha: boardEffectivePolicy.directRepairAfterSha,
+                  directRepairAfterShaLineage: boardRepairLineage,
+                }
+              : {}),
+          })
+        } else {
+          const { classifyObservedPullSupply } = await import('./train.ts')
+          const defaultBranchPulls = snapshot.delivery.pulls.filter((p) => p.target === snapshot.delivery.branch)
+          const subagentAuth =
+            boardEffectivePolicy.trainPolicy && boardEffectivePolicy.trainApprovalMode === 'independent_subagent'
+              ? evaluateBakeryPullAuthority(
+                  db,
+                  repo,
+                  defaultBranchPulls,
+                  boardEffectivePolicy,
+                  readEnrolledSlotsReadOnly(db, repo, fleetCfgForBoard),
+                )
+              : undefined
+          const supplyCounts = classifyObservedPullSupply(snapshot.delivery.pulls, {
+            branch: snapshot.delivery.branch,
+            mainSha: snapshot.delivery.main.sha,
+            mainState: mainStateValue,
+            policy: boardEffectivePolicy,
+            approvals: subagentAuth?.approvals,
+            repairAudits: subagentAuth?.repairAudits,
+            now: Date.now(),
+          })
+          recordObservedBoardContext(db, repo, {
+            branch: snapshot.delivery.branch,
+            mainSha: snapshot.delivery.main.sha,
+            mainState: mainStateValue,
+            repairPulls: liveRepairPulls,
+            pullSupply: supplyCounts,
+            ...(boardEffectivePolicy.directRepairAfterSha && boardRepairLineage
+              ? {
+                  directRepairAfterSha: boardEffectivePolicy.directRepairAfterSha,
+                  directRepairAfterShaLineage: boardRepairLineage,
+                }
+              : {}),
+          })
+        }
       } catch {
         // Best-effort advisory context persistence.
       }
