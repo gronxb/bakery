@@ -920,3 +920,633 @@ test('diagnoseCheckRefs and reapOrphanCheckRefs prune only proven terminal check
   assert.deepEqual(cleanup.retainedForActiveChecks, [supersededActiveReceiptHead])
   assert.deepEqual(cleanup.unknownRefs, [unknownHead])
 })
+
+test('retroactive consumerVerificationRules on descendant re-verification: preserves historical receipts & failed SHA, blocks unverified/unauthorized/wrong-SHA attempts, and verifies via authorized exact-SHA descendant consumer attestation (2-slot and 1-slot)', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { candidates } = await import('../candidates.ts')
+  const { reservations } = await import('../queue.ts')
+  const { dashboard } = await import('../coordinator.ts')
+  const { workerActions } = await import('../worker.ts')
+  const { row } = await import('../src/mobileData.ts')
+  const { createHash } = await import('node:crypto')
+
+  const repo = 'acme/widget'
+  const baseSha = '1000000000000000000000000000000000000000'
+  const landedSha = 'b35829b600000000000000000000000000000001'
+  const batchHead = 'b35829b600000000000000000000000000000002'
+  const otherDescendantSha = '7111111100000000000000000000000000000001'
+  const recoverySha = '827be53800000000000000000000000000000001'
+  const gates = ['review', 'linux', 'macos', 'windows'] as const
+  const sixConsumers = ['starter-a', 'starter-b', 'starter-c', 'starter-d', 'starter-e', 'starter-f']
+  const consumerRules = [
+    {
+      name: 'compiler-consumer-matrix',
+      whenPathMatches: '^packages/compiler/',
+      requiredConsumers: sixConsumers,
+      requiredTests: ['packages/compiler/test/consumer-matrix.test.ts'],
+      gates: ['macos'],
+      hint: 'Verify all 6 downstream starter consumers on macOS.',
+    },
+  ]
+
+  // Helper to set up a DB with a landed batch that passed all 4 base gates BEFORE consumerRules existed.
+  const setupRetroactiveCase = (opts?: { omitMacosBaseGate?: boolean }) => {
+    const db = new DatabaseSync(':memory:')
+    t.after(() => db.close())
+    const legacyQueue = candidates(db, repo, { gates: [...gates], consumerRules: [] })
+    const jobs = reservations(db, repo)
+    const ticket = row({
+      number: 1647,
+      title: 'Compiler update',
+      state: 'open',
+      status: { name: 'Todo' },
+      updated_at: 'r1',
+      repository_url: `https://api.github.com/repos/${repo}`,
+      labels: [{ name: 'bakery:ready' }],
+      assignees: [],
+      sub_issues_summary: { total: 0 },
+      body: '```bakery\n{"paths":["packages/compiler/src/emit.ts"],"devices":[],"dependsOn":[]}\n```',
+    })
+    const cl = jobs.claim([ticket], 1647, 'mini-1@author-1', '11111111-1111-4111-8111-111111111101', 'r1', ticket.scope)
+    const candId = legacyQueue.submit(cl, landedSha, baseSha, {
+      core: false,
+      files: ['packages/compiler/src/emit.ts'],
+    })
+    const batch = legacyQueue.stageBatch({
+      candidateIds: [candId],
+      parent: baseSha,
+      head: batchHead,
+      commits: { [candId]: landedSha },
+      core: false,
+    })
+    const gateVerifiers: readonly (readonly [string, string, number])[] = [
+      ['review', 'air-2@rev-1', 7],
+      ['linux', 'lin-1@lin-1', 222],
+      ...(opts?.omitMacosBaseGate ? [] : ([['macos', 'air-1@mac-1', 240]] as const)),
+      ['windows', 'win-1@win-1', 222],
+    ]
+    for (const [gate, verifier, count] of gateVerifiers) {
+      const chk = legacyQueue.take(verifier, `req-${gate}`, [gate])!
+      legacyQueue.report(chk.agent, chk.fence, chk.head, 'pass', count, `${gate} passed pre-landing`)
+    }
+    // Mark batch landed + candidate complete directly (matching landing.ts finalization).
+    const landedAt = Date.now() - 60_000
+    db.prepare('UPDATE candidate_batches SET payload=? WHERE repo=? AND id=?').run(
+      JSON.stringify({ ...batch, state: 'landed', landedAt }),
+      repo,
+      batch.id,
+    )
+    const candRow = legacyQueue.list().find((c) => c.id === candId)!
+    db.prepare('UPDATE candidates SET payload=? WHERE repo=? AND id=?').run(
+      JSON.stringify({ ...candRow, state: 'complete', landedSha, landedAt }),
+      repo,
+      candId,
+    )
+    legacyQueue.recordOriginalShaFailure(candId, landedSha, 'failed', ['Scaffold smoke'])
+    // Now reopen candidates with the NEW retroactive consumerVerificationRules enabled!
+    const currentQueue = candidates(db, repo, { gates: [...gates], consumerRules })
+    const issue = {
+      number: 1647,
+      title: 'Compiler update',
+      body: '```bakery\n{"paths":["packages/compiler/src/emit.ts"],"devices":[],"dependsOn":[]}\n```',
+      state: 'closed',
+      state_reason: 'completed',
+      closed_at: new Date(landedAt + 5_000).toISOString(),
+      repository_url: `https://api.github.com/repos/${repo}`,
+      labels: [{ name: 'keep' }, { name: 'bakery:ready' }],
+      assignees: [],
+    }
+    const issueDigest = createHash('sha256')
+      .update(JSON.stringify([issue.title, issue.body, issue.closed_at]))
+      .digest('hex')
+    const io = {
+      async get(path: string) {
+        if (path.endsWith('/issues/1647')) return issue
+        if (path.includes('/branches/main')) return { commit: { sha: recoverySha } }
+        if (path.includes(`/compare/${landedSha}...${batchHead}`))
+          return { status: 'ahead', merge_base_commit: { sha: landedSha } }
+        if (path.includes(`/compare/${batchHead}...${recoverySha}`))
+          return { status: 'ahead', merge_base_commit: { sha: batchHead } }
+        if (path.includes(`/compare/${batchHead}...${otherDescendantSha}`))
+          return { status: 'ahead', merge_base_commit: { sha: batchHead } }
+        if (path.includes(`/compare/${recoverySha}...${recoverySha}`))
+          return { status: 'identical', merge_base_commit: { sha: recoverySha } }
+        if (path.includes('/actions/runs?'))
+          return {
+            total_count: 1,
+            workflow_runs: [
+              {
+                id: 901,
+                path: '.github/workflows/ci.yml',
+                event: 'push',
+                head_branch: 'main',
+                head_sha: recoverySha,
+                status: 'completed',
+                conclusion: 'success',
+              },
+            ],
+          }
+        if (path.includes('/actions/runs/901/jobs')) return { total_count: 7, jobs: [{ id: 1 }] }
+        if (path.includes('/check-runs?'))
+          return { total_count: 1, check_runs: [{ id: 1, name: 'ci', conclusion: 'success', html_url: 'https://ci/ok' }] }
+        if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+        throw Error('Unexpected GET ' + path)
+      },
+      async guard() {},
+      async add(_path: string, name: string) {
+        issue.labels.push({ name })
+      },
+      async remove(_path: string, name: string) {
+        issue.labels = issue.labels.filter((l) => l.name !== name)
+      },
+    }
+    return { db, queue: currentQueue, candId, issue, issueDigest, io }
+  }
+
+  // Validate workerActions schema accepts both legacy (without gate/verifiedConsumers) and new descendant consumer fields.
+  const parsedLegacyWorkerCall = workerActions.candidate_acceptance.parse({
+    number: 1647,
+    landed: landedSha,
+    head: recoverySha,
+    issueDigest: 'a'.repeat(64),
+    reverifyOnDescendant: true,
+    count: 245,
+    evidence: 'independent windows suite 245/245',
+    stopped: true,
+  })
+  assert.equal(parsedLegacyWorkerCall.gate, undefined)
+  assert.equal(parsedLegacyWorkerCall.verifiedConsumers, undefined)
+
+  const parsedWorkerCall = workerActions.candidate_acceptance.parse({
+    number: 1647,
+    landed: landedSha,
+    head: recoverySha,
+    issueDigest: 'a'.repeat(64),
+    reverifyOnDescendant: true,
+    gate: 'macos',
+    verifiedConsumers: sixConsumers,
+    count: 6,
+    evidence: 'packages/compiler/test/consumer-matrix.test.ts passed 6/6',
+    stopped: true,
+  })
+  assert.equal(parsedWorkerCall.gate, 'macos')
+  assert.deepEqual(parsedWorkerCall.verifiedConsumers, sixConsumers)
+
+  // === Flow 1: Two-slot flow (Windows general acceptance + authorized macOS descendant consumer attestation) ===
+  const f1 = setupRetroactiveCase()
+  const historicalReceiptsSnapshot = JSON.stringify(f1.queue.receipts())
+  const verifyOpts = { repo, branch: 'main', requiredMainWorkflows: ['.github/workflows/ci.yml'], requiredMainChecks: [] }
+
+  // 1a. Non-descendant acceptance rejects gate / verifiedConsumers.
+  await assert.rejects(
+    acceptDirect(
+      f1.queue,
+      {
+        number: 1647,
+        landed: landedSha,
+        head: batchHead,
+        count: 6,
+        evidence: 'packages/compiler/test/consumer-matrix.test.ts',
+        issueDigest: f1.issueDigest,
+        gate: 'macos',
+        verifiedConsumers: sixConsumers,
+      },
+      'air-1@mac-2',
+      f1.io.get,
+      { repo, allowedGates: ['macos', 'review'] },
+    ),
+    /require reverifyOnDescendant=true/i,
+  )
+
+  // 1b. Independent Windows verifier records general descendant acceptance on recoverySha (NO 409!)
+  //     and receives explicit pendingDescendantConsumerVerifications for macos!
+  const winAcc = await acceptDirect(
+    f1.queue,
+    {
+      number: 1647,
+      landed: landedSha,
+      head: recoverySha,
+      reverifyOnDescendant: true,
+      count: 245,
+      evidence: 'independent windows suite 245/245 on 827be538',
+      issueDigest: f1.issueDigest,
+    },
+    'win-sgkang-1@u1',
+    f1.io.get,
+    { repo, allowedGates: ['windows', 'review'] },
+  )
+  assert.equal(winAcc.accepted, true)
+  assert.equal(winAcc.separateDescendantProof, true)
+  assert.equal(winAcc.pendingDescendantConsumerVerifications?.length, 1)
+  assert.equal(winAcc.pendingDescendantConsumerVerifications?.[0].gate, 'macos')
+  assert.deepEqual(winAcc.pendingDescendantConsumerVerifications?.[0].missingConsumers, sixConsumers)
+
+  // 1c. Dashboard surfaces missingDescendantConsumerVerifications & actionable guidance while holding #1664.
+  const closedOriginalRow = row({ ...f1.issue, status: { name: 'Done' } })
+  const depRow = row({
+    number: 1664,
+    title: 'Dependent issue',
+    state: 'open',
+    status: { name: 'Todo' },
+    repository_url: `https://api.github.com/repos/${repo}`,
+    labels: [{ name: 'bakery:ready' }],
+    assignees: [],
+    sub_issues_summary: { total: 0 },
+    body: '```bakery\n{"paths":["packages/compiler/src/other.ts"],"devices":[],"dependsOn":[1647]}\n```',
+  })
+  const boardBeforeConsumer = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: recoverySha, state: 'passed', count: 7, problems: [] }, truncated: false, pulls: [] } as never,
+    [closedOriginalRow, depRow] as never,
+    [],
+    4,
+    [],
+    null,
+    [],
+    { ...f1.queue.status(), slots: [], metrics: f1.queue.metrics() } as never,
+  )
+  const pmEntry = boardBeforeConsumer.recovery.postMergeReverification?.[0]
+  assert.equal(pmEntry?.status, 'independent_reverification_required')
+  assert.equal(pmEntry?.missingDescendantConsumerVerifications?.[0]?.gate, 'macos')
+  assert.match(pmEntry?.guidance ?? '', /candidate_acceptance\(reverifyOnDescendant=true, gate=/)
+  assert.equal(boardBeforeConsumer.ready.length, 0)
+  assert.equal(boardBeforeConsumer.held[0]?.number, 1664)
+
+  // 1d. verifyDirect FAILS CLOSED before authorized macOS consumer verification is recorded!
+  await assert.rejects(
+    verifyDirect(f1.queue, { number: 1647, landed: landedSha, head: recoverySha, reverifyOnDescendant: true }, f1.io, verifyOpts),
+    /Missing required consumer verification\(s\) on descendant SHA 827be53: macos/i,
+  )
+
+  // 1e. Guard rejections on descendant consumer attestation:
+  //     - Unauthorized wrong-gate slot (windows trying macos)
+  await assert.rejects(
+    acceptDirect(
+      f1.queue,
+      {
+        number: 1647,
+        landed: landedSha,
+        head: recoverySha,
+        reverifyOnDescendant: true,
+        gate: 'macos',
+        verifiedConsumers: sixConsumers,
+        count: 6,
+        evidence: 'packages/compiler/test/consumer-matrix.test.ts 6/6',
+        issueDigest: f1.issueDigest,
+      },
+      'win-sgkang-1@u1',
+      f1.io.get,
+      { repo, allowedGates: ['windows', 'review'] },
+    ),
+    /not authorized for gate "macos"/i,
+  )
+  //     - Author slot (same slot label mini-1 with rotated UUID) trying macos
+  await assert.rejects(
+    acceptDirect(
+      f1.queue,
+      {
+        number: 1647,
+        landed: landedSha,
+        head: recoverySha,
+        reverifyOnDescendant: true,
+        gate: 'macos',
+        verifiedConsumers: sixConsumers,
+        count: 6,
+        evidence: 'packages/compiler/test/consumer-matrix.test.ts 6/6',
+        issueDigest: f1.issueDigest,
+      },
+      'mini-1@rotated-uuid',
+      f1.io.get,
+      { repo, allowedGates: ['macos', 'review'] },
+    ),
+    /Independent non-author verifier required/i,
+  )
+  //     - Partial consumers (only 5/6)
+  await assert.rejects(
+    acceptDirect(
+      f1.queue,
+      {
+        number: 1647,
+        landed: landedSha,
+        head: recoverySha,
+        reverifyOnDescendant: true,
+        gate: 'macos',
+        verifiedConsumers: sixConsumers.slice(0, 5),
+        count: 5,
+        evidence: 'packages/compiler/test/consumer-matrix.test.ts 5/6',
+        issueDigest: f1.issueDigest,
+      },
+      'air-1@u2',
+      f1.io.get,
+      { repo, allowedGates: ['macos', 'review'] },
+    ),
+    /starter-f/i,
+  )
+  //     - Missing requiredTests citation in evidence
+  await assert.rejects(
+    acceptDirect(
+      f1.queue,
+      {
+        number: 1647,
+        landed: landedSha,
+        head: recoverySha,
+        reverifyOnDescendant: true,
+        gate: 'macos',
+        verifiedConsumers: sixConsumers,
+        count: 6,
+        evidence: 'all 6 starters passed (no test file cited)',
+        issueDigest: f1.issueDigest,
+      },
+      'air-1@u2',
+      f1.io.get,
+      { repo, allowedGates: ['macos', 'review'] },
+    ),
+    /Missing required consumer test evidence.*consumer-matrix\.test\.ts/i,
+  )
+
+  // 1f. Attesting on a DIFFERENT descendant SHA (otherDescendantSha) MUST NOT satisfy verifyDirect on recoverySha!
+  await acceptDirect(
+    f1.queue,
+    {
+      number: 1647,
+      landed: landedSha,
+      head: otherDescendantSha,
+      reverifyOnDescendant: true,
+      gate: 'macos',
+      verifiedConsumers: sixConsumers,
+      count: 6,
+      evidence: 'packages/compiler/test/consumer-matrix.test.ts passed 6/6 on other descendant',
+      issueDigest: f1.issueDigest,
+    },
+    'air-1@u2',
+    f1.io.get,
+    { repo, allowedGates: ['macos', 'review'] },
+  )
+  await assert.rejects(
+    verifyDirect(f1.queue, { number: 1647, landed: landedSha, head: recoverySha, reverifyOnDescendant: true }, f1.io, verifyOpts),
+    /Missing required consumer verification\(s\) on descendant SHA 827be53: macos/i,
+  )
+
+  // 1g. Authorized independent macOS slot attests all 6 consumers + requiredTests on EXACT recoverySha!
+  const macAttest = await acceptDirect(
+    f1.queue,
+    {
+      number: 1647,
+      landed: landedSha,
+      head: recoverySha,
+      reverifyOnDescendant: true,
+      gate: 'macos',
+      verifiedConsumers: sixConsumers,
+      count: 6,
+      evidence: 'packages/compiler/test/consumer-matrix.test.ts passed 6/6 on 827be538',
+      issueDigest: f1.issueDigest,
+    },
+    'air-1@u2',
+    f1.io.get,
+    { repo, allowedGates: ['macos', 'review'] },
+  )
+  assert.equal(macAttest.consumerVerificationRecorded, true)
+  assert.equal(macAttest.gate, 'macos')
+  assert.equal(macAttest.pendingDescendantConsumerVerifications, undefined)
+  // Idempotent retry succeeds; conflicting update without revalidate rejects.
+  const macRetry = await acceptDirect(
+    f1.queue,
+    {
+      number: 1647,
+      landed: landedSha,
+      head: recoverySha,
+      reverifyOnDescendant: true,
+      gate: 'macos',
+      verifiedConsumers: [...sixConsumers].reverse(),
+      count: 6,
+      evidence: 'packages/compiler/test/consumer-matrix.test.ts passed 6/6 on 827be538',
+      issueDigest: f1.issueDigest,
+    },
+    'air-1@u2',
+    f1.io.get,
+    { repo, allowedGates: ['macos', 'review'] },
+  )
+  assert.equal(macRetry.consumerVerificationRecorded, true)
+  await assert.rejects(
+    acceptDirect(
+      f1.queue,
+      {
+        number: 1647,
+        landed: landedSha,
+        head: recoverySha,
+        reverifyOnDescendant: true,
+        gate: 'macos',
+        verifiedConsumers: sixConsumers,
+        count: 7,
+        evidence: 'packages/compiler/test/consumer-matrix.test.ts passed 7/7',
+        issueDigest: f1.issueDigest,
+      },
+      'air-1@u2',
+      f1.io.get,
+      { repo, allowedGates: ['macos', 'review'] },
+    ),
+    /Descendant consumer verification changed/i,
+  )
+
+  // 1h. verifyDirect now SUCCEEDS, publishes bakery:verified, preserves original failed SHA & historical receipts verbatim!
+  const verified = await verifyDirect(
+    f1.queue,
+    { number: 1647, landed: landedSha, head: recoverySha, reverifyOnDescendant: true },
+    f1.io,
+    verifyOpts,
+  )
+  assert.equal(verified.workflow, 'verified')
+  assert.equal(verified.separateDescendantProof, true)
+  assert.equal(verified.originalShaState, 'failed')
+  assert.deepEqual(f1.issue.labels.map((l) => l.name), ['keep', 'bakery:verified'])
+  // Historical pre-landing receipts are 100% immutable!
+  assert.equal(JSON.stringify(f1.queue.receipts()), historicalReceiptsSnapshot)
+  const finalAudit = f1.queue.status().postMergeAudits?.[0]?.audit
+  assert.equal(finalAudit?.originalLandedSha, landedSha)
+  assert.equal(finalAudit?.originalState, 'failed')
+  assert.equal(finalAudit?.descendantAcceptance?.agent, 'win-sgkang-1@u1')
+  assert.equal(finalAudit?.reverification?.head, recoverySha)
+  assert.equal(finalAudit?.reverification?.consumerVerifications?.length, 1)
+  assert.equal(finalAudit?.reverification?.consumerVerifications?.[0].gate, 'macos')
+  assert.equal(finalAudit?.reverification?.consumerVerifications?.[0].agent, 'air-1@u2')
+
+  // === Flow 2: Single-slot 1-step combined acceptance + consumer verification (authorized macOS slot, no gate arg) ===
+  const f2 = setupRetroactiveCase()
+  const singleStep = await acceptDirect(
+    f2.queue,
+    {
+      number: 1647,
+      landed: landedSha,
+      head: recoverySha,
+      reverifyOnDescendant: true,
+      verifiedConsumers: sixConsumers,
+      count: 6,
+      evidence: 'packages/compiler/test/consumer-matrix.test.ts passed 6/6 on 827be538',
+      issueDigest: f2.issueDigest,
+    },
+    'air-2@u3',
+    f2.io.get,
+    { repo, allowedGates: ['macos', 'review'] },
+  )
+  assert.equal(singleStep.accepted, true)
+  assert.equal(singleStep.consumerVerificationRecorded, true)
+  assert.equal(singleStep.gate, 'macos')
+  assert.equal(singleStep.pendingDescendantConsumerVerifications, undefined)
+  // Exact retry after a lost HTTP response MUST succeed idempotently (regression: Blocker 1)!
+  const singleStepRetry = await acceptDirect(
+    f2.queue,
+    {
+      number: 1647,
+      landed: landedSha,
+      head: recoverySha,
+      reverifyOnDescendant: true,
+      verifiedConsumers: [...sixConsumers].reverse(),
+      count: 6,
+      evidence: 'packages/compiler/test/consumer-matrix.test.ts passed 6/6 on 827be538',
+      issueDigest: f2.issueDigest,
+    },
+    'air-2@u3',
+    f2.io.get,
+    { repo, allowedGates: ['macos', 'review'] },
+  )
+  assert.equal(singleStepRetry.accepted, true)
+  assert.equal(singleStepRetry.consumerVerificationRecorded, true)
+  assert.equal(singleStepRetry.gate, 'macos')
+  // Conflicting retry without revalidate MUST fail closed!
+  await assert.rejects(
+    acceptDirect(
+      f2.queue,
+      {
+        number: 1647,
+        landed: landedSha,
+        head: recoverySha,
+        reverifyOnDescendant: true,
+        verifiedConsumers: sixConsumers,
+        count: 7,
+        evidence: 'packages/compiler/test/consumer-matrix.test.ts passed 7/7 on 827be538',
+        issueDigest: f2.issueDigest,
+      },
+      'air-2@u3',
+      f2.io.get,
+      { repo, allowedGates: ['macos', 'review'] },
+    ),
+    /Descendant acceptance changed/i,
+  )
+  const verified2 = await verifyDirect(
+    f2.queue,
+    { number: 1647, landed: landedSha, head: recoverySha, reverifyOnDescendant: true },
+    f2.io,
+    verifyOpts,
+  )
+  assert.equal(verified2.workflow, 'verified')
+
+  // === Flow 2b: Reverse 2-slot order (macOS gate attestation BEFORE general Windows acceptance; regression: Blocker 2) ===
+  const f2b = setupRetroactiveCase()
+  const macFirst = await acceptDirect(
+    f2b.queue,
+    {
+      number: 1647,
+      landed: landedSha,
+      head: recoverySha,
+      reverifyOnDescendant: true,
+      gate: 'macos',
+      verifiedConsumers: sixConsumers,
+      count: 6,
+      evidence: 'packages/compiler/test/consumer-matrix.test.ts passed 6/6 on 827be538',
+      issueDigest: f2b.issueDigest,
+    },
+    'air-1@u5',
+    f2b.io.get,
+    { repo, allowedGates: ['macos', 'review'] },
+  )
+  assert.equal(macFirst.consumerVerificationRecorded, true)
+  assert.equal(macFirst.accepted, false, 'gate-only attestation before general acceptance must report accepted=false')
+  assert.equal(macFirst.pendingDescendantAcceptance, true, 'signals general descendantAcceptance is still required')
+  assert.equal(macFirst.pendingDescendantConsumerVerifications, undefined)
+  // status() and dashboard() MUST NOT contradictorily claim macos consumers are still missing!
+  const statusAfterMacFirst = f2b.queue.status()
+  assert.equal(statusAfterMacFirst.postMergeAudits?.[0]?.missingConsumerVerifications, undefined)
+  const boardAfterMacFirst = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: recoverySha, state: 'passed', count: 7, problems: [] }, truncated: false, pulls: [] } as never,
+    [row({ ...f2b.issue, status: { name: 'Done' } }), depRow] as never,
+    [],
+    4,
+    [],
+    null,
+    [],
+    { ...statusAfterMacFirst, slots: [], metrics: f2b.queue.metrics() } as never,
+  )
+  const pmAfterMacFirst = boardAfterMacFirst.recovery.postMergeReverification?.[0]
+  assert.equal(pmAfterMacFirst?.descendantConsumerVerifications?.length, 1)
+  assert.equal(pmAfterMacFirst?.missingDescendantConsumerVerifications, undefined)
+  // verifyDirect still fails closed until general descendantAcceptance arrives!
+  await assert.rejects(
+    verifyDirect(f2b.queue, { number: 1647, landed: landedSha, head: recoverySha, reverifyOnDescendant: true }, f2b.io, verifyOpts),
+    /Independent descendant-SHA acceptance required/i,
+  )
+  // Windows general acceptance arrives second -> verifyDirect succeeds!
+  const winSecond = await acceptDirect(
+    f2b.queue,
+    {
+      number: 1647,
+      landed: landedSha,
+      head: recoverySha,
+      reverifyOnDescendant: true,
+      count: 245,
+      evidence: 'independent windows suite 245/245 on 827be538',
+      issueDigest: f2b.issueDigest,
+    },
+    'win-sgkang-1@u6',
+    f2b.io.get,
+    { repo, allowedGates: ['windows', 'review'] },
+  )
+  assert.equal(winSecond.accepted, true)
+  assert.equal(winSecond.pendingDescendantConsumerVerifications, undefined)
+  const verified2b = await verifyDirect(
+    f2b.queue,
+    { number: 1647, landed: landedSha, head: recoverySha, reverifyOnDescendant: true },
+    f2b.io,
+    verifyOpts,
+  )
+  assert.equal(verified2b.workflow, 'verified')
+  // Already-verified on GitHub suppresses missingDescendantConsumerVerifications on dashboard!
+  const verifiedBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: recoverySha, state: 'passed', count: 7, problems: [] }, truncated: false, pulls: [] } as never,
+    [row({ ...f1.issue, status: { name: 'Done' }, labels: [{ name: 'bakery:verified' }] }), depRow] as never,
+    [],
+    4,
+    [],
+    null,
+    [],
+    { ...f2b.queue.status(), slots: [], metrics: f2b.queue.metrics() } as never,
+  )
+  assert.equal(verifiedBoard.recovery.postMergeReverification?.[0]?.missingDescendantConsumerVerifications, undefined)
+
+  // === Flow 3: Actual missing base pre-landing gate STILL FAILS CLOSED (never relaxed!) ===
+  const f3 = setupRetroactiveCase({ omitMacosBaseGate: true })
+  await assert.rejects(
+    acceptDirect(
+      f3.queue,
+      {
+        number: 1647,
+        landed: landedSha,
+        head: recoverySha,
+        reverifyOnDescendant: true,
+        gate: 'macos',
+        verifiedConsumers: sixConsumers,
+        count: 6,
+        evidence: 'packages/compiler/test/consumer-matrix.test.ts passed 6/6',
+        issueDigest: f3.issueDigest,
+      },
+      'air-1@u4',
+      f3.io.get,
+      { repo, allowedGates: ['macos', 'review'] },
+    ),
+    /Require all configured pre-landing gates on the original landed batch/i,
+  )
+})

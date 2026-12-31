@@ -1,15 +1,27 @@
 import { createHash } from 'node:crypto'
-import { slotLabel, type candidates } from './candidates.ts'
+import {
+  missingBatchConsumerRequirements,
+  slotLabel,
+  type candidates,
+  type MissingConsumerRequirement,
+} from './candidates.ts'
 import { checks, mainChecks, partitionRequiredMainChecks } from './delivery.ts'
 import { matchesTask } from './queue.ts'
-import { normalizeRepoSlug, repoPolicy } from './repoPolicy.ts'
+import { consumerVerificationIdRe, normalizeRepoSlug, repoPolicy } from './repoPolicy.ts'
 import { row } from './src/mobileData.ts'
 import { moveStage, type StageIO } from './stage.ts'
 import { missingRequiredTestCitations, requiredConsumersFor } from './triage.ts'
 
 type Queue = ReturnType<typeof candidates>
 type Landing = { number: number; landed: string; head: string; reverifyOnDescendant?: boolean }
-type Acceptance = Landing & { count: number; evidence: string; issueDigest: string; revalidate?: boolean }
+type Acceptance = Landing & {
+  count: number
+  evidence: string
+  issueDigest: string
+  revalidate?: boolean
+  gate?: string
+  verifiedConsumers?: readonly string[]
+}
 
 export type DirectVerifyOptions = {
   repo?: string
@@ -18,7 +30,7 @@ export type DirectVerifyOptions = {
   requiredMainChecks?: readonly string[]
 }
 
-function batchGatesPassed(queue: Queue, batch: ReturnType<Queue['batches']>[number], authors: Set<string>) {
+function batchBaseGatesPassed(queue: Queue, batch: ReturnType<Queue['batches']>[number], authors: Set<string>) {
   const passed = queue
     .receipts()
     .filter(
@@ -30,25 +42,35 @@ function batchGatesPassed(queue: Queue, batch: ReturnType<Queue['batches']>[numb
         r.evidence?.trim() &&
         !authors.has(slotLabel(r.agent)),
     )
-  const batchPaths = batch.files?.length ? batch.files : batch.paths
   for (const gate of queue.gates) {
-    const req = queue.consumerRules.length
-      ? requiredConsumersFor(batchPaths, queue.consumerRules, gate)
-      : { consumers: [], requiredTests: [] }
-    const ok = passed.some((r) => {
-      if (r.gate !== gate) return false
-      if (req.consumers.length) {
-        const attested = new Set((r.verifiedConsumers ?? []).map((c) => c.toLowerCase()))
-        if (!req.consumers.every((c) => attested.has(c.toLowerCase()))) return false
-      }
-      if (req.requiredTests.length && missingRequiredTestCitations([r.evidence ?? ''], req.requiredTests).length) {
-        return false
-      }
-      return true
-    })
-    if (!ok) return null
+    if (!passed.some((r) => r.gate === gate)) return null
   }
   return passed
+}
+
+function batchGatesPassed(queue: Queue, batch: ReturnType<Queue['batches']>[number], authors: Set<string>) {
+  const passed = batchBaseGatesPassed(queue, batch, authors)
+  if (!passed) return null
+  const missing = missingBatchConsumerRequirements(batch, queue.receipts(), queue.gates, queue.consumerRules, authors)
+  if (missing.length) return null
+  return passed
+}
+
+function formatMissingDescendantConsumersError(head: string, missing: readonly MissingConsumerRequirement[]) {
+  const detail = missing
+    .map((m) => {
+      const parts: string[] = []
+      if (m.missingConsumers.length) parts.push(`consumers=[${m.missingConsumers.join(', ')}]`)
+      if (m.missingRequiredTests.length) parts.push(`requiredTests=[${m.missingRequiredTests.join(', ')}]`)
+      return `${m.gate}(${parts.join('; ')})`
+    })
+    .join(', ')
+  const gates = missing.map((m) => m.gate).join(', ')
+  return (
+    `Missing required consumer verification(s) on descendant SHA ${head.slice(0, 7)}: ${detail}. ` +
+    `Have an independent authenticated verifier slot authorized for gate (${gates}) attest them on exact head ${head.slice(0, 7)} ` +
+    `via candidate_acceptance(reverifyOnDescendant=true, gate=..., verifiedConsumers=[...]) without modifying historical receipts.`
+  )
 }
 
 function proof(queue: Queue, input: Landing, agent: string) {
@@ -68,7 +90,14 @@ function proof(queue: Queue, input: Landing, agent: string) {
   return item
 }
 
-function descendantProof(queue: Queue, input: Landing, agent: string, allowMissingAudit = false) {
+function descendantProof(
+  queue: Queue,
+  input: Landing,
+  agent: string,
+  options?: { allowMissingAudit?: boolean; requireConsumerCompliance?: boolean },
+) {
+  const allowMissingAudit = options?.allowMissingAudit ?? false
+  const requireConsumerCompliance = options?.requireConsumerCompliance ?? true
   const { number, landed, head } = input
   if (![landed, head].every((s) => /^[a-f0-9]{40}$/.test(s)) || head === landed)
     throw Error('Descendant re-verification requires a distinct 40-hex descendant head SHA.')
@@ -89,9 +118,24 @@ function descendantProof(queue: Queue, input: Landing, agent: string, allowMissi
   const authors = new Set([...batch.authors, item.claim.owner].map(slotLabel))
   if (authors.has(slotLabel(agent)))
     throw Error('Independent non-author verifier required for descendant re-verification.')
-  if (!batchGatesPassed(queue, batch, authors))
+  if (!batchBaseGatesPassed(queue, batch, authors))
     throw Error('Require all configured pre-landing gates on the original landed batch before descendant re-verification.')
-  return { item, batch, audit }
+  const missingConsumers = missingBatchConsumerRequirements(
+    batch,
+    queue.receipts(),
+    queue.gates,
+    queue.consumerRules,
+    authors,
+    {
+      landed,
+      head,
+      verifications: audit?.descendantConsumerVerifications,
+    },
+  )
+  if (requireConsumerCompliance && missingConsumers.length) {
+    throw Error(formatMissingDescendantConsumersError(head, missingConsumers))
+  }
+  return { item, batch, audit, authors, missingConsumers }
 }
 
 function issueKey(raw: any, item: ReturnType<typeof proof>, expectedRepo: string) {
@@ -101,6 +145,20 @@ function issueKey(raw: any, item: ReturnType<typeof proof>, expectedRepo: string
       !(Date.parse(raw.closed_at) >= item.landedAt! - 1000))
     throw Error('Closed issue does not match the delivered work.')
   return createHash('sha256').update(JSON.stringify([raw.title, raw.body, raw.closed_at])).digest('hex')
+}
+
+export type AcceptDirectResult = {
+  number: number
+  landed: string
+  head: string
+  accepted: boolean
+  originalShaState?: 'failed' | 'cancelled'
+  separateDescendantProof?: true
+  gate?: string
+  verifiedConsumers?: string[]
+  consumerVerificationRecorded?: true
+  pendingDescendantAcceptance?: true
+  pendingDescendantConsumerVerifications?: MissingConsumerRequirement[]
 }
 
 export async function acceptDirect(
@@ -113,14 +171,100 @@ export async function acceptDirect(
     branch?: string
     requiredMainWorkflows?: readonly string[]
     requiredMainChecks?: readonly string[]
+    allowedGates?: readonly string[]
   },
-) {
+): Promise<AcceptDirectResult> {
   const { number, landed, head, count, evidence, reverifyOnDescendant } = input
   if (!Number.isSafeInteger(count) || count < 1 || !evidence.trim()) throw Error('Empty acceptance.')
+  const requestedGate = input.gate?.trim() || undefined
+  const cleanConsumers = input.verifiedConsumers?.length
+    ? [...new Set(input.verifiedConsumers.map((c) => c.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b))
+    : []
+  if (cleanConsumers.length > 32 || cleanConsumers.some((c) => !consumerVerificationIdRe.test(c)))
+    throw Error('Invalid verifiedConsumers identifier.')
+  if (!reverifyOnDescendant && (requestedGate || cleanConsumers.length > 0))
+    throw Error('gate and verifiedConsumers on candidate_acceptance require reverifyOnDescendant=true.')
   const targetRepo = normalizeRepoSlug(options?.repo ?? queue.repo)
   const root = 'repos/' + targetRepo
   if (reverifyOnDescendant) {
-    const { item, batch, audit: existingAudit } = descendantProof(queue, input, agent, true)
+    const { item, batch, audit: existingAudit, authors, missingConsumers } = descendantProof(queue, input, agent, {
+      allowMissingAudit: true,
+      requireConsumerCompliance: false,
+    })
+    const batchPaths = batch.files?.length ? batch.files : batch.paths
+    const allowedGates = options?.allowedGates ?? []
+    const validateGateConsumers = (gate: string) => {
+      if (!queue.gates.includes(gate))
+        throw Error(`Unknown verification gate "${gate}" for descendant consumer verification.`)
+      if (!allowedGates.includes(gate))
+        throw Error(`Authenticated verifier slot is not authorized for gate "${gate}".`)
+      const req = queue.consumerRules.length
+        ? requiredConsumersFor(batchPaths, queue.consumerRules, gate)
+        : { consumers: [], requiredTests: [] }
+      if (!req.consumers.length && !req.requiredTests.length)
+        throw Error(`No consumerVerificationRules apply to gate "${gate}" for this landed batch.`)
+      if (req.consumers.length) {
+        const attested = new Set(cleanConsumers.map((c) => c.toLowerCase()))
+        const missing = req.consumers.filter((c) => !attested.has(c.toLowerCase()))
+        if (missing.length) {
+          throw Error(
+            `Missing required consumer verification(s) for descendant ${gate} gate on ${head.slice(0, 7)}: ${missing.join(', ')}.`,
+          )
+        }
+      }
+      if (req.requiredTests.length) {
+        const missingTests = missingRequiredTestCitations([evidence], req.requiredTests)
+        if (missingTests.length) {
+          throw Error(
+            `Missing required consumer test evidence for descendant ${gate} gate on ${head.slice(0, 7)}: ${missingTests.join(', ')}.`,
+          )
+        }
+      }
+    }
+
+    // Fail-fast local authorization & consumer validation before performing GitHub API calls or recording audit state.
+    let combinedTargetGate: string | undefined
+    if (requestedGate) {
+      validateGateConsumers(requestedGate)
+    } else if (cleanConsumers.length > 0) {
+      const authorizedMissing = missingConsumers.filter((m) => allowedGates.includes(m.gate))
+      if (authorizedMissing.length > 1) {
+        throw Error(
+          `Multiple authorized gates have pending consumer requirements (${authorizedMissing.map((m) => m.gate).join(', ')}); specify gate explicitly.`,
+        )
+      }
+      if (authorizedMissing.length === 1) {
+        combinedTargetGate = authorizedMissing[0].gate
+      } else {
+        // Support idempotent retries and revalidations after this slot already recorded descendant consumer verification.
+        const historicalMissing = missingBatchConsumerRequirements(
+          batch,
+          queue.receipts(),
+          queue.gates,
+          queue.consumerRules,
+          authors,
+        )
+        const historicalAuthorized = historicalMissing.filter((m) => allowedGates.includes(m.gate))
+        const ownPriorOnHead = (existingAudit?.descendantConsumerVerifications ?? []).filter(
+          (v) => v.landed === landed && v.head === head && v.agent === agent && allowedGates.includes(v.gate),
+        )
+        if (ownPriorOnHead.length === 1) {
+          combinedTargetGate = ownPriorOnHead[0].gate
+        } else if (historicalAuthorized.length === 1) {
+          combinedTargetGate = historicalAuthorized[0].gate
+        } else if (historicalAuthorized.length > 1) {
+          throw Error(
+            `Multiple authorized gates have consumer requirements (${historicalAuthorized.map((m) => m.gate).join(', ')}); specify gate explicitly.`,
+          )
+        } else {
+          throw Error(
+            'Authenticated verifier slot is not authorized for any gate with pending consumer requirements; specify gate on an authorized verifier slot.',
+          )
+        }
+      }
+      validateGateConsumers(combinedTargetGate)
+    }
+
     let audit = existingAudit
     if (!audit || audit.originalLandedSha !== landed || !['failed', 'cancelled'].includes(audit.originalState)) {
       // If main advanced before a coordinator poll observed the failure, verify live GitHub CI on
@@ -148,6 +292,86 @@ export async function acceptDirect(
     const raw = await get(root + '/issues/' + number)
     const issue = issueKey(raw, item, targetRepo)
     if (issue !== input.issueDigest) throw Error('Recheck the current acceptance criteria.')
+
+    if (requestedGate) {
+      const updatedAudit = queue.recordDescendantConsumerVerification(
+        item.id,
+        {
+          gate: requestedGate,
+          head,
+          landed,
+          agent,
+          count,
+          evidence,
+          verifiedConsumers: cleanConsumers,
+        },
+        input.revalidate,
+      )
+      const remaining = missingBatchConsumerRequirements(
+        batch,
+        queue.receipts(),
+        queue.gates,
+        queue.consumerRules,
+        authors,
+        { landed, head, verifications: updatedAudit.descendantConsumerVerifications },
+      )
+      const hasDescendantAcceptance = Boolean(
+        updatedAudit.descendantAcceptance &&
+          updatedAudit.descendantAcceptance.head === head &&
+          updatedAudit.descendantAcceptance.landed === landed,
+      )
+      return {
+        number,
+        landed,
+        originalShaState: audit.originalState,
+        head,
+        gate: requestedGate,
+        verifiedConsumers: cleanConsumers,
+        accepted: hasDescendantAcceptance,
+        consumerVerificationRecorded: true as const,
+        separateDescendantProof: true as const,
+        ...(hasDescendantAcceptance ? {} : { pendingDescendantAcceptance: true as const }),
+        ...(remaining.length ? { pendingDescendantConsumerVerifications: remaining } : {}),
+      }
+    }
+
+    if (combinedTargetGate) {
+      const updatedAudit = queue.recordDescendantAcceptance(
+        item.id,
+        { agent, count, evidence, issue, head, landed },
+        input.revalidate,
+        {
+          gate: combinedTargetGate,
+          head,
+          landed,
+          agent,
+          count,
+          evidence,
+          verifiedConsumers: cleanConsumers,
+        },
+      )
+      const remaining = missingBatchConsumerRequirements(
+        batch,
+        queue.receipts(),
+        queue.gates,
+        queue.consumerRules,
+        authors,
+        { landed, head, verifications: updatedAudit.descendantConsumerVerifications },
+      )
+      return {
+        number,
+        landed,
+        originalShaState: audit.originalState,
+        head,
+        gate: combinedTargetGate,
+        verifiedConsumers: cleanConsumers,
+        accepted: true,
+        consumerVerificationRecorded: true as const,
+        separateDescendantProof: true as const,
+        ...(remaining.length ? { pendingDescendantConsumerVerifications: remaining } : {}),
+      }
+    }
+
     queue.recordDescendantAcceptance(item.id, { agent, count, evidence, issue, head, landed }, input.revalidate)
     return {
       number,
@@ -156,6 +380,7 @@ export async function acceptDirect(
       head,
       accepted: true,
       separateDescendantProof: true as const,
+      ...(missingConsumers.length ? { pendingDescendantConsumerVerifications: missingConsumers } : {}),
     }
   }
   const raw = await get(root + '/issues/' + number)
@@ -201,7 +426,9 @@ export async function verifyDirect(
         : 'Independent post-landing acceptance required.',
     )
   }
-  const descCheck = reverifyOnDescendant ? descendantProof(queue, input, receipt.agent) : null
+  const descCheck = reverifyOnDescendant
+    ? descendantProof(queue, input, receipt.agent, { requireConsumerCompliance: true })
+    : null
   const item = descCheck ? descCheck.item : proof(queue, input, receipt.agent)
   const tip = async () => (await io.get(root + '/branches/' + encodeURIComponent(branchName))).commit.sha
   const main = await tip()
@@ -361,6 +588,7 @@ export async function verifyDirect(
       }
     }
   }
+  let freshDesc = descCheck
   await confirmCI()
   await moveStage(targetRepo, number, 'ready', 'verified', {
     ...io,
@@ -375,11 +603,26 @@ export async function verifyDirect(
       if (issueKey(await io.get(root + '/issues/' + number), item, targetRepo) !== receipt.issue)
         throw Error('Accepted issue changed.')
       if (await tip() !== main) throw Error('Refresh after main moved.')
-      if (reverifyOnDescendant) descendantProof(queue, input, receipt.agent)
-      else proof(queue, input, receipt.agent)
+      if (reverifyOnDescendant) {
+        freshDesc = descendantProof(queue, input, receipt.agent, { requireConsumerCompliance: true })
+        const liveAcc = freshDesc.audit?.descendantAcceptance
+        if (!liveAcc || liveAcc.head !== receipt.head || liveAcc.agent !== receipt.agent || liveAcc.issue !== receipt.issue)
+          throw Error('Descendant acceptance changed.')
+      } else {
+        proof(queue, input, receipt.agent)
+      }
     },
   })
   if (reverifyOnDescendant) {
+    const activeDesc = freshDesc ?? descCheck!
+    const matchingConsumerVerifications = (activeDesc.item.postMergeAudit?.descendantConsumerVerifications ?? []).filter(
+      (v) =>
+        v.head === head &&
+        v.landed === landed &&
+        (v.count ?? 0) > 0 &&
+        Boolean(v.evidence?.trim()) &&
+        !activeDesc.authors.has(slotLabel(v.agent)),
+    )
     const audit = queue.recordDescendantReverification(item.id, {
       head,
       agent: receipt.agent,
@@ -388,6 +631,7 @@ export async function verifyDirect(
       issue: receipt.issue,
       verifiedAt: Date.now(),
       mainAtVerify: main,
+      ...(matchingConsumerVerifications.length ? { consumerVerifications: matchingConsumerVerifications } : {}),
     })
     return {
       number,

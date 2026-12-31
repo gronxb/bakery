@@ -486,6 +486,7 @@ type Args = {
   repairOnly?: boolean
   repairBase?: string
   delivery?: RepairMode
+  gate?: string
   gates?: string[]
   waitSeconds?: number
   signal?: AbortSignal
@@ -2020,12 +2021,25 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       : null
   if (!local) throw Error('Use the designated BAKERY_COORDINATOR for this repository.')
   if (action === 'verify_direct') {
-    if ((!policy.directVerify && !policy.workflowLifecycle) || !id || readOnly || slot || process.env.BAKERY_AGENT)
+    let verifyFleetCfg
+    if (process.env.BAKERY_FLEET_FILE) {
+      try {
+        const { fleetConfig } = await import('./landing.ts')
+        verifyFleetCfg = fleetConfig(repo)
+      } catch {
+        // Ignore unrelated fleet file.
+      }
+    }
+    const verifyPolicy = repoPolicy(repo, verifyFleetCfg)
+    if ((!verifyPolicy.directVerify && !verifyPolicy.workflowLifecycle) || !id || readOnly || slot || process.env.BAKERY_AGENT)
       throw Error('Use the signed-in coordinator on a direct-verification repository.')
     const { candidates } = await import('./candidates.ts')
     const { verifyDirect } = await import('./direct.ts')
     return verifyDirect(
-      candidates(db, repo, { gates: policy.gates, consumerRules: policy.consumerVerificationRules }),
+      candidates(db, repo, {
+        gates: verifyFleetCfg?.gates ?? verifyPolicy.gates,
+        consumerRules: verifyPolicy.consumerVerificationRules,
+      }),
       {
         number: args.number!,
         landed: args.landed!,
@@ -2043,9 +2057,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       },
       {
         repo,
-        branch: policy.branch,
-        requiredMainWorkflows: policy.requiredMainWorkflows,
-        requiredMainChecks: policy.requiredMainChecks,
+        branch: verifyPolicy.branch,
+        requiredMainWorkflows: verifyPolicy.requiredMainWorkflows,
+        requiredMainChecks: verifyPolicy.requiredMainChecks,
       },
     )
   }
@@ -3033,6 +3047,8 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           issueDigest: args.issueDigest!,
           revalidate: args.revalidate,
           reverifyOnDescendant: args.reverifyOnDescendant,
+          gate: args.gate,
+          verifiedConsumers: args.verifiedConsumers,
         },
         slot,
         get,
@@ -3041,6 +3057,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           branch: fleetPolicy.branch,
           requiredMainWorkflows: fleetPolicy.requiredMainWorkflows,
           requiredMainChecks: fleetPolicy.requiredMainChecks,
+          allowedGates: allowed.filter((r) => r !== 'build'),
         },
       )
     }
@@ -6369,6 +6386,21 @@ export function dashboard(
     const depNote = dependentIssues.length
       ? ` Dependent issue(s) ${dependentIssues.map((n) => '#' + n).join(', ')} remain strictly held until verified.`
       : ''
+    const missingConsumerVerifications =
+      status === 'reverified_on_descendant' || status === 'verified_on_github'
+        ? []
+        : (entry.missingConsumerVerifications ?? [])
+    const consumerNote = missingConsumerVerifications.length
+      ? ` Current consumerVerificationRules also require separate descendant-SHA attestation on the exact green descendant head for ${missingConsumerVerifications
+          .map(
+            (m) =>
+              `${m.gate}(${[
+                ...(m.missingConsumers.length ? [`consumers: ${m.missingConsumers.join(', ')}`] : []),
+                ...(m.missingRequiredTests.length ? [`requiredTests: ${m.missingRequiredTests.join(', ')}`] : []),
+              ].join('; ')})`,
+          )
+          .join(', ')} via an authorized independent verifier slot calling candidate_acceptance(reverifyOnDescendant=true, gate=..., verifiedConsumers=[...]) without modifying historical receipts.`
+      : ''
     const guidance =
       status === 'reverified_on_descendant'
         ? `Original landed SHA ${shortOrig} remains recorded as ${audit.originalState}; separate independent re-verification completed on descendant SHA ${audit.reverification!.head.slice(0, 7)}.`
@@ -6377,7 +6409,7 @@ export function dashboard(
           : status === 'original_sha_passed_on_rerun'
             ? `Original landed SHA ${shortOrig} previously ${audit.originalState} but passed on rerun; complete normal exact-SHA verify_direct on ${shortOrig} without reverifyOnDescendant.`
             : status === 'independent_reverification_required'
-              ? `Original landed SHA ${shortOrig} ${audit.originalState} main CI (preserved; never overwritten). Main recovered at ${shortMain}; separate independent re-verification on a green descendant SHA (candidate_acceptance + verify_direct with reverifyOnDescendant=true) is required before #${entry.number} can be verified.${depNote} No auto-unlock or repair-CI substitution.`
+              ? `Original landed SHA ${shortOrig} ${audit.originalState} main CI (preserved; never overwritten). Main recovered at ${shortMain}; separate independent re-verification on a green descendant SHA (candidate_acceptance + verify_direct with reverifyOnDescendant=true) is required before #${entry.number} can be verified.${consumerNote}${depNote} No auto-unlock or repair-CI substitution.`
               : `Original landed SHA ${shortOrig} ${audit.originalState} main CI (preserved; never overwritten). Wait for main recovery before scheduling separate independent descendant-SHA re-verification for #${entry.number}.${depNote}`
     return {
       number: entry.number,
@@ -6397,6 +6429,20 @@ export function dashboard(
               count: audit.descendantAcceptance.count,
             },
           }
+        : {}),
+      ...(audit.descendantConsumerVerifications?.length
+        ? {
+            descendantConsumerVerifications: audit.descendantConsumerVerifications.map((v) => ({
+              gate: v.gate,
+              head: v.head,
+              agent: v.agent.split('@', 1)[0],
+              count: v.count,
+              verifiedConsumers: v.verifiedConsumers,
+            })),
+          }
+        : {}),
+      ...(missingConsumerVerifications.length
+        ? { missingDescendantConsumerVerifications: missingConsumerVerifications }
         : {}),
       separateDescendantProof: audit.reverification ?? null,
       guidance,

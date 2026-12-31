@@ -128,6 +128,8 @@ export async function api(_, path: string, query = '') {
           html_url: 'https://ci/' + (idx + 1),
         })),
       }
+    if (path.includes('/actions/runs/') && path.includes('/jobs'))
+      return { total_count: 2, jobs: [{ id: 1 }] }
     if (path.includes('/check-runs?'))
       return {
         total_count: 3,
@@ -176,6 +178,8 @@ export async function api(_, path: string, query = '') {
       }
       return { commit: { sha: state.mainSha } }
     }
+    if (path.includes('/actions/runs/') && path.includes('/jobs'))
+      return { total_count: 2, jobs: [{ id: 1 }] }
     if (path.includes('/check-runs?')) {
       const mc = state.mainConclusion ?? 'failure'
       return {

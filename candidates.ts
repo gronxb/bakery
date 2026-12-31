@@ -76,6 +76,23 @@ export type BlockDiagnostic = {
   failure: FailureDiagnostic
 }
 
+export type DescendantConsumerVerification = {
+  gate: Gate
+  head: string
+  landed: string
+  agent: string
+  count: number
+  evidence: string
+  verifiedConsumers: string[]
+  recordedAt: number
+}
+
+export type MissingConsumerRequirement = {
+  gate: Gate
+  missingConsumers: string[]
+  missingRequiredTests: string[]
+}
+
 export type PostMergeReverification = {
   head: string
   agent: string
@@ -84,6 +101,7 @@ export type PostMergeReverification = {
   issue: string
   verifiedAt: number
   mainAtVerify: string
+  consumerVerifications?: DescendantConsumerVerification[]
 }
 
 export type PostMergeAudit = {
@@ -99,6 +117,7 @@ export type PostMergeAudit = {
     head: string
     landed: string
   }
+  descendantConsumerVerifications?: DescendantConsumerVerification[]
   reverification?: PostMergeReverification
 }
 
@@ -366,6 +385,71 @@ export type QueueMetricsContext = {
   contextSource?: 'live' | 'cached_board' | 'local_queue_only'
   contextStale?: boolean
   contextSyncedAt?: number
+}
+
+export function missingBatchConsumerRequirements(
+  batch: Pick<Batch, 'id' | 'head' | 'paths' | 'files'>,
+  receipts: readonly Receipt[],
+  configuredGates: readonly Gate[],
+  consumerRules: readonly ConsumerVerificationRule[],
+  authors: ReadonlySet<string>,
+  descendant?: {
+    landed: string
+    head: string
+    verifications?: readonly DescendantConsumerVerification[]
+  },
+): MissingConsumerRequirement[] {
+  if (!consumerRules.length) return []
+  const batchPaths = batch.files?.length ? batch.files : batch.paths
+  const validHistorical = receipts.filter(
+    (r) =>
+      r.id === batch.id &&
+      r.head === batch.head &&
+      r.outcome === 'pass' &&
+      (r.count ?? 0) > 0 &&
+      Boolean(r.evidence?.trim()) &&
+      !authors.has(slotLabel(r.agent)),
+  )
+  const validDescendant = descendant
+    ? (descendant.verifications ?? []).filter(
+        (v) =>
+          v.head === descendant.head &&
+          v.landed === descendant.landed &&
+          (v.count ?? 0) > 0 &&
+          Boolean(v.evidence?.trim()) &&
+          !authors.has(slotLabel(v.agent)),
+      )
+    : []
+  const missing: MissingConsumerRequirement[] = []
+  for (const gate of configuredGates) {
+    const req = requiredConsumersFor(batchPaths, consumerRules, gate)
+    if (!req.consumers.length && !req.requiredTests.length) continue
+    const histOk = validHistorical.some((r) => {
+      if (r.gate !== gate) return false
+      if (req.consumers.length) {
+        const attested = new Set((r.verifiedConsumers ?? []).map((c) => c.toLowerCase()))
+        if (!req.consumers.every((c) => attested.has(c.toLowerCase()))) return false
+      }
+      if (req.requiredTests.length && missingRequiredTestCitations([r.evidence ?? ''], req.requiredTests).length) {
+        return false
+      }
+      return true
+    })
+    if (histOk) continue
+    const descForGate = validDescendant.filter((v) => v.gate === gate)
+    const attestedSet = new Set(descForGate.flatMap((v) => v.verifiedConsumers.map((c) => c.toLowerCase())))
+    const missingConsumers = req.consumers.filter((c) => !attestedSet.has(c.toLowerCase()))
+    const missingRequiredTests = req.requiredTests.length
+      ? missingRequiredTestCitations(
+          descForGate.map((v) => v.evidence),
+          req.requiredTests,
+        )
+      : []
+    if (missingConsumers.length || missingRequiredTests.length) {
+      missing.push({ gate, missingConsumers, missingRequiredTests })
+    }
+  }
+  return missing
 }
 
 export function buildQueueMetricsContext(input: {
@@ -714,15 +798,79 @@ export function candidates(
     })
   }
 
+  function normalizeConsumerVerification(
+    proof: Omit<DescendantConsumerVerification, 'recordedAt'> & { recordedAt?: number },
+  ): DescendantConsumerVerification {
+    if (!sha40Re.test(proof.landed) || !sha40Re.test(proof.head) || proof.head === proof.landed)
+      throw Error('Descendant consumer verification requires a distinct 40-hex descendant head SHA.')
+    if (!configuredGates.includes(proof.gate))
+      throw Error(`Unknown verification gate "${proof.gate}" for descendant consumer verification.`)
+    if (!Number.isSafeInteger(proof.count) || proof.count < 1 || !proof.evidence.trim())
+      throw Error('Empty descendant consumer verification.')
+    const cleanConsumers = [
+      ...new Set(proof.verifiedConsumers.map((c) => c.trim()).filter(Boolean)),
+    ].sort((a, b) => a.localeCompare(b))
+    if (
+      !cleanConsumers.length ||
+      cleanConsumers.length > 32 ||
+      cleanConsumers.some((c) => !consumerVerificationIdRe.test(c))
+    )
+      throw Error('Invalid verifiedConsumers identifier.')
+    return {
+      gate: proof.gate,
+      head: proof.head,
+      landed: proof.landed,
+      agent: proof.agent,
+      count: proof.count,
+      evidence: proof.evidence,
+      verifiedConsumers: cleanConsumers,
+      recordedAt: proof.recordedAt ?? Date.now(),
+    }
+  }
+
+  function mergeConsumerVerification(
+    existingList: readonly DescendantConsumerVerification[] | undefined,
+    entry: DescendantConsumerVerification,
+    revalidate: boolean,
+  ): DescendantConsumerVerification[] {
+    const listNow = [...(existingList ?? [])]
+    const idx = listNow.findIndex(
+      (x) => x.gate === entry.gate && x.head === entry.head && x.agent === entry.agent,
+    )
+    if (idx >= 0) {
+      const prev = listNow[idx]
+      const same =
+        prev.landed === entry.landed &&
+        prev.count === entry.count &&
+        prev.evidence === entry.evidence &&
+        isDeepStrictEqual(prev.verifiedConsumers, entry.verifiedConsumers)
+      if (same) return listNow
+      if (!revalidate) throw Error('Descendant consumer verification changed.')
+      listNow[idx] = entry
+      return listNow
+    }
+    listNow.push(entry)
+    return listNow
+  }
+
   // Record separate independent verifier acceptance on a green descendant SHA after the original
   // landed SHA failed/cancelled main CI, preserving the original failed SHA record verbatim.
   function recordDescendantAcceptance(
     id: string,
     proof: NonNullable<PostMergeAudit['descendantAcceptance']>,
     revalidate = false,
+    consumerVerification?: Omit<DescendantConsumerVerification, 'recordedAt'> & { recordedAt?: number },
   ) {
     if (!sha40Re.test(proof.landed) || !sha40Re.test(proof.head) || proof.head === proof.landed)
       throw Error('Descendant re-verification requires a distinct 40-hex descendant head SHA.')
+    const normalizedConsumer = consumerVerification ? normalizeConsumerVerification(consumerVerification) : null
+    if (
+      normalizedConsumer &&
+      (normalizedConsumer.head !== proof.head ||
+        normalizedConsumer.landed !== proof.landed ||
+        normalizedConsumer.agent !== proof.agent)
+    )
+      throw Error('Descendant consumer verification must match acceptance head, landed SHA, and verifier.')
     return atomic(() => {
       const current = list().find((c) => c.id === id)
       if (!current || current.state !== 'complete' || current.landedSha !== proof.landed)
@@ -732,6 +880,7 @@ export function candidates(
         throw Error('Original landed SHA failure must be recorded before descendant re-verification.')
       if (existing.reverification)
         throw Error('Descendant re-verification is already recorded for this landing.')
+      let acceptanceUnchanged = false
       if (
         existing.descendantAcceptance &&
         (!revalidate ||
@@ -739,11 +888,48 @@ export function candidates(
       ) {
         if (JSON.stringify(existing.descendantAcceptance) !== JSON.stringify(proof))
           throw Error('Descendant acceptance changed.')
+        acceptanceUnchanged = true
+      }
+      const nextConsumers = normalizedConsumer
+        ? mergeConsumerVerification(existing.descendantConsumerVerifications, normalizedConsumer, revalidate)
+        : existing.descendantConsumerVerifications
+      if (acceptanceUnchanged && isDeepStrictEqual(nextConsumers, existing.descendantConsumerVerifications)) {
         return existing
       }
       const nextAudit: PostMergeAudit = {
         ...existing,
         descendantAcceptance: proof,
+        ...(nextConsumers?.length ? { descendantConsumerVerifications: nextConsumers } : {}),
+      }
+      saveCandidate({ ...current, postMergeAudit: nextAudit })
+      return nextAudit
+    })
+  }
+
+  // Record a gate-scoped independent consumer verification on an exact green descendant SHA
+  // without mutating historical pre-landing receipts or clobbering descendantAcceptance from another slot.
+  function recordDescendantConsumerVerification(
+    id: string,
+    proof: Omit<DescendantConsumerVerification, 'recordedAt'> & { recordedAt?: number },
+    revalidate = false,
+  ) {
+    const entry = normalizeConsumerVerification(proof)
+    return atomic(() => {
+      const current = list().find((c) => c.id === id)
+      if (!current || current.state !== 'complete' || current.landedSha !== entry.landed)
+        throw Error('Direct landing changed.')
+      const existing = current.postMergeAudit
+      if (!existing || existing.originalLandedSha !== entry.landed)
+        throw Error('Original landed SHA failure must be recorded before descendant re-verification.')
+      if (existing.reverification)
+        throw Error('Descendant re-verification is already recorded for this landing.')
+      const nextConsumers = mergeConsumerVerification(existing.descendantConsumerVerifications, entry, revalidate)
+      if (isDeepStrictEqual(nextConsumers, existing.descendantConsumerVerifications)) {
+        return existing
+      }
+      const nextAudit: PostMergeAudit = {
+        ...existing,
+        descendantConsumerVerifications: nextConsumers,
       }
       saveCandidate({ ...current, postMergeAudit: nextAudit })
       return nextAudit
@@ -940,13 +1126,41 @@ export function candidates(
           .filter((c) => Boolean(c.postMergeAudit) && Boolean(c.landedSha))
           .sort((a, b) => (b.landedAt ?? 0) - (a.landedAt ?? 0))
           .slice(0, 32)
-          .map((c) => ({
-            candidateId: c.id,
-            number: c.claim.number,
-            landedSha: c.landedSha!,
-            state: c.state,
-            audit: c.postMergeAudit!,
-          }))
+          .map((c) => {
+            const landedBatch = allBatches.find(
+              (b) => b.state === 'landed' && b.candidateIds.includes(c.id) && b.commits[c.id] === c.landedSha,
+            )
+            const authors = landedBatch ? new Set([...landedBatch.authors, c.claim.owner].map(slotLabel)) : null
+            const latestConsumerHead = [...(c.postMergeAudit!.descendantConsumerVerifications ?? [])]
+              .filter((v) => v.landed === c.landedSha)
+              .sort((a, b) => b.recordedAt - a.recordedAt)[0]?.head
+            const descendantHead = c.postMergeAudit!.descendantAcceptance?.head ?? latestConsumerHead
+            const missingConsumerVerifications =
+              !c.postMergeAudit!.reverification && landedBatch && authors && consumerRules.length
+                ? missingBatchConsumerRequirements(
+                    landedBatch,
+                    records,
+                    configuredGates,
+                    consumerRules,
+                    authors,
+                    descendantHead
+                      ? {
+                          landed: c.landedSha!,
+                          head: descendantHead,
+                          verifications: c.postMergeAudit!.descendantConsumerVerifications,
+                        }
+                      : undefined,
+                  )
+                : []
+            return {
+              candidateId: c.id,
+              number: c.claim.number,
+              landedSha: c.landedSha!,
+              state: c.state,
+              audit: c.postMergeAudit!,
+              ...(missingConsumerVerifications.length ? { missingConsumerVerifications } : {}),
+            }
+          })
         return postMergeAudits.length ? { postMergeAudits } : {}
       })(),
       candidates: activeCandidates.map((c) => ({
@@ -2418,6 +2632,7 @@ export function candidates(
     recordAcceptance,
     recordOriginalShaFailure,
     recordDescendantAcceptance,
+    recordDescendantConsumerVerification,
     recordDescendantReverification,
     batches,
     bisects,

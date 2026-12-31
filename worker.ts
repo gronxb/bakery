@@ -118,6 +118,8 @@ export const workerActions = {
     number, landed: head, head,
     issueDigest: z.string().regex(/^[a-f0-9]{64}$/), revalidate: z.boolean().optional(),
     reverifyOnDescendant: z.boolean().optional(),
+    gate: gateChoice.optional(),
+    verifiedConsumers: z.array(z.string().trim().regex(consumerVerificationIdRe)).max(32).optional(),
     count: z.number().int().positive(), evidence: z.string().trim().min(1).max(4000), stopped,
   }),
   candidate_take: z.strictObject({
@@ -218,7 +220,7 @@ export const workerActionDescriptions: Record<WorkerAction, string> = {
   recover: 'Release a lost issue reservation by its original requestId after confirming the worker stopped.',
   candidate_submit: 'Hand off one linear, scoped commit built on an ancestor of target. No PR or merge.',
   candidate_withdraw: 'Withdraw your own unmerged candidate after all active checks stop.',
-  candidate_acceptance: 'Attest independent acceptance after a completed direct landing. Supply exact issue commit, batch head and issueDigest = SHA256 of UTF-8 JSON.stringify([title, body, closed_at]) as reviewed. Set reverifyOnDescendant=true only when the original landed SHA failed/cancelled main CI and you independently verified a green descendant SHA (never overwrites the original failed SHA record). Use revalidate only after retesting changed requirements. Does not publish labels.',
+  candidate_acceptance: 'Attest independent acceptance after a completed direct landing. Supply exact issue commit, batch head and issueDigest = SHA256 of UTF-8 JSON.stringify([title, body, closed_at]) as reviewed. Set reverifyOnDescendant=true only when the original landed SHA failed/cancelled main CI and you independently verified a green descendant SHA (never overwrites the original failed SHA record). When current consumerVerificationRules require downstream consumer checks not present on historical pre-landing receipts, pass gate (matching an authorized gate on this slot) and verifiedConsumers (plus any requiredTests citations in evidence) with reverifyOnDescendant=true to separately attest them on the exact descendant SHA without modifying historical receipts. Use revalidate only after retesting changed requirements. Does not publish labels.',
   candidate_take: 'Reserve one independent exact-commit verification check. Optional gates and head (40-hex batch SHA) pin which check this verifier claims; optional dispatchedAt (epoch ms) records dispatch-to-claim latency. Returns candidate ref, parent, head, issue number and scope.',
   candidate_recover: 'Release a lost candidate verification check by its original requestId after confirming stop.',
   candidate_renew: 'Extend an active verification check lease and rotate its fence (for example while waiting on a per-host heavy-step permit or during a long verification step). Optional sanitized aggregate progress ({ step, lastCompletedStep, completedSteps, totalSteps, stepElapsedMs, activeChildren }) distinguishes live long-step progress from lease expiry without sending raw logs, argv, paths, or credentials. Fails closed if the batch was superseded or blocked.',

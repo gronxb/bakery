@@ -3730,3 +3730,270 @@ test('live coordinator active official train hold: board (live + cache) and cand
   })
   assert.match(out, /LIVE_ACTIVE_TRAIN_DIRECT_HOLD_OK/)
 })
+
+test('live coordinator candidate_acceptance + verify_direct enforces fleet_slots gate roles and fleet.json retroactive consumerVerificationRules on exact descendant SHA', async (t) => {
+  const { execFileSync } = await import('node:child_process')
+  const { createHash } = await import('node:crypto')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { fleetSlots } = await import('../fleet.ts')
+
+  const repo = 'acme/widget'
+  const { home } = workspace(t, repo, {
+    directVerify: true,
+    workflowLifecycle: true,
+    branch: 'main',
+  })
+  const data = join(
+    home,
+    ...(process.platform === 'win32' ? [] : ['Library', 'Application Support']),
+    'Bakery Preview',
+  )
+  const sixConsumers = ['starter-a', 'starter-b', 'starter-c', 'starter-d', 'starter-e', 'starter-f']
+  const fleetFile = join(home, 'fleet.json')
+  writeFileSync(
+    fleetFile,
+    JSON.stringify({
+      repo,
+      directory: join(home, 'unused.git'),
+      remote: `https://github.com/${repo}.git`,
+      target: 'main',
+      gates: ['review', 'linux', 'macos', 'windows'],
+      consumerVerificationRules: [
+        {
+          name: 'compiler-starters',
+          whenPathMatches: '^packages/compiler/',
+          requiredConsumers: sixConsumers,
+          requiredTests: ['packages/compiler/test/starters.test.ts'],
+          gates: ['macos'],
+          hint: 'Verify all 6 starters on macOS.',
+        },
+      ],
+    }),
+  )
+
+  const dbPath = join(data, 'coordination.sqlite')
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const slots = fleetSlots(db, repo)
+  const authorMini = slots.enroll({ name: 'mini-1', roles: ['build', 'macos'] })
+  const lin1 = slots.enroll({ name: 'lin-1', roles: ['linux'] })
+  const air1 = slots.enroll({ name: 'air-1', roles: ['macos', 'review'] })
+  const win1 = slots.enroll({ name: 'win-1', roles: ['windows', 'review'] })
+
+  const baseSha = '1000000000000000000000000000000000000000'
+  const landedSha = 'b35829b600000000000000000000000000000001'
+  const batchHead = 'b35829b600000000000000000000000000000002'
+  const recoverySha = 'a'.repeat(40)
+  const landedAt = Date.now() - 60_000
+  const closedIssue = {
+    number: 1,
+    title: 'Compiler feature',
+    body: '```bakery\n{"paths":["packages/compiler/src/index.ts"],"devices":[],"dependsOn":[]}\n```',
+    state: 'closed',
+    state_reason: 'completed',
+    status: { name: 'Done' },
+    updated_at: '1',
+    closed_at: new Date(landedAt + 5_000).toISOString(),
+    repository_url: `https://api.github.com/repos/${repo}`,
+    labels: [{ name: 'bakery:ready' }],
+    assignees: [],
+    sub_issues_summary: { total: 0 },
+  }
+  const issueDigest = createHash('sha256')
+    .update(JSON.stringify([closedIssue.title, closedIssue.body, closedIssue.closed_at]))
+    .digest('hex')
+
+  writeFileSync(join(home, 'issue'), JSON.stringify(closedIssue))
+  writeFileSync(
+    join(home, 'repair-pr.json'),
+    JSON.stringify({
+      mainSha: recoverySha,
+      mainConclusion: 'success',
+      openPulls: [],
+      issues: [closedIssue],
+      compares: {
+        [`${landedSha}...${batchHead}`]: { status: 'ahead', merge_base_commit: { sha: landedSha } },
+        [`${batchHead}...${recoverySha}`]: { status: 'ahead', merge_base_commit: { sha: batchHead } },
+        [`${recoverySha}...${recoverySha}`]: { status: 'identical', merge_base_commit: { sha: recoverySha } },
+      },
+    }),
+  )
+
+  const fixtureUrl = new URL('./fixtures/github.ts', import.meta.url).href
+  const coordinatorUrl = new URL('../coordinator.ts', import.meta.url).href
+  const candidatesUrl = new URL('../candidates.ts', import.meta.url).href
+  const queueUrl = new URL('../queue.ts', import.meta.url).href
+  const mobileDataUrl = new URL('../src/mobileData.ts', import.meta.url).href
+
+  const script = `
+    import assert from 'node:assert/strict'
+    import { randomUUID } from 'node:crypto'
+    import { readFileSync } from 'node:fs'
+    import { DatabaseSync } from 'node:sqlite'
+    import { coordinate } from ${JSON.stringify(coordinatorUrl)}
+    import { candidates } from ${JSON.stringify(candidatesUrl)}
+    import { reservations } from ${JSON.stringify(queueUrl)}
+    import { row } from ${JSON.stringify(mobileDataUrl)}
+
+    const repo = ${JSON.stringify(repo)}
+    const dbPath = ${JSON.stringify(dbPath)}
+    const issueFile = ${JSON.stringify(join(home, 'issue'))}
+    const baseSha = ${JSON.stringify(baseSha)}
+    const landedSha = ${JSON.stringify(landedSha)}
+    const batchHead = ${JSON.stringify(batchHead)}
+    const recoverySha = ${JSON.stringify(recoverySha)}
+    const landedAt = ${JSON.stringify(landedAt)}
+    const issueDigest = ${JSON.stringify(issueDigest)}
+    const sixConsumers = ${JSON.stringify(sixConsumers)}
+    const authorMini = ${JSON.stringify(authorMini.slot)}
+    const lin1 = ${JSON.stringify(lin1.slot)}
+    const air1 = ${JSON.stringify(air1.slot)}
+    const win1 = ${JSON.stringify(win1.slot)}
+
+    const db = new DatabaseSync(dbPath)
+    // Seed historical pre-landing 4-gate pass receipts BEFORE consumerVerificationRules existed.
+    const legacyQ = candidates(db, repo, { gates: ['review', 'linux', 'macos', 'windows'], consumerRules: [] })
+    const jobs = reservations(db, repo)
+    const ticket = row({
+      number: 1,
+      title: 'Compiler feature',
+      state: 'open',
+      status: { name: 'Todo' },
+      updated_at: '1',
+      repository_url: 'https://api.github.com/repos/' + repo,
+      labels: [{ name: 'bakery:ready' }],
+      assignees: [],
+      sub_issues_summary: { total: 0 },
+      body: '\`\`\`bakery\\n{"paths":["packages/compiler/src/index.ts"],"devices":[],"dependsOn":[]}\\n\`\`\`',
+    })
+    const cl = jobs.claim([ticket], 1, authorMini, randomUUID(), '1', ticket.scope)
+    const candId = legacyQ.submit(cl, landedSha, baseSha, { core: false, files: ['packages/compiler/src/index.ts'] })
+    const batch = legacyQ.stageBatch({
+      candidateIds: [candId],
+      parent: baseSha,
+      head: batchHead,
+      commits: { [candId]: landedSha },
+      core: false,
+    })
+    for (const [gate, slot, count] of [
+      ['review', air1, 7],
+      ['linux', lin1, 222],
+      ['macos', air1, 240],
+      ['windows', win1, 222],
+    ]) {
+      const chk = legacyQ.take(slot, randomUUID(), [gate])
+      legacyQ.report(chk.agent, chk.fence, chk.head, 'pass', count, gate + ' passed pre-landing')
+    }
+    db.prepare('UPDATE candidate_batches SET payload=? WHERE repo=? AND id=?').run(
+      JSON.stringify({ ...batch, state: 'landed', landedAt }),
+      repo,
+      batch.id,
+    )
+    const candRow = legacyQ.list().find((c) => c.id === candId)
+    db.prepare('UPDATE candidates SET payload=? WHERE repo=? AND id=?').run(
+      JSON.stringify({ ...candRow, state: 'complete', landedSha, landedAt }),
+      repo,
+      candId,
+    )
+    legacyQ.recordOriginalShaFailure(candId, landedSha, 'failed', ['Scaffold'])
+    const receiptsBefore = JSON.stringify(legacyQ.receipts())
+
+    // 1. Windows slot cannot forge macos gate consumer attestation via live coordinator!
+    await assert.rejects(
+      coordinate(
+        'candidate_acceptance',
+        {
+          repo,
+          number: 1,
+          landed: landedSha,
+          head: recoverySha,
+          reverifyOnDescendant: true,
+          gate: 'macos',
+          verifiedConsumers: sixConsumers,
+          count: 6,
+          evidence: 'packages/compiler/test/starters.test.ts 6/6',
+          issueDigest,
+          stopped: true,
+        },
+        win1,
+      ),
+      /not authorized for gate "macos"/i,
+    )
+
+    // 2. Windows slot records general descendant acceptance cleanly and sees pending macos consumer requirement.
+    const winRes = await coordinate(
+      'candidate_acceptance',
+      {
+        repo,
+        number: 1,
+        landed: landedSha,
+        head: recoverySha,
+        reverifyOnDescendant: true,
+        count: 245,
+        evidence: 'windows full suite 245/245 on 827be538',
+        issueDigest,
+        stopped: true,
+      },
+      win1,
+    )
+    assert.equal(winRes.accepted, true)
+    assert.equal(winRes.pendingDescendantConsumerVerifications?.[0]?.gate, 'macos')
+
+    // 3. verify_direct MUST fail closed until macOS slot attests the 6 starters on exact recoverySha!
+    await assert.rejects(
+      coordinate('verify_direct', { repo, number: 1, landed: landedSha, head: recoverySha, reverifyOnDescendant: true }),
+      /Missing required consumer verification\\(s\\) on descendant SHA aaaaaaa: macos/i,
+    )
+
+    // 4. Enrolled non-author macOS slot (air-1) attests all 6 starters + required test citation on exact recoverySha.
+    const macRes = await coordinate(
+      'candidate_acceptance',
+      {
+        repo,
+        number: 1,
+        landed: landedSha,
+        head: recoverySha,
+        reverifyOnDescendant: true,
+        gate: 'macos',
+        verifiedConsumers: sixConsumers,
+        count: 6,
+        evidence: 'packages/compiler/test/starters.test.ts passed 6/6 on 827be538',
+        issueDigest,
+        stopped: true,
+      },
+      air1,
+    )
+    assert.equal(macRes.consumerVerificationRecorded, true)
+    assert.equal(macRes.pendingDescendantConsumerVerifications, undefined)
+
+    // 5. verify_direct now SUCCEEDS, publishes bakery:verified, and preserves historical receipts & failed SHA verbatim!
+    const verified = await coordinate('verify_direct', {
+      repo,
+      number: 1,
+      landed: landedSha,
+      head: recoverySha,
+      reverifyOnDescendant: true,
+    })
+    assert.equal(verified.workflow, 'verified')
+    assert.equal(verified.separateDescendantProof, true)
+    assert.equal(verified.originalShaState, 'failed')
+    assert.equal(JSON.stringify(legacyQ.receipts()), receiptsBefore)
+    const updatedIssue = JSON.parse(readFileSync(issueFile, 'utf8'))
+    assert.ok(updatedIssue.labels.some((l) => l.name === 'bakery:verified'))
+
+    db.close()
+    console.log('LIVE_RETROACTIVE_DESCENDANT_CONSUMER_VERIFY_OK')
+  `
+
+  const out = execFileSync(process.execPath, ['--import', fixtureUrl, '--input-type=module', '-e', script], {
+    env: {
+      ...process.env,
+      HOME: home,
+      LOCALAPPDATA: home,
+      BAKERY_COORDINATOR: repo,
+      BAKERY_FLEET_FILE: fleetFile,
+    },
+    encoding: 'utf8',
+  })
+  assert.match(out, /LIVE_RETROACTIVE_DESCENDANT_CONSUMER_VERIFY_OK/)
+})
