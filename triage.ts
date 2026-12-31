@@ -24,6 +24,7 @@ export type ConsumerVerificationRequirement = {
   rule: string
   matchedPaths: string[]
   requiredConsumers: string[]
+  requiredTests?: string[]
   gates?: string[]
   hint: string
 }
@@ -291,6 +292,9 @@ export function matchConsumerVerificationRules(
       rule: rule.name,
       matchedPaths,
       requiredConsumers: [...new Set(rule.requiredConsumers.map((c) => c.trim()).filter(Boolean))],
+      ...(rule.requiredTests?.length
+        ? { requiredTests: [...new Set(rule.requiredTests.map((t) => normalizeRelativePath(t)).filter(Boolean))] }
+        : {}),
       ...(rule.gates?.length ? { gates: [...rule.gates] } : {}),
       hint: rule.hint,
     })
@@ -298,14 +302,43 @@ export function matchConsumerVerificationRules(
   return matched
 }
 
+function escapeRegexLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+// Verify that concrete evidence text(s) cite every required consumer test path (either the full normalized
+// path or its exact standalone filename delimited by non-path/identifier characters, case-insensitive).
+// Normalizes Windows backslashes to forward slashes and blocks cross-directory basename spoofing
+// (e.g. `other/dir/foo.test.ts` never matches `packages/cli/test/foo.test.ts`).
+export function missingRequiredTestCitations(
+  evidenceTexts: readonly string[],
+  requiredTests: readonly string[] | undefined,
+): string[] {
+  if (!requiredTests?.length) return []
+  const corpus = evidenceTexts.filter(Boolean).join('\n').replace(/\\/g, '/')
+  if (!corpus.trim()) return [...requiredTests]
+  const missing: string[] = []
+  for (const raw of requiredTests) {
+    const norm = normalizeRelativePath(raw.replace(/\\/g, '/'))
+    if (!norm) continue
+    const base = norm.split('/').pop() ?? norm
+    const fullRe = new RegExp(`(?:^|[^a-z0-9_./@+-])${escapeRegexLiteral(norm)}(?:$|[^a-z0-9_./@+-])`, 'i')
+    const baseRe = new RegExp(`(?:^|[^a-z0-9_./@+-])${escapeRegexLiteral(base)}(?:$|[^a-z0-9_./@+-])`, 'i')
+    if (!fullRe.test(corpus) && !baseRe.test(corpus)) missing.push(norm)
+  }
+  return missing
+}
+
 export function requiredConsumersFor(
   paths: readonly string[] | undefined,
   rules: readonly ConsumerVerificationRule[] | undefined,
   gate?: string,
-): { consumers: string[]; requirements: ConsumerVerificationRequirement[] } {
+): { consumers: string[]; requiredTests: string[]; requirements: ConsumerVerificationRequirement[] } {
   const requirements = matchConsumerVerificationRules(paths, rules, gate)
   const seen = new Set<string>()
   const consumers: string[] = []
+  const seenTests = new Set<string>()
+  const requiredTests: string[] = []
   for (const req of requirements) {
     for (const c of req.requiredConsumers) {
       const key = c.toLowerCase()
@@ -313,8 +346,14 @@ export function requiredConsumersFor(
       seen.add(key)
       consumers.push(c)
     }
+    for (const t of req.requiredTests ?? []) {
+      const key = t.toLowerCase()
+      if (seenTests.has(key)) continue
+      seenTests.add(key)
+      requiredTests.push(t)
+    }
   }
-  return { consumers, requirements }
+  return { consumers, requiredTests, requirements }
 }
 
 // Build a structured, repo-agnostic tool-version vs worker-cache preflight contract for existing PR

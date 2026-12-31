@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import type { PullSummary } from './delivery.ts'
 import type { TrainPullWriter } from './installation.ts'
+import type { PredecessorShaFailure } from './landing.ts'
 import { isExcludedPull, isSafePolicyRegex, type RepoPolicy } from './repoPolicy.ts'
 import { isDisjointLandedTrainChain } from './pullAuthority.ts'
 import { recordEvent, recordHold, recordObservedAuthorityEvents, recordWakeEvent } from './telemetry.ts'
@@ -231,6 +232,7 @@ export type TrainRunState = 'staged' | 'checking' | 'landed' | 'failed' | 'abort
 
 export type TrainRiderRecord = {
   number: number
+  title?: string
   head: string
   base: string
   target: string
@@ -269,14 +271,34 @@ export function isWriterMetadataCheckName(name: string): boolean {
   return WRITER_METADATA_CHECK_RE.test(name.trim())
 }
 
-// Generate a Conventional Commits compliant PR title for official train PRs.
-// Normal trains use `chore(train): ...`; failing-main repairs use `fix(train): ...`.
+const CONVENTIONAL_SUBJECT_RE =
+  /^(?:feat|fix|chore|docs|refactor|test|perf|build|ci|style|revert)(?:\([a-z0-9._/@-]+\))?!?: \S/
+
+// Generate a Conventional Commits compliant, human-readable PR title for official train PRs.
+// Single-rider trains preserve the rider's readable title (ensuring strict lowercase Conventional Commits prefix);
+// multi-rider trains use `chore(train): land ...` / `fix(train): repair ...`.
 export function formatOfficialTrainTitle(
   trainNumber: number,
   targetBranch: string,
-  riders: readonly { number: number }[],
+  riders: readonly { number: number; title?: string }[],
   isRepair: boolean,
 ): string {
+  if (riders.length === 1 && typeof riders[0].title === 'string') {
+    const clean = riders[0].title
+      .replace(/[\x00-\x1f\x7f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 120)
+      .trim()
+    if (clean) {
+      const hasIssueRef = new RegExp(`#${riders[0].number}(?:\\b|$)`).test(clean)
+      const withRef = hasIssueRef ? clean : `${clean} (#${riders[0].number})`
+      if (CONVENTIONAL_SUBJECT_RE.test(clean)) {
+        return `${withRef} [train ${trainNumber}]`
+      }
+      return `${isRepair ? 'fix(train)' : 'chore(train)'}: ${withRef} [train ${trainNumber}]`
+    }
+  }
   const riderList = riders.map((r) => `#${r.number}`).join(', ')
   return isRepair
     ? `fix(train): repair ${targetBranch} via ${riderList} [train ${trainNumber}]`
@@ -528,6 +550,7 @@ export type StepTrainDeps = {
   readHeadChecks: (headSha: string) => Promise<TrainChecksResult>
   readAuthority?: (pulls: readonly PullSummary[]) => Promise<TrainAuthorityResult>
   pendingAdvanceCheck?: (tip: string, opts?: { repair?: boolean }) => Promise<{ safeToAdvance: boolean; reason?: string }>
+  predecessorFailureCheck?: (tip: string) => Promise<PredecessorShaFailure | null>
 }
 
 export type StepTrainResult =
@@ -821,6 +844,12 @@ export async function stepTrain(
     const activeList = activeTrainRuns(db, repo)
     const active = activeList[0] ?? null
     const downstream = activeList.slice(1)
+    let cachedPredCheck: Promise<PredecessorShaFailure | null> | undefined
+    const checkPredecessorOnce = (tipSha: string) => {
+      if (!deps.predecessorFailureCheck) return Promise.resolve(null)
+      if (!cachedPredCheck) cachedPredCheck = deps.predecessorFailureCheck(tipSha)
+      return cachedPredCheck
+    }
 
     function recordTrainTelemetry(
       kind: 'train_staged' | 'train_landed' | 'train_failed' | 'train_superseded' | 'integration_hold',
@@ -912,6 +941,12 @@ export async function stepTrain(
       const mainFailing = overview.main.state === 'failed' || overview.main.state === 'cancelled'
       const allowOwnPendingTip =
         continuousLanding && overview.main.state === 'pending' && isOwnLandedTrainTip(db, repo, liveTip)
+      if (overview.main.state === 'pending' && allowOwnPendingTip) {
+        const predFailure = await checkPredecessorOnce(liveTip)
+        if (predFailure) {
+          return { idleReason: `predecessor_sha_failed:${predFailure.sha.slice(0, 7)}` }
+        }
+      }
       if (isSpeculative) {
         if (currentActive.some((r) => r.repair || r.bisectGroupId != null)) {
           return { idleReason: 'no_speculative_stacking_behind_repair_or_bisect' }
@@ -1053,6 +1088,7 @@ export async function stepTrain(
         for (const f of pr.files ?? []) touchedFileSet.add(f)
         riders.push({
           number: pr.number,
+          ...(typeof pr.title === 'string' && pr.title.trim() ? { title: pr.title.trim() } : {}),
           head: pr.head,
           base: pr.base,
           target: pr.target,
@@ -1508,6 +1544,23 @@ export async function stepTrain(
         return abortAndCleanup(active, 'train_pull_conflicting')
       }
 
+      if (!active.repair && overview.main.state === 'pending' && allowOwnPendingTip) {
+        const predFailure = await checkPredecessorOnce(liveTip)
+        if (predFailure) {
+          const holdReason = `predecessor_sha_failed:${predFailure.sha.slice(0, 7)}`
+          recordTrainTelemetry('integration_hold', {
+            reason: holdReason,
+            trainId: active.id,
+            trainNumber: active.trainNumber ?? active.id,
+          })
+          return {
+            action: 'held_train_concurrency',
+            run: active,
+            reason: holdReason,
+            pipelineActive: activeTrainRuns(db, repo).length,
+          }
+        }
+      }
       if (pendingAdvanceCheck) {
         const queueCheck = await pendingAdvanceCheck(active.baseSha, { repair: active.repair })
         if (!queueCheck.safeToAdvance) {

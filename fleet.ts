@@ -442,6 +442,15 @@ export type ObservedRepairPull = {
   hasIndependentApproval?: boolean
 }
 
+export type ObservedPredecessorFailure = {
+  sha: string
+  state: 'failed' | 'cancelled'
+  failingChecks: string[]
+  suspectIssues: number[]
+  affectedDescendants: string[]
+  detectedAt: number
+}
+
 export type ObservedBoardContext = {
   repo: string
   branch: string
@@ -451,12 +460,40 @@ export type ObservedBoardContext = {
   repairPulls?: ObservedRepairPull[]
   directRepairAfterSha?: string
   directRepairAfterShaLineage?: RepairAfterShaLineage
+  predecessorFailure?: ObservedPredecessorFailure
 }
 
 const safeBranchRe = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]{0,127}$/
 const safeShaRe = /^[a-f0-9]{40}$/i
 const allowedMainStates = new Set(['passed', 'pending', 'failed', 'cancelled', 'action_required', 'unknown'])
 const allowedRepairLineages = new Set<RepairAfterShaLineage>(['descendant', 'same', 'ancestor', 'diverged', 'unknown'])
+
+function sanitizeObservedPredecessorFailure(
+  raw: ObservedPredecessorFailure | null | undefined,
+): ObservedPredecessorFailure | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const sha = typeof raw.sha === 'string' ? raw.sha.trim().toLowerCase() : ''
+  if (!safeShaRe.test(sha)) return undefined
+  const state = raw.state === 'failed' || raw.state === 'cancelled' ? raw.state : null
+  if (!state) return undefined
+  const failingChecks = Array.isArray(raw.failingChecks)
+    ? [...new Set(raw.failingChecks.map((s) => String(s).trim().slice(0, 128)).filter(Boolean))].slice(0, 16)
+    : []
+  const suspectIssues = Array.isArray(raw.suspectIssues)
+    ? [...new Set(raw.suspectIssues.filter((n): n is number => Number.isInteger(n) && n > 0))].slice(0, 16)
+    : []
+  const affectedDescendants = Array.isArray(raw.affectedDescendants)
+    ? [
+        ...new Set(
+          raw.affectedDescendants
+            .map((s) => (typeof s === 'string' ? s.trim().toLowerCase() : ''))
+            .filter((s) => safeShaRe.test(s)),
+        ),
+      ].slice(0, 16)
+    : []
+  const detectedAt = typeof raw.detectedAt === 'number' && Number.isFinite(raw.detectedAt) ? raw.detectedAt : Date.now()
+  return { sha, state, failingChecks, suspectIssues, affectedDescendants, detectedAt }
+}
 
 function ensureObservedBoardTable(db: DatabaseSync) {
   db.exec(`CREATE TABLE IF NOT EXISTS observed_board_context (
@@ -477,6 +514,7 @@ export function recordObservedBoardContext(
     preserveRepairPullsOnSameSha?: boolean
     directRepairAfterSha?: string
     directRepairAfterShaLineage?: RepairAfterShaLineage
+    predecessorFailure?: ObservedPredecessorFailure | null
     now?: number
   },
 ): ObservedBoardContext | null {
@@ -493,6 +531,7 @@ export function recordObservedBoardContext(
   let context: ObservedBoardContext
   let mainRecovered = false
   let mainFailed = false
+  let newPredecessorFailure = false
   db.exec('BEGIN IMMEDIATE')
   try {
     const prior = readObservedBoardContext(db, repo, { now, staleAfterMs: OBSERVED_BOARD_STALE_MS })
@@ -546,6 +585,21 @@ export function recordObservedBoardContext(
       directRepairAfterSha = prior.context.directRepairAfterSha
       directRepairAfterShaLineage = prior.context.directRepairAfterShaLineage
     }
+    let predecessorFailure: ObservedPredecessorFailure | undefined
+    if (mainState === 'passed') {
+      predecessorFailure = undefined
+    } else if (input.predecessorFailure !== undefined) {
+      predecessorFailure = sanitizeObservedPredecessorFailure(input.predecessorFailure)
+    } else if (
+      !prior.stale &&
+      prior.context?.predecessorFailure &&
+      prior.context.predecessorFailure.affectedDescendants.includes(mainSha)
+    ) {
+      predecessorFailure = prior.context.predecessorFailure
+    }
+    newPredecessorFailure = Boolean(
+      predecessorFailure && prior.context?.predecessorFailure?.sha !== predecessorFailure.sha,
+    )
     context = {
       repo,
       branch,
@@ -556,6 +610,7 @@ export function recordObservedBoardContext(
       ...(directRepairAfterSha && directRepairAfterShaLineage
         ? { directRepairAfterSha, directRepairAfterShaLineage }
         : {}),
+      ...(predecessorFailure ? { predecessorFailure } : {}),
     }
     db.prepare(
       `INSERT INTO observed_board_context (repo, payload, updated_at)
@@ -578,16 +633,18 @@ export function recordObservedBoardContext(
         { now, emitWake: false },
       )
     }
-    if (mainFailed) {
+    if (mainFailed || newPredecessorFailure) {
       recordWakeEvent(
         db,
         repo,
         'main_failed',
         {
           branch,
-          sha: mainSha.slice(0, 12),
+          sha: (predecessorFailure?.sha ?? mainSha).slice(0, 12),
+          tip: mainSha.slice(0, 12),
           fromState: priorState ?? 'unknown',
-          toState: mainState,
+          toState: predecessorFailure?.state ?? mainState,
+          ...(predecessorFailure ? { predecessorFailure: true } : {}),
         },
         { now, emitWake: false },
       )
@@ -601,7 +658,7 @@ export function recordObservedBoardContext(
     }
     throw error
   }
-  if (mainRecovered || mainFailed) {
+  if (mainRecovered || mainFailed || newPredecessorFailure) {
     try {
       wakeCoordinator()
     } catch {
@@ -740,6 +797,7 @@ export function readObservedBoardContext(
       allowedRepairLineages.has(parsed.directRepairAfterShaLineage as RepairAfterShaLineage)
         ? (parsed.directRepairAfterShaLineage as RepairAfterShaLineage)
         : undefined
+    const predecessorFailure = sanitizeObservedPredecessorFailure(parsed.predecessorFailure)
     return {
       context: {
         repo,
@@ -751,6 +809,7 @@ export function readObservedBoardContext(
         ...(directRepairAfterSha && directRepairAfterShaLineage
           ? { directRepairAfterSha, directRepairAfterShaLineage }
           : {}),
+        ...(predecessorFailure && parsed.mainState !== 'passed' ? { predecessorFailure } : {}),
       },
       stale: isObservedTimestampStale(parsed.observedAt, now, staleAfterMs),
       ageMs,

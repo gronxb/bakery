@@ -15,7 +15,7 @@ import {
   resolveGates,
   type ConsumerVerificationRule,
 } from './repoPolicy.ts'
-import { requiredConsumersFor } from './triage.ts'
+import { missingRequiredTestCitations, requiredConsumersFor } from './triage.ts'
 import { capacityFull, team } from './team.ts'
 import {
   clampDispatchWaitMs,
@@ -392,13 +392,23 @@ export function buildQueueMetricsContext(input: {
     input.continuousLanding && input.lastLandedHead && mainSha && input.lastLandedHead === mainSha,
   )
   const consumerRules = input.consumerRules ?? policy.consumerVerificationRules ?? []
-  const receiptPassesConsumers = (b: Batch, gate: string, verifiedConsumers?: readonly string[]) => {
+  const receiptPassesConsumers = (
+    b: Batch,
+    gate: string,
+    verifiedConsumers?: readonly string[],
+    evidence?: string,
+  ) => {
     if (!consumerRules.length) return true
     const paths = b.files?.length ? b.files : b.paths
-    const required = requiredConsumersFor(paths, consumerRules, gate).consumers
-    if (!required.length) return true
-    const attested = new Set((verifiedConsumers ?? []).map((c) => c.toLowerCase()))
-    return required.every((c) => attested.has(c.toLowerCase()))
+    const req = requiredConsumersFor(paths, consumerRules, gate)
+    if (req.consumers.length) {
+      const attested = new Set((verifiedConsumers ?? []).map((c) => c.toLowerCase()))
+      if (!req.consumers.every((c) => attested.has(c.toLowerCase()))) return false
+    }
+    if (req.requiredTests.length && missingRequiredTestCitations([evidence ?? ''], req.requiredTests).length) {
+      return false
+    }
+    return true
   }
   for (const b of checking) {
     const missing = gates.filter(
@@ -411,7 +421,7 @@ export function buildQueueMetricsContext(input: {
             r.outcome === 'pass' &&
             !authoredBy(b, r.agent) &&
             (r.count ?? 0) > 0 &&
-            receiptPassesConsumers(b, g, r.verifiedConsumers),
+            receiptPassesConsumers(b, g, r.verifiedConsumers, r.evidence),
         ),
     )
     const unclaimed = missing.filter(
@@ -727,12 +737,22 @@ export function candidates(
     return b.files?.length ? b.files : b.paths
   }
 
-  function receiptSatisfiesConsumers(b: Batch, gate: string, verifiedConsumers?: readonly string[]) {
+  function receiptSatisfiesConsumers(
+    b: Batch,
+    gate: string,
+    verifiedConsumers?: readonly string[],
+    evidence?: string,
+  ) {
     if (!consumerRules.length) return true
-    const required = requiredConsumersFor(effectiveBatchPaths(b), consumerRules, gate).consumers
-    if (!required.length) return true
-    const attested = new Set((verifiedConsumers ?? []).map((c) => c.toLowerCase()))
-    return required.every((c) => attested.has(c.toLowerCase()))
+    const req = requiredConsumersFor(effectiveBatchPaths(b), consumerRules, gate)
+    if (req.consumers.length) {
+      const attested = new Set((verifiedConsumers ?? []).map((c) => c.toLowerCase()))
+      if (!req.consumers.every((c) => attested.has(c.toLowerCase()))) return false
+    }
+    if (req.requiredTests.length && missingRequiredTestCitations([evidence ?? ''], req.requiredTests).length) {
+      return false
+    }
+    return true
   }
 
   function missingFor(b: Batch, records: Receipt[]) {
@@ -746,7 +766,7 @@ export function candidates(
             r.outcome === 'pass' &&
             !authoredBy(b, r.agent) &&
             (r.count ?? 0) > 0 &&
-            receiptSatisfiesConsumers(b, gate, r.verifiedConsumers),
+            receiptSatisfiesConsumers(b, gate, r.verifiedConsumers, r.evidence),
         ),
     )
   }
@@ -1374,13 +1394,21 @@ export function candidates(
       )
         throw Error('Stale or empty result. Stop and release.')
       if (outcome === 'pass' && b && consumerRules.length) {
-        const required = requiredConsumersFor(effectiveBatchPaths(b), consumerRules, r.gate).consumers
-        if (required.length) {
+        const consumerReq = requiredConsumersFor(effectiveBatchPaths(b), consumerRules, r.gate)
+        if (consumerReq.consumers.length) {
           const attested = new Set((cleanConsumers ?? []).map((c) => c.toLowerCase()))
-          const missing = required.filter((c) => !attested.has(c.toLowerCase()))
+          const missing = consumerReq.consumers.filter((c) => !attested.has(c.toLowerCase()))
           if (missing.length) {
             throw Error(
               `Missing required consumer verification(s) for ${r.gate} gate: ${missing.join(', ')}. Run and attest all required downstream consumer checks in verifiedConsumers before reporting pass.`,
+            )
+          }
+        }
+        if (consumerReq.requiredTests.length) {
+          const missingTests = missingRequiredTestCitations([evidence], consumerReq.requiredTests)
+          if (missingTests.length) {
+            throw Error(
+              `Missing required consumer test evidence for ${r.gate} gate: ${missingTests.join(', ')}. Run and cite each required consumer test path in evidence before reporting pass.`,
             )
           }
         }

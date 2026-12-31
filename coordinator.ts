@@ -1,4 +1,5 @@
 import { CandidateInvalidError, type candidates as createCandidates } from './candidates.ts'
+import type { PredecessorShaFailure } from './landing.ts'
 import type { fleetSlots as createFleetSlots } from './fleet.ts'
 import { advance, boundRead, completeDelivery } from './lifecycle.ts'
 import {
@@ -1806,9 +1807,14 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     const enrolledDefault = direct ? direct.slots.filter((s) => !s.revoked).length : 0
     const inspLedger = local ? inspections(db, repo) : null
     const activeTrain = local && boardEffectivePolicy.trainPolicy ? activeTrainRun(db, repo) : null
-        const { inspectLocalPoolLocksReadOnly } = await import('./fleet.ts')
-        const localPoolLocks = local ? inspectLocalPoolLocksReadOnly() : undefined
-        const board = dashboard(
+    const { inspectLocalPoolLocksReadOnly, readObservedBoardContext: readObsForBoard } = await import('./fleet.ts')
+    const localPoolLocks = local ? inspectLocalPoolLocksReadOnly() : undefined
+    const observedForBoard = local ? readObsForBoard(db, repo) : { stale: true }
+    const observedPredFailure =
+      !observedForBoard.stale && snapshot.delivery.main.state === 'pending'
+        ? observedForBoard.context?.predecessorFailure ?? null
+        : null
+    const board = dashboard(
       repo,
       local ? 'local-coordinator-only' : 'recommendation-only',
       snapshot.delivery,
@@ -1831,6 +1837,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         orchestratorConsumer,
         orchestratorState: args.orchestratorState,
         directRepairAfterShaLineage: boardRepairLineage,
+        predecessorFailure: observedPredFailure,
         pauseObserved: args.pauseObserved,
         callCancelled: args.callCancelled,
         ...(localPoolLocks ? { localPoolLocks } : {}),
@@ -2132,11 +2139,59 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               },
             }
           }
+          const trainGitForOnly = landingGit(config, resolvedTrain.gitEnv)
+          const trainPredecessorFailureCheck = requireTargetChecks
+            ? async (tipSha: string) => {
+                const { readObservedBoardContext, recordObservedBoardContext } = await import('./fleet.ts')
+                let found: PredecessorShaFailure | null
+                try {
+                  found = await detectFailedPredecessorLanding({
+                    db,
+                    repo,
+                    tipSha,
+                    candidatesList: queue.list(),
+                    gitHasAncestor: (anc, desc) => trainGitForOnly.hasAncestor(anc, desc),
+                    checkSha: (s) =>
+                      mainChecks(get, root, s, repo, config.target, {
+                        requiredMainWorkflows: fleetPolicy.requiredMainWorkflows,
+                        requiredMainChecks: fleetPolicy.requiredMainChecks,
+                        serialMainWorkflows: fleetPolicy.serialMainWorkflows,
+                        inspectPushRuns: true,
+                      }),
+                    recordOriginalShaFailure: (cid, landedSha, state, failing) =>
+                      queue.recordOriginalShaFailure(cid, landedSha, state, failing),
+                  })
+                } catch (err) {
+                  // Fail closed: never wipe prior persisted predecessorFailure on transient check error.
+                  const prior = readObservedBoardContext(db, repo)
+                  if (
+                    !prior.stale &&
+                    prior.context?.predecessorFailure &&
+                    prior.context.predecessorFailure.affectedDescendants.includes(tipSha.toLowerCase())
+                  ) {
+                    return prior.context.predecessorFailure
+                  }
+                  throw err
+                }
+                try {
+                  recordObservedBoardContext(db, repo, {
+                    branch: config.target,
+                    mainSha: tipSha,
+                    mainState: 'pending',
+                    preserveRepairPullsOnSameSha: true,
+                    predecessorFailure: found ?? null,
+                  })
+                } catch {
+                  // Best-effort observed predecessor failure recording.
+                }
+                return found
+              }
+            : undefined
           const trainResult = await stepTrain(db, repo, {
             get,
             root,
             policy: fleetPolicy,
-            git: landingGit(config, resolvedTrain.gitEnv),
+            git: trainGitForOnly,
             writer: resolvedTrain.writer,
             readOverview: async () => {
               const ov = await overview(get, repo, repository(repo, id), { policy: fleetPolicy })
@@ -2159,6 +2214,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             readAuthority: (pulls) =>
               readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config)),
             pendingAdvanceCheck,
+            predecessorFailureCheck: trainPredecessorFailureCheck,
           })
           const trainPipelineDepth = Math.max(1, Math.min(12, fleetPolicy.trainPipelineDepth ?? 1))
           const trainWantsContinue =
@@ -2228,9 +2284,57 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               priorObs.context.mainState !== 'passed' ||
               (priorObs.ageMs ?? 0) >= 60_000),
         )
+        const directGit = landingGit(config, extraEnv)
+        const sharedPredecessorFailureCheck = requireTargetChecks
+          ? async (tipSha: string) => {
+              const { readObservedBoardContext, recordObservedBoardContext } = await import('./fleet.ts')
+              let found: PredecessorShaFailure | null
+              try {
+                found = await detectFailedPredecessorLanding({
+                  db,
+                  repo,
+                  tipSha,
+                  candidatesList: queue.list(),
+                  gitHasAncestor: (anc, desc) => directGit.hasAncestor(anc, desc),
+                  checkSha: (s) =>
+                    mainChecks(get, root, s, repo, config.target, {
+                      requiredMainWorkflows: fleetPolicy.requiredMainWorkflows,
+                      requiredMainChecks: fleetPolicy.requiredMainChecks,
+                      serialMainWorkflows: fleetPolicy.serialMainWorkflows,
+                      inspectPushRuns: true,
+                    }),
+                  recordOriginalShaFailure: (cid, landedSha, state, failing) =>
+                    queue.recordOriginalShaFailure(cid, landedSha, state, failing),
+                })
+              } catch (err) {
+                // Fail closed: never wipe prior persisted predecessorFailure on transient check error.
+                const prior = readObservedBoardContext(db, repo)
+                if (
+                  !prior.stale &&
+                  prior.context?.predecessorFailure &&
+                  prior.context.predecessorFailure.affectedDescendants.includes(tipSha.toLowerCase())
+                ) {
+                  return prior.context.predecessorFailure
+                }
+                throw err
+              }
+              try {
+                recordObservedBoardContext(db, repo, {
+                  branch: config.target,
+                  mainSha: tipSha,
+                  mainState: 'pending',
+                  preserveRepairPullsOnSameSha: true,
+                  predecessorFailure: found ?? null,
+                })
+              } catch {
+                // Best-effort observed predecessor failure recording.
+              }
+              return found
+            }
+          : undefined
         const directResult = await integrate(
           queue,
-          landingGit(config, extraEnv),
+          directGit,
           async (c) => {
             await coordinate('validate_candidate', {
               repo,
@@ -2306,6 +2410,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
                   return checked
                 }
               : undefined,
+            predecessorFailureCheck: sharedPredecessorFailureCheck,
             pendingAdvanceCheck,
             activeTrainHold,
           },
@@ -2362,6 +2467,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             readAuthority: (pulls) =>
               readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config)),
             pendingAdvanceCheck,
+            predecessorFailureCheck: sharedPredecessorFailureCheck,
           })
           const trainPipelineDepth = Math.max(1, Math.min(12, fleetPolicy.trainPipelineDepth ?? 1))
           const trainWantsContinue =
@@ -2435,6 +2541,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           summary: args.summary!,
           verifiedFiles: args.verifiedFiles!,
           checksObserved: args.checksObserved!,
+          ...(args.verifiedConsumers ? { verifiedConsumers: args.verifiedConsumers } : {}),
           ...(args.failingSha ? { failingSha: args.failingSha } : {}),
           ...(args.rootCauseVerified !== undefined ? { rootCauseVerified: args.rootCauseVerified } : {}),
           ...(args.scopeBounded !== undefined ? { scopeBounded: args.scopeBounded } : {}),
@@ -2477,8 +2584,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           fleetPolicy.directVerify ||
           fleetPolicy.workflowLifecycle,
       )
-      if (!checkMain) return undefined
-      if (!queue.batches().some((b) => b.state === 'checking' && !b.blockReason)) return undefined
+      if (!checkMain) return { batchFilter: undefined, gateFilter: legacyGateFilter }
+      if (!queue.batches().some((b) => b.state === 'checking' && !b.blockReason))
+        return { batchFilter: undefined, gateFilter: legacyGateFilter }
       const tip = await branchTip(get, root, config.target)
       const tipChecks = await mainChecks(get, root, tip, repo, config.target, {
         requiredMainWorkflows: fleetPolicy.requiredMainWorkflows,
@@ -2487,7 +2595,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         inspectPushRuns: true,
       })
       if (tipChecks.sha !== tip || tipChecks.state === 'unknown') {
-        return () => false
+        return { batchFilter: () => false, gateFilter: legacyGateFilter }
       }
       if (tipChecks.state === 'failed' || tipChecks.state === 'cancelled') {
         const hasOpenRepairPr = Boolean(await findOpenRepairPull(get, root).catch(() => ({ number: -1 })))
@@ -2499,22 +2607,56 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             directRepairAfterShaLineage: filterLineage,
           }) === 'pull_request'
         )
-          return () => false
-        return (b: { repair?: boolean; repairBase?: string; parent: string }) =>
-          Boolean(b.repair && b.repairBase === tip && b.parent === tip)
+          return { batchFilter: () => false, gateFilter: legacyGateFilter }
+        return {
+          batchFilter: (b: { repair?: boolean; repairBase?: string; parent: string }) =>
+            Boolean(b.repair && b.repairBase === tip && b.parent === tip),
+          gateFilter: legacyGateFilter,
+        }
       }
       if (tipChecks.state === 'pending') {
+        const { readObservedBoardContext: readObsForTake } = await import('./fleet.ts')
+        const obsTake = readObsForTake(db, repo)
+        const activePredFail =
+          !obsTake.stale &&
+          obsTake.context?.predecessorFailure &&
+          obsTake.context.predecessorFailure.affectedDescendants.includes(tip.toLowerCase())
+            ? obsTake.context.predecessorFailure
+            : null
+        if (activePredFail) {
+          const repairAllowed =
+            effectiveRepairMode(fleetPolicy, true, {
+              failingSha: tip,
+              hasOpenRepairPull: Boolean(await findOpenRepairPull(get, root).catch(() => ({ number: -1 }))),
+              directRepairAfterShaLineage: await verifyDirectRepairAfterShaLineage(get, root, fleetPolicy, tip),
+            }) !== 'pull_request'
+          return {
+            batchFilter: (b: { repair?: boolean; repairBase?: string; parent: string }, unclaimed: readonly string[]) => {
+              if (b.repair) {
+                return repairAllowed && b.parent === tip && b.repairBase === tip
+              }
+              return unclaimed.includes('review')
+            },
+            gateFilter: (b: { repair?: boolean }, gate: string, unclaimed: readonly string[]) => {
+              if (legacyGateFilter && !legacyGateFilter(b, gate, unclaimed)) return false
+              return Boolean(b.repair) || gate === 'review'
+            },
+          }
+        }
         const ownPendingTip =
           Boolean(config.continuousLanding) &&
           queue.batches().some((b) => b.state === 'landed' && b.head === tip)
-        return (b: { repair?: boolean }, unclaimed: readonly string[]) =>
-          !b.repair && (ownPendingTip || unclaimed.length > 1)
+        return {
+          batchFilter: (b: { repair?: boolean }, unclaimed: readonly string[]) =>
+            !b.repair && (ownPendingTip || unclaimed.length > 1),
+          gateFilter: legacyGateFilter,
+        }
       }
       if (tipChecks.state !== 'passed') {
-        return () => false
+        return { batchFilter: () => false, gateFilter: legacyGateFilter }
       }
       // passed: allow normal batches, hold obsolete repairs until integrate retires them.
-      return (b: { repair?: boolean }) => !b.repair
+      return { batchFilter: (b: { repair?: boolean }) => !b.repair, gateFilter: legacyGateFilter }
     }
     const cancelledWait = () => ({
       next: 'wait' as const,
@@ -2555,7 +2697,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         config.maxPendingCandidates ?? (config.pipelineDepth ?? 3) * (config.maxBatchSize ?? 3) * 2
       const members = team(db, repo)
       return runWithWait(async () => {
-        const batchFilter = workMode === 'build_only' ? undefined : await mainBatchFilter()
+        const filters = workMode === 'build_only' ? undefined : await mainBatchFilter()
         if (args.signal?.aborted) return cancelledWait()
         return takeWork({
           queue,
@@ -2587,8 +2729,8 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               },
               agent,
             ),
-          batchFilter,
-          gateFilter: legacyGateFilter,
+          batchFilter: filters?.batchFilter,
+          gateFilter: filters?.gateFilter ?? legacyGateFilter,
           requestedGates: args.gates,
           mode: workMode,
           targetHead: args.head,
@@ -2598,9 +2740,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     }
     if (action === 'candidate_take') {
       return runWithWait(async () => {
-        const batchFilter = await mainBatchFilter()
+        const filters = await mainBatchFilter()
         if (args.signal?.aborted) return cancelledWait()
-        return takeCandidate(queue, agent, args.requestId, effectiveGates, batchFilter, legacyGateFilter, {
+        return takeCandidate(queue, agent, args.requestId, effectiveGates, filters.batchFilter, filters.gateFilter, {
           targetHead: args.head,
           dispatchedAt: args.dispatchedAt,
         })
@@ -2706,11 +2848,35 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         requiredMainWorkflows: fleetPolicy.requiredMainWorkflows,
         requiredMainChecks: fleetPolicy.requiredMainChecks,
       })
-      if (tipChecks.sha === tip && (tipChecks.state === 'failed' || tipChecks.state === 'cancelled')) {
-        if (args.base !== tip) throw Error('Repair candidate must be based on the failing main SHA.')
-        if (!isEligibleRepairIssue(liveIssue, tip, 'direct'))
-          throw Error('Direct repair candidate requires a bakery:repair issue declaring repair { failingSha, repro, verify } matching failing ' + config.target + ' ' + tip.slice(0, 7) + '.')
+      const { readObservedBoardContext: readObsForSubmit } = await import('./fleet.ts')
+      const obsSubmit = readObsForSubmit(db, repo)
+      const activePredFailSubmit =
+        tipChecks.sha === tip &&
+        (tipChecks.state === 'pending' || tipChecks.state === 'failed' || tipChecks.state === 'cancelled') &&
+        !obsSubmit.stale &&
+        obsSubmit.context?.predecessorFailure &&
+        obsSubmit.context.predecessorFailure.affectedDescendants.includes(tip.toLowerCase())
+          ? obsSubmit.context.predecessorFailure
+          : null
+      if (
+        (tipChecks.sha === tip && (tipChecks.state === 'failed' || tipChecks.state === 'cancelled')) ||
+        (tipChecks.sha === tip && tipChecks.state === 'pending' && activePredFailSubmit)
+      ) {
+        if (args.base !== tip) throw Error('Repair candidate must be based on the current main SHA.')
+        const matchesTip = isEligibleRepairIssue(liveIssue, tip, 'direct')
+        const matchesPred = activePredFailSubmit
+          ? isEligibleRepairIssue(liveIssue, activePredFailSubmit.sha, 'direct')
+          : false
+        if (!matchesTip && !matchesPred)
+          throw Error(
+            'Direct repair candidate requires a bakery:repair issue declaring repair { failingSha, repro, verify } matching failing ' +
+              config.target +
+              ' ' +
+              (activePredFailSubmit?.sha ?? tip).slice(0, 7) +
+              '.',
+          )
         repair = true
+        // Always pin repairBase to `tip` (exact branch base) so queue/candidates/landing share one atomic key.
         repairBase = tip
       } else if (args.repair) {
         throw Error('Main CI is not failing; submit without repair mode.')
@@ -3275,7 +3441,13 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       }
       if (board.truncated || !board.team) throw Error('Refresh before taking work.')
       const current = local.list().find((r) => r.owner === agent)
-      const mainBroken = board.main.state === 'failed' || board.main.state === 'cancelled'
+      const primaryBlockerOnBoard = board.recovery?.main?.primaryBlocker
+      const predecessorBrokenOnBoard =
+        primaryBlockerOnBoard?.kind === 'predecessor_main_ci' ? primaryBlockerOnBoard : null
+      const mainBroken =
+        board.main.state === 'failed' ||
+        board.main.state === 'cancelled' ||
+        Boolean(predecessorBrokenOnBoard)
       const hasOpenRepairPrOnBoard = board.pulls.some((p) => isRepairLabels(p.labels))
       const takeBuildLineage = mainBroken
         ? await verifyDirectRepairAfterShaLineage(get, root, policy, board.main.sha)
@@ -3343,7 +3515,11 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         ? board.held.filter((r) => r.number === current.number)
         : eligibleReady.filter(
             (r) =>
-              (!mainBroken || isEligibleRepairIssue(r, board.main.sha, repairMode)) &&
+              (!mainBroken ||
+                isEligibleRepairIssue(r, board.main.sha, repairMode) ||
+                (predecessorBrokenOnBoard
+                  ? isEligibleRepairIssue(r, predecessorBrokenOnBoard.sha, repairMode)
+                  : false)) &&
               (!r.assign || worker.capabilities.includes(r.assign)) &&
               r.scope.devices.every((d) => worker.capabilities.includes(d)),
           )
@@ -4107,10 +4283,21 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           'Repository repairMode requires PR repair for failing SHA ' + repairBase.slice(0, 7) + '; direct landing blocked.',
         )
       }
-      if (!isEligibleRepairIssue(live, repairBase, 'direct')) {
+      const { readObservedBoardContext: readObsForValidate } = await import('./fleet.ts')
+      const obsValidate = readObsForValidate(db, repo)
+      const predForValidate =
+        !obsValidate.stale &&
+        obsValidate.context?.predecessorFailure &&
+        obsValidate.context.predecessorFailure.affectedDescendants.includes(repairBase.toLowerCase())
+          ? obsValidate.context.predecessorFailure
+          : null
+      if (
+        !isEligibleRepairIssue(live, repairBase, 'direct') &&
+        !(predForValidate && isEligibleRepairIssue(live, predForValidate.sha, 'direct'))
+      ) {
         throw new CandidateInvalidError(
           'Direct repair issue must declare repair { failingSha, repro, verify } matching ' +
-            repairBase.slice(0, 7) +
+            (predForValidate?.sha ?? repairBase).slice(0, 7) +
             '.',
         )
       }
@@ -4130,7 +4317,17 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         requiredMainWorkflows: policy.requiredMainWorkflows,
         requiredMainChecks: policy.requiredMainChecks,
       })
-      if (tip !== claim.repairBase || (tipChecks.state !== 'failed' && tipChecks.state !== 'cancelled'))
+      const { readObservedBoardContext: readObsForStart } = await import('./fleet.ts')
+      const obsStart = readObsForStart(db, repo)
+      const activePredStart =
+        tipChecks.state === 'pending' &&
+        !obsStart.stale &&
+        obsStart.context?.predecessorFailure &&
+        obsStart.context.predecessorFailure.affectedDescendants.includes(tip.toLowerCase())
+      if (
+        tip !== claim.repairBase ||
+        (tipChecks.state !== 'failed' && tipChecks.state !== 'cancelled' && !activePredStart)
+      )
         throw Error('Failing main SHA changed or recovered. Stop repair worker and reconcile.')
       const openRepairPr = await findOpenRepairPull(get, root)
       if (openRepairPr)
@@ -4157,7 +4354,17 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         requiredMainWorkflows: policy.requiredMainWorkflows,
         requiredMainChecks: policy.requiredMainChecks,
       })
-      if (tip !== own.repairBase || (tipChecks.state !== 'failed' && tipChecks.state !== 'cancelled'))
+      const { readObservedBoardContext: readObsForRenew } = await import('./fleet.ts')
+      const obsRenew = readObsForRenew(db, repo)
+      const activePredRenew =
+        tipChecks.state === 'pending' &&
+        !obsRenew.stale &&
+        obsRenew.context?.predecessorFailure &&
+        obsRenew.context.predecessorFailure.affectedDescendants.includes(tip.toLowerCase())
+      if (
+        tip !== own.repairBase ||
+        (tipChecks.state !== 'failed' && tipChecks.state !== 'cancelled' && !activePredRenew)
+      )
         throw Error('Failing main SHA changed or recovered. Stop repair worker and reconcile.')
       const openRepairPr = await findOpenRepairPull(get, root)
       if (openRepairPr)
@@ -4189,7 +4396,19 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         '. Hold new work until approved.',
     )
   }
-  const mainFailing = tipChecks.sha === tip && (tipChecks.state === 'failed' || tipChecks.state === 'cancelled')
+  const { readObservedBoardContext: readObsForClaim } = await import('./fleet.ts')
+  const obsClaim = readObsForClaim(db, repo)
+  const activePredFailClaim =
+    tipChecks.sha === tip &&
+    (tipChecks.state === 'pending' || tipChecks.state === 'failed' || tipChecks.state === 'cancelled') &&
+    !obsClaim.stale &&
+    obsClaim.context?.predecessorFailure &&
+    obsClaim.context.predecessorFailure.affectedDescendants.includes(tip.toLowerCase())
+      ? obsClaim.context.predecessorFailure
+      : null
+  const mainFailing =
+    (tipChecks.sha === tip && (tipChecks.state === 'failed' || tipChecks.state === 'cancelled')) ||
+    (tipChecks.sha === tip && tipChecks.state === 'pending' && Boolean(activePredFailClaim))
   if (mainFailing) {
     const openRepairPr = await findOpenRepairPull(get, root)
     if (openRepairPr) {
@@ -4204,24 +4423,29 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if (!isRepairLabels(live.labels)) {
       throw Error('Main CI is failing; normal work is held. Only a single scoped bakery:repair issue can be reserved.')
     }
-    if (!isEligibleRepairIssue(live, tip, claimRepairMode)) {
+    const matchesTip = isEligibleRepairIssue(live, tip, claimRepairMode)
+    const matchesPred = activePredFailClaim
+      ? isEligibleRepairIssue(live, activePredFailClaim.sha, claimRepairMode)
+      : false
+    if (!matchesTip && !matchesPred) {
       throw Error(
         (claimRepairMode === 'pull_request'
           ? 'Isolated repair PR reservation requires a bakery:repair issue declaring repair { failingSha, repro, verify } matching failing '
           : 'Direct repair reservation requires a bakery:repair issue declaring repair { failingSha, repro, verify } matching failing ') +
           targetBranch +
           ' ' +
-          tip.slice(0, 7) +
+          (activePredFailClaim?.sha ?? tip).slice(0, 7) +
           '.',
       )
     }
     if (args.repairBase && args.repairBase !== tip) {
-      throw Error('Declared repairBase does not match current failing ' + targetBranch + ' SHA.')
+      throw Error('Declared repairBase does not match current target ' + targetBranch + ' SHA.')
     }
     const { candidates: createQueue } = await import('./candidates.ts')
     if (createQueue(db, repo).hasActiveRepair(tip)) {
       throw Error('Repair candidate already active for failing ' + targetBranch + ' ' + tip.slice(0, 7) + '.')
     }
+    // Always pin stored repairBase to `tip` so atomic single-repair exclusion covers competing workers!
     verifiedRepairBase = tip
     verifiedDelivery = claimRepairMode
   } else if (args.repairBase) {
@@ -4330,6 +4554,163 @@ export function buildTeamView(board: Dashboard, cursor: number) {
   }
 }
 
+// Inspect recent landed predecessor SHAs strictly behind a `pending` target-branch tip (up to `maxPredecessors`
+// within `windowMs`). Stops walking immediately on the first `'passed'` SHA so recovered histories never
+// false-alarm, records append-only original SHA failure audits, and pinpoints the earliest failing predecessor
+// SHA plus all affected descendant SHAs up to `tipSha`.
+export async function detectFailedPredecessorLanding(input: {
+  db: DatabaseSync
+  repo: string
+  tipSha: string
+  candidatesList: readonly {
+    id: string
+    state: string
+    landedSha?: string
+    landedAt?: number
+    claim: { number: number }
+  }[]
+  gitHasAncestor?: (ancestor: string, descendant: string) => boolean
+  checkSha: (sha: string) => Promise<{
+    sha: string
+    state: string
+    problems: { name: string; result: string }[]
+  }>
+  recordOriginalShaFailure?: (
+    candidateId: string,
+    landedSha: string,
+    state: 'failed' | 'cancelled',
+    failingChecks?: readonly string[],
+  ) => void
+  maxPredecessors?: number
+  windowMs?: number
+  now?: number
+}): Promise<PredecessorShaFailure | null> {
+  const tipLc = input.tipSha.trim().toLowerCase()
+  if (!/^[a-f0-9]{40}$/.test(tipLc)) return null
+  const now = input.now ?? Date.now()
+  const cutoff = now - (input.windowMs ?? 2 * 3_600_000)
+  const maxPreds = Math.max(1, Math.min(12, input.maxPredecessors ?? 6))
+
+  type PredEntry = {
+    sha: string
+    landedAt: number
+    candidateIds: string[]
+    issues: Set<number>
+  }
+  const bySha = new Map<string, PredEntry>()
+  const addEntry = (shaRaw: string, landedAt: number, candidateId?: string, issueNum?: number) => {
+    const shaLc = shaRaw.trim().toLowerCase()
+    if (!/^[a-f0-9]{40}$/.test(shaLc) || shaLc === tipLc || landedAt < cutoff) return
+    let cur = bySha.get(shaLc)
+    if (!cur) {
+      cur = { sha: shaLc, landedAt, candidateIds: [], issues: new Set() }
+      bySha.set(shaLc, cur)
+    }
+    if (landedAt > cur.landedAt) cur.landedAt = landedAt
+    if (candidateId && !cur.candidateIds.includes(candidateId)) cur.candidateIds.push(candidateId)
+    if (typeof issueNum === 'number' && issueNum > 0) cur.issues.add(issueNum)
+  }
+
+  for (const c of input.candidatesList) {
+    if ((c.state === 'landed' || c.state === 'complete') && c.landedSha) {
+      addEntry(c.landedSha, c.landedAt ?? now, c.id, c.claim.number)
+    }
+  }
+  const hasTrainRunsTable = Boolean(
+    input.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='train_runs'").get(),
+  )
+  if (hasTrainRunsTable) {
+    const rows = input.db
+      .prepare("SELECT payload, updated_at FROM train_runs WHERE repo=? AND state='landed' AND updated_at >= ? ORDER BY updated_at DESC LIMIT 16")
+      .all(input.repo.toLowerCase(), cutoff) as { payload: string; updated_at: number }[]
+    for (const r of rows) {
+      try {
+        const run = JSON.parse(String(r.payload)) as { mergeSha?: string; riders?: { number: number }[] }
+        if (run.mergeSha) {
+          const riders = Array.isArray(run.riders) ? run.riders : []
+          if (!riders.length) addEntry(run.mergeSha, Number(r.updated_at))
+          for (const rider of riders) addEntry(run.mergeSha, Number(r.updated_at), undefined, rider.number)
+        }
+      } catch {
+        // Ignore malformed legacy row.
+      }
+    }
+  }
+
+  const ordered = [...bySha.values()]
+    .sort((a, b) => b.landedAt - a.landedAt)
+    .filter((entry) => {
+      if (!input.gitHasAncestor) return true
+      try {
+        return input.gitHasAncestor(entry.sha, tipLc)
+      } catch {
+        return false
+      }
+    })
+    .slice(0, maxPreds)
+
+  if (!ordered.length) return null
+
+  const traversedNewer: string[] = [tipLc]
+  let earliestFailed: {
+    sha: string
+    state: 'failed' | 'cancelled'
+    failingChecks: string[]
+    suspectIssues: number[]
+    affectedDescendants: string[]
+  } | null = null
+
+  for (const entry of ordered) {
+    let checked: { sha: string; state: string; problems: { name: string; result: string }[] }
+    try {
+      checked = await input.checkSha(entry.sha)
+    } catch (err) {
+      if (earliestFailed) break
+      throw err instanceof Error ? err : Error('predecessor_check_indeterminate:' + entry.sha.slice(0, 7))
+    }
+    if (checked.sha.trim().toLowerCase() !== entry.sha || checked.state === 'unknown') {
+      if (earliestFailed) break
+      throw Error('predecessor_check_indeterminate:' + entry.sha.slice(0, 7))
+    }
+    if (checked.state === 'passed') {
+      // Any failure older than a verified green SHA has already been repaired!
+      break
+    }
+    if (checked.state === 'failed' || checked.state === 'cancelled') {
+      const failingChecks = [
+        ...new Set(
+          checked.problems
+            .filter((p) => !['pending', 'success', 'neutral', 'skipped'].includes(p.result.toLowerCase()))
+            .map((p) => p.name),
+        ),
+      ]
+      if (input.recordOriginalShaFailure) {
+        for (const cid of entry.candidateIds) {
+          try {
+            input.recordOriginalShaFailure(cid, entry.sha, checked.state, failingChecks)
+          } catch {
+            // Best-effort append-only original SHA failure audit.
+          }
+        }
+      }
+      earliestFailed = {
+        sha: entry.sha,
+        state: checked.state,
+        failingChecks,
+        suspectIssues: [...entry.issues].sort((a, b) => a - b),
+        affectedDescendants: [...traversedNewer],
+      }
+    }
+    traversedNewer.push(entry.sha)
+  }
+
+  if (!earliestFailed) return null
+  return {
+    ...earliestFailed,
+    detectedAt: now,
+  }
+}
+
 export function dashboard(
   repo: string,
   authority: string,
@@ -4352,6 +4733,7 @@ export function dashboard(
     orchestratorConsumer?: ObservedOrchestratorConsumer
     orchestratorState?: ExternalOrchestratorState
     directRepairAfterShaLineage?: RepairAfterShaLineage
+    predecessorFailure?: PredecessorShaFailure | null
     pauseObserved?: boolean
     callCancelled?: boolean
     localPoolLocks?: ReadonlyMap<string, { slot: string; pid: number; acquiredAt: number; poolFile: string }>
@@ -4696,14 +5078,15 @@ export function dashboard(
     const scopeWarnings = companionRules.length
       ? checkScopeCompanions(i.scope?.paths, companionRules, pullsWithFiles)
       : []
-    const requiredConsumers = consumerRules.length
-      ? requiredConsumersFor(i.scope?.paths, consumerRules).consumers
-      : []
+    const consumerReq = consumerRules.length
+      ? requiredConsumersFor(i.scope?.paths, consumerRules)
+      : { consumers: [], requiredTests: [] }
     return {
       ...i,
       track: issueTrack(i),
       ...(scopeWarnings.length ? { scopeWarnings } : {}),
-      ...(requiredConsumers.length ? { requiredConsumers } : {}),
+      ...(consumerReq.consumers.length ? { requiredConsumers: consumerReq.consumers } : {}),
+      ...(consumerReq.requiredTests.length ? { requiredConsumerTests: consumerReq.requiredTests } : {}),
     }
   })
   const held = waiting.map((wait) => {
@@ -5152,32 +5535,54 @@ export function dashboard(
     hasOpenRepairPull: repairPulls.length > 0,
     directRepairAfterShaLineage: options?.directRepairAfterShaLineage,
   })
+  const effectivePredecessorFailure =
+    main === 'pending' &&
+    options?.predecessorFailure &&
+    options.predecessorFailure.affectedDescendants.some(
+      (s) => s.toLowerCase() === delivery.main.sha.toLowerCase(),
+    )
+      ? options.predecessorFailure
+      : null
+  const mainEffectivelyFailed =
+    main === 'failed' || main === 'cancelled' || Boolean(effectivePredecessorFailure)
+  const repairTargetShaSet = new Set([
+    delivery.main.sha.toLowerCase(),
+    ...(effectivePredecessorFailure ? [effectivePredecessorFailure.sha.toLowerCase()] : []),
+  ])
   const suspectLandings = [
     ...(direct?.candidates ?? [])
-      .filter((c) => c.landedSha && c.landedSha.toLowerCase() === delivery.main.sha.toLowerCase())
+      .filter((c) => c.landedSha && repairTargetShaSet.has(c.landedSha.toLowerCase()))
       .map((c) => ({ number: c.number, candidateId: c.id, landedSha: c.landedSha! })),
     ...(direct?.postMergeAudits ?? [])
-      .filter((a) => a.audit.originalLandedSha.toLowerCase() === delivery.main.sha.toLowerCase())
+      .filter((a) => repairTargetShaSet.has(a.audit.originalLandedSha.toLowerCase()))
       .map((a) => ({ number: a.number, candidateId: a.candidateId, landedSha: a.audit.originalLandedSha })),
   ].filter((item, idx, arr) => arr.findIndex((x) => x.number === item.number && x.candidateId === item.candidateId) === idx)
   const hasActiveRepairCandidate = Boolean(
     direct?.candidates.some(
-      (c) => c.repair && c.repairBase === delivery.main.sha && (c.state === 'queued' || c.state === 'batched'),
+      (c) =>
+        c.repair &&
+        Boolean(c.repairBase && repairTargetShaSet.has(c.repairBase.toLowerCase())) &&
+        (c.state === 'queued' || c.state === 'batched'),
     ),
   )
-  const hasActiveRepairReservation = claims.some((c) => !c.candidate && c.repairBase === delivery.main.sha)
+  const hasActiveRepairReservation = claims.some(
+    (c) => !c.candidate && Boolean(c.repairBase && repairTargetShaSet.has(c.repairBase.toLowerCase())),
+  )
   const hasActiveRepair = hasActiveRepairCandidate || hasActiveRepairReservation || repairPulls.length > 0
-  const readyRepair =
-    main === 'failed' || main === 'cancelled'
-      ? [...ready, ...held.filter((h) => h.reason === 'capacity')].find((r) =>
-          isEligibleRepairIssue(r, delivery.main.sha, boardRepairMode),
-        )
-      : undefined
+  const readyRepair = mainEffectivelyFailed
+    ? [...ready, ...held.filter((h) => h.reason === 'capacity')].find(
+        (r) =>
+          isEligibleRepairIssue(r, delivery.main.sha, boardRepairMode) ||
+          (effectivePredecessorFailure
+            ? isEligibleRepairIssue(r, effectivePredecessorFailure.sha, boardRepairMode)
+            : false),
+      )
+    : undefined
   const repairContractTemplate =
-    (main === 'failed' || main === 'cancelled') && !hasActiveRepair && !readyRepair
+    mainEffectivelyFailed && !hasActiveRepair && !readyRepair
       ? {
           label: 'bakery:repair' as const,
-          failingSha: delivery.main.sha,
+          failingSha: effectivePredecessorFailure?.sha ?? delivery.main.sha,
           delivery: boardRepairMode,
           requiredFields: ['scope.paths', 'repair.failingSha', 'repair.repro', 'repair.verify'] as const,
         }
@@ -5194,7 +5599,24 @@ export function dashboard(
           ...(suspectLandings.length ? { suspectLandings } : {}),
           ...(repairContractTemplate ? { repairContractTemplate } : {}),
         }
-      : null
+      : effectivePredecessorFailure
+        ? {
+            kind: 'predecessor_main_ci' as const,
+            sha: effectivePredecessorFailure.sha,
+            tipSha: delivery.main.sha,
+            state: effectivePredecessorFailure.state,
+            effectiveRepairMode: boardRepairMode,
+            failingChecks: effectivePredecessorFailure.failingChecks.map((name) => ({
+              name,
+              result: effectivePredecessorFailure.state,
+              url: '',
+            })),
+            affectedDescendants: effectivePredecessorFailure.affectedDescendants,
+            repairPulls,
+            ...(suspectLandings.length ? { suspectLandings } : {}),
+            ...(repairContractTemplate ? { repairContractTemplate } : {}),
+          }
+        : null
 
   const externalApprovalCount = pulls.filter(
     (p) =>
@@ -5208,21 +5630,22 @@ export function dashboard(
   const batchHoldReason = (
     b: NonNullable<DirectSnapshot>['batches'][number],
     unclaimed: string[],
-  ): 'main_ci_failed' | 'main_ci_action_required' | 'final_gate_awaits_main_ci' | 'repair_not_needed' | null => {
+  ): 'main_ci_failed' | 'predecessor_sha_failed' | 'main_ci_action_required' | 'final_gate_awaits_main_ci' | 'repair_not_needed' | null => {
     if (b.state !== 'checking' || b.blockReason || !chainedBatches.has(b.id) || !unclaimed.length) return null
     if (b.repair) {
       if (main === 'passed') return 'repair_not_needed'
       if (boardRepairMode === 'pull_request') return 'main_ci_failed'
       if (
-        b.repairBase === delivery.main.sha &&
+        Boolean(b.repairBase && repairTargetShaSet.has(b.repairBase.toLowerCase())) &&
         b.parent === delivery.main.sha &&
-        (main === 'failed' || main === 'cancelled')
+        mainEffectivelyFailed
       )
         return null
       return 'final_gate_awaits_main_ci'
     }
     if (main === 'failed' || main === 'cancelled') return 'main_ci_failed'
     if (main === 'action_required') return 'main_ci_action_required'
+    if (effectivePredecessorFailure) return 'predecessor_sha_failed'
     const ownPendingLanding =
       Boolean(direct?.continuousLanding) &&
       Boolean(direct?.lastLandedHead) &&
@@ -5235,11 +5658,22 @@ export function dashboard(
     !uncertain && authority === 'local-coordinator-only' && direct
       ? direct.batches
           .filter((b) => b.state === 'checking' && !b.blockReason && chainedBatches.has(b.id))
-          .map((b) => {
+          .flatMap((b) => {
             const unclaimed = b.missing.filter((g) => !b.checks.some((c) => c.gate === g && c.outcome === 'active'))
-            return { batch: b, unclaimed, hold: batchHoldReason(b, unclaimed) }
+            if (!unclaimed.length) return []
+            const hold = batchHoldReason(b, unclaimed)
+            // When isolating a broken predecessor-SHA descendant chain, keep independent `review` gates
+            // running on existing batches while holding non-review platform checks on the broken chain!
+            if (hold === 'predecessor_sha_failed' && !b.repair) {
+              const reviewOnly = unclaimed.filter((g) => g === 'review')
+              const nonReview = unclaimed.filter((g) => g !== 'review')
+              return [
+                ...(reviewOnly.length ? [{ batch: b, unclaimed: reviewOnly, hold: null }] : []),
+                ...(nonReview.length ? [{ batch: b, unclaimed: nonReview, hold }] : []),
+              ]
+            }
+            return [{ batch: b, unclaimed, hold }]
           })
-          .filter((entry) => entry.unclaimed.length > 0)
       : []
   const heldNormalGates = new Set(
     candidatesToCheck.filter((entry) => entry.hold !== null && !entry.batch.repair).flatMap((entry) => entry.unclaimed),
@@ -5261,14 +5695,14 @@ export function dashboard(
   const heldVerify = candidatesToCheck.find((entry) => entry.hold !== null)
 
   const mainBlocksWrites = isDirectFleet(direct)
-    ? main !== 'passed' && main !== 'pending'
+    ? main !== 'passed' && (main !== 'pending' || Boolean(effectivePredecessorFailure))
     : main !== 'passed'
   const runnableVerifications = actionableCandidates.reduce((sum, entry) => sum + entry.unclaimed.length, 0)
   const runnableBuilds =
     !uncertain && authority === 'local-coordinator-only'
       ? !mainBlocksWrites
         ? ready.length
-        : (main === 'failed' || main === 'cancelled') && readyRepair && !hasActiveRepair
+        : mainEffectivelyFailed && readyRepair && !hasActiveRepair
           ? 1
           : 0
       : 0
@@ -5594,7 +6028,7 @@ export function dashboard(
               status: 'active_train',
               reason: `active_official_train_${options.activeTrain.state}:${options.activeTrain.trainBranch}`,
             }
-          : main === 'failed' || main === 'cancelled' || main === 'action_required'
+          : main === 'failed' || main === 'cancelled' || main === 'action_required' || Boolean(effectivePredecessorFailure)
             ? boardRepairMode === 'direct' &&
               (Boolean(readyRepair) ||
                 hasActiveRepairCandidate ||
@@ -5602,9 +6036,17 @@ export function dashboard(
               ? {
                   allowed: true,
                   status: 'repair_only',
-                  reason: 'direct_repair_landing_allowed_normal_landings_held',
+                  reason: effectivePredecessorFailure
+                    ? `predecessor_sha_failed:${effectivePredecessorFailure.sha.slice(0, 7)}:repair_only`
+                    : 'direct_repair_landing_allowed_normal_landings_held',
                 }
-              : { allowed: false, status: 'blocked_main_ci', reason: 'main_ci_blocked' }
+              : {
+                  allowed: false,
+                  status: 'blocked_main_ci',
+                  reason: effectivePredecessorFailure
+                    ? `predecessor_sha_failed:${effectivePredecessorFailure.sha.slice(0, 7)}`
+                    : 'main_ci_blocked',
+                }
             : main === 'pending' && mainPushQueueState && !mainPushQueueState.safeToAdvance
               ? {
                   allowed: false,
@@ -5641,25 +6083,29 @@ export function dashboard(
       ? 'paused'
       : !mainBlocksWrites
         ? 'normal'
-        : (main === 'failed' || main === 'cancelled') && readyRepair && !hasActiveRepair
+        : mainEffectivelyFailed && readyRepair && !hasActiveRepair
           ? 'repair_only'
           : 'paused',
     runnableCount: runnableBuilds,
     reason: globalHoldReason
       ? globalHoldReason
       : shouldDispatchWrite
-        ? main === 'pending'
-          ? 'main_ci_pending_parallel_builds_allowed'
-          : main === 'failed' || main === 'cancelled'
-            ? 'repair_only_build_runnable_normal_writes_held'
-            : 'runnable_builds_available'
-        : main === 'pending' && mainBlocksWrites
-          ? 'waiting_on_main_ci'
-          : main === 'failed' || main === 'cancelled' || main === 'action_required'
-            ? 'main_ci_blocked_normal_writes_held'
-            : runnableBuilds > 0 && enrolledSlots > 0
-              ? 'no_matching_idle_build_slot'
-              : 'no_ready_builds',
+        ? effectivePredecessorFailure
+          ? 'predecessor_sha_failed_repair_only_build_runnable'
+          : main === 'pending'
+            ? 'main_ci_pending_parallel_builds_allowed'
+            : main === 'failed' || main === 'cancelled'
+              ? 'repair_only_build_runnable_normal_writes_held'
+              : 'runnable_builds_available'
+        : effectivePredecessorFailure
+          ? 'predecessor_sha_failed_normal_writes_held'
+          : main === 'pending' && mainBlocksWrites
+            ? 'waiting_on_main_ci'
+            : main === 'failed' || main === 'cancelled' || main === 'action_required'
+              ? 'main_ci_blocked_normal_writes_held'
+              : runnableBuilds > 0 && enrolledSlots > 0
+                ? 'no_matching_idle_build_slot'
+                : 'no_ready_builds',
   }
 
   const verificationLane: {
@@ -5672,14 +6118,16 @@ export function dashboard(
     reason: globalHoldReason
       ? globalHoldReason
       : shouldDispatchVerify
-        ? main === 'pending'
-          ? 'main_ci_pending_speculative_verification_allowed'
-          : main === 'failed' || main === 'cancelled'
-            ? 'repair_verification_runnable'
-            : 'runnable_verifications_available'
+        ? effectivePredecessorFailure
+          ? 'predecessor_sha_failed_independent_review_and_repair_verification_runnable'
+          : main === 'pending'
+            ? 'main_ci_pending_speculative_verification_allowed'
+            : main === 'failed' || main === 'cancelled'
+              ? 'repair_verification_runnable'
+              : 'runnable_verifications_available'
         : runnableVerifications > 0 && enrolledSlots > 0
           ? 'no_matching_idle_verifier_slot'
-          : main === 'failed' || main === 'cancelled' || main === 'action_required'
+          : main === 'failed' || main === 'cancelled' || main === 'action_required' || Boolean(effectivePredecessorFailure)
             ? 'no_runnable_verifications_during_main_hold'
             : 'no_runnable_verifications',
   }
@@ -5711,6 +6159,17 @@ export function dashboard(
     implementation: implementationLane,
     verification: verificationLane,
     readOnly: readOnlyLane,
+    ...(effectivePredecessorFailure
+      ? {
+          isolatedDescendantChain: {
+            failingPredecessorSha: effectivePredecessorFailure.sha,
+            affectedDescendants: effectivePredecessorFailure.affectedDescendants,
+            suspectIssues: effectivePredecessorFailure.suspectIssues,
+            repairPrioritized: true as const,
+            independentReviewAllowed: true as const,
+          },
+        }
+      : {}),
   }
 
   const saturation = {

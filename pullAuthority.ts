@@ -2,8 +2,9 @@ import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import type { PullSummary } from './delivery.ts'
 import type { RepoPolicy } from './repoPolicy.ts'
-import { isExcludedPull } from './repoPolicy.ts'
+import { consumerVerificationIdRe, isExcludedPull } from './repoPolicy.ts'
 import { recordObservedAuthorityEvents, slotHost } from './telemetry.ts'
+import { missingRequiredTestCitations, requiredConsumersFor } from './triage.ts'
 import type { Approval, RepairAudit, TrainAuthorityResult } from './train.ts'
 import { readTrainAuthority } from './train.ts'
 
@@ -77,6 +78,7 @@ export const pullVerdictInputSchema = z.strictObject({
     ),
   verifiedFiles: z.array(safeRelativeFileSchema).min(1).max(64),
   checksObserved: z.array(safeCheckObservedSchema).min(1).max(32),
+  verifiedConsumers: z.array(z.string().trim().regex(consumerVerificationIdRe)).max(32).optional(),
   failingSha: z.string().regex(sha40Re).optional(),
   rootCauseVerified: z.boolean().optional(),
   scopeBounded: z.boolean().optional(),
@@ -104,6 +106,7 @@ export type StoredPullVerdict = {
   summary: string
   verifiedFiles: string[]
   checksObserved: string[]
+  verifiedConsumers?: string[]
   failingSha?: string
   rootCauseVerified?: boolean
   scopeBounded?: boolean
@@ -454,7 +457,15 @@ export function recordPullVerdict(input: {
   repo: string
   authenticatedSlot: EnrolledSlotDescriptor
   allSlots: readonly EnrolledSlotDescriptor[]
-  policy: Pick<RepoPolicy, 'trainPolicy' | 'trainApprovalMode' | 'trainReviewerSlots' | 'repairAuditorSlots' | 'excludePullLabels'>
+  policy: Pick<
+    RepoPolicy,
+    | 'trainPolicy'
+    | 'trainApprovalMode'
+    | 'trainReviewerSlots'
+    | 'repairAuditorSlots'
+    | 'excludePullLabels'
+    | 'consumerVerificationRules'
+  >
   main: { branch: string; sha: string; state: string }
   pr: PullSummary
   args: PullVerdictInput
@@ -603,6 +614,30 @@ export function recordPullVerdict(input: {
     } else if (!fastPassed) {
       throw Error(`PR #${pr.number} checks have not passed on exact head ${pr.head.slice(0, 7)}.`)
     }
+
+    if (parsed.kind === 'approve' && policy.consumerVerificationRules?.length) {
+      const consumerReq = requiredConsumersFor(pr.files, policy.consumerVerificationRules, 'review')
+      if (consumerReq.consumers.length) {
+        const attested = new Set((parsed.verifiedConsumers ?? []).map((c) => c.toLowerCase()))
+        const missing = consumerReq.consumers.filter((c) => !attested.has(c.toLowerCase()))
+        if (missing.length) {
+          throw Error(
+            `Missing required consumer verification(s) for PR #${pr.number} review approval: ${missing.join(', ')}. Attest verifiedConsumers after confirming required downstream consumer checks.`,
+          )
+        }
+      }
+      if (consumerReq.requiredTests.length) {
+        const missingTests = missingRequiredTestCitations(
+          [parsed.summary, ...parsed.checksObserved],
+          consumerReq.requiredTests,
+        )
+        if (missingTests.length) {
+          throw Error(
+            `Missing required consumer test evidence for PR #${pr.number} review approval: ${missingTests.join(', ')}. Cite each required consumer test path in summary or checksObserved.`,
+          )
+        }
+      }
+    }
   } else if (parsed.kind === 'repair_audit' && !isRepairPr) {
     throw Error('repair_audit applies only to pull requests carrying a repair label.')
   }
@@ -692,6 +727,9 @@ export function recordPullVerdict(input: {
         summary: parsed.summary.trim(),
         verifiedFiles: [...new Set(parsed.verifiedFiles)],
         checksObserved: [...new Set(parsed.checksObserved)],
+        ...(parsed.verifiedConsumers?.length
+          ? { verifiedConsumers: [...new Set(parsed.verifiedConsumers.map((c) => c.trim()).filter(Boolean))] }
+          : {}),
         ...(parsed.failingSha ? { failingSha: parsed.failingSha.toLowerCase() } : {}),
         ...(parsed.rootCauseVerified !== undefined ? { rootCauseVerified: parsed.rootCauseVerified } : {}),
         ...(parsed.scopeBounded !== undefined ? { scopeBounded: parsed.scopeBounded } : {}),
@@ -861,7 +899,11 @@ export function evaluateBakeryPullAuthority(
   pulls: readonly PullSummary[],
   policy: Pick<
     RepoPolicy,
-    'trainApprovalMode' | 'trainReviewerSlots' | 'repairAuditorSlots' | 'excludePullLabels'
+    | 'trainApprovalMode'
+    | 'trainReviewerSlots'
+    | 'repairAuditorSlots'
+    | 'excludePullLabels'
+    | 'consumerVerificationRules'
   >,
   slots: readonly EnrolledSlotDescriptor[],
 ): { approvals: Approval[]; repairAudits: RepairAudit[] } {
@@ -952,6 +994,22 @@ export function evaluateBakeryPullAuthority(
       if (!isSubstantiveVerdictSummary(row.summary) || !row.checksObserved.length) continue
 
       if (row.kind === 'approve') {
+        let consumerOk = true
+        if (policy.consumerVerificationRules?.length) {
+          const consumerReq = requiredConsumersFor(pr.files, policy.consumerVerificationRules, 'review')
+          if (consumerReq.consumers.length) {
+            const attested = new Set((row.verifiedConsumers ?? []).map((c) => c.toLowerCase()))
+            if (!consumerReq.consumers.every((c) => attested.has(c.toLowerCase()))) consumerOk = false
+          }
+          if (
+            consumerOk &&
+            consumerReq.requiredTests.length &&
+            missingRequiredTestCitations([row.summary, ...row.checksObserved], consumerReq.requiredTests).length
+          ) {
+            consumerOk = false
+          }
+        }
+        if (!consumerOk) continue
         const eligible = isSlotEligibleReviewer(liveSlot, policy)
         approvals.push({
           number: pr.number,
@@ -1009,6 +1067,7 @@ export async function readEffectiveTrainAuthority(
     | 'trainReviewerSlots'
     | 'repairAuditorSlots'
     | 'excludePullLabels'
+    | 'consumerVerificationRules'
   >,
   slots: readonly EnrolledSlotDescriptor[],
 ): Promise<TrainAuthorityResult> {

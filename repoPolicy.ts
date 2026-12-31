@@ -114,6 +114,13 @@ export const scopeCompanionRuleSchema = z
   )
 export type ScopeCompanionRule = z.infer<typeof scopeCompanionRuleSchema>
 
+const safeManifestSegmentRe = /^[a-z0-9._@+-]+$/i
+const isSafeRelativeManifestPath = (p: string) =>
+  !p.startsWith('/') &&
+  !p.endsWith('/') &&
+  !p.includes('//') &&
+  p.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..' && safeManifestSegmentRe.test(seg))
+
 export const consumerVerificationIdRe = /^[a-z0-9][a-z0-9_.:/-]{0,63}$/i
 
 export const consumerVerificationRuleSchema = z.object({
@@ -121,17 +128,22 @@ export const consumerVerificationRuleSchema = z.object({
   whenPathMatches: regexPatternSchema(256),
   excludePathMatches: regexPatternSchema(256).optional(),
   requiredConsumers: z.array(z.string().trim().regex(consumerVerificationIdRe)).min(1).max(32),
+  requiredTests: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .max(256)
+        .refine(isSafeRelativeManifestPath, 'requiredTests entries must be safe repository-relative file paths'),
+    )
+    .min(1)
+    .max(16)
+    .optional(),
   gates: z.array(gateNameSchema).min(1).max(16).optional(),
   hint: z.string().trim().min(1).max(240),
 })
 export type ConsumerVerificationRule = z.infer<typeof consumerVerificationRuleSchema>
-
-const safeManifestSegmentRe = /^[a-z0-9._@+-]+$/i
-const isSafeRelativeManifestPath = (p: string) =>
-  !p.startsWith('/') &&
-  !p.endsWith('/') &&
-  !p.includes('//') &&
-  p.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..' && safeManifestSegmentRe.test(seg))
 
 export const toolCacheRuleSchema = z.object({
   name: z.string().regex(/^[a-z][a-z0-9_-]{0,47}$/),

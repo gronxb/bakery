@@ -174,17 +174,21 @@ export function frame(
       })),
     }
   }
+  const primaryBlocker = board.recovery?.main?.primaryBlocker
+  const predecessorBlocked = primaryBlocker?.kind === 'predecessor_main_ci'
   const mainBlocksSwarm = isDirectFleet(board.direct)
-    ? main.state !== 'passed' && main.state !== 'pending'
+    ? (main.state !== 'passed' && main.state !== 'pending') || predecessorBlocked
     : main.state !== 'passed'
   if (mainBlocksSwarm) {
-    const primary = board.recovery?.main?.primaryBlocker
+    const primary = primaryBlocker
     briefs.push({
       kind: 'inspect_main',
       readOnly: true,
-      base: main.sha,
+      base: primary?.sha ?? main.sha,
       branch,
-      checks: main.problems,
+      checks: main.problems.length
+        ? main.problems
+        : (primary?.failingChecks ?? []).map((c) => ({ kind: 'check_run', id: 0, ...c })),
       ...(primary?.effectiveRepairMode ? { effectiveRepairMode: primary.effectiveRepairMode } : {}),
       ...(primary?.suspectLandings?.length ? { suspectLandings: primary.suspectLandings } : {}),
       ...(primary?.repairContractTemplate ? { repairContractTemplate: primary.repairContractTemplate } : {}),

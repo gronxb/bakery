@@ -3730,14 +3730,14 @@ test('official train PR/squash titles follow Conventional Commits and legacy wri
     assert.equal(staged.run.trainNumber, 260)
     assert.equal(staged.run.titleFormatVersion, TRAIN_TITLE_FORMAT_VERSION)
     assert.equal(staged.run.recoveredFromWriterMetadataFailureOf, 1)
-    assert.equal(openedPulls[0]?.title, 'fix(train): repair main via #1673 [train 260]')
+    assert.equal(openedPulls[0]?.title, 'fix(starters): repair starter logo motion (#1673) [train 260]')
     assert.match(openedPulls[0]!.title, conventionalRe)
 
     const landed = await stepTrain(db, repo, deps)
     assert.equal(landed.action, 'landed_train')
     assert.equal(mergedCalls.length, 1)
     assert.equal(mergedCalls[0]?.mergeMethod, 'squash')
-    assert.equal(mergedCalls[0]?.commitTitle, 'fix(train): repair main via #1673 [train 260] (#1675)')
+    assert.equal(mergedCalls[0]?.commitTitle, 'fix(starters): repair starter logo motion (#1673) [train 260] (#1675)')
     assert.match(mergedCalls[0]!.commitTitle!, conventionalRe)
     assert.match(mergedCalls[0]!.commitTitle!, /\(#1675\)$/)
   }
@@ -5447,4 +5447,664 @@ test('50 PR/h official train pipelining: real git exact-tree promotion, disjoint
   assert.equal(bundled.meets50TrainRidersPerHour, true)
   assert.equal(bundled.meets50GithubMergedPrsPerHour, false)
   assert.ok(bundled.throughputPerHour.githubMergedPulls < 50)
+})
+
+test('declarative consumer requiredTests enforcement, immediate predecessor-SHA failure isolation with independent review continuity, and readable restacked/train commit titles', async (t) => {
+  const { execFileSync } = await import('node:child_process')
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { candidates: makeCandidates } = await import('../candidates.ts')
+  const { dashboard, detectFailedPredecessorLanding } = await import('../coordinator.ts')
+  const { integrate: runIntegrate, landingGit } = await import('../landing.ts')
+  const { recordPullVerdict } = await import('../pullAuthority.ts')
+  const { reservations } = await import('../queue.ts')
+  const { repoPolicySchema } = await import('../repoPolicy.ts')
+  const { formatOfficialTrainTitle } = await import('../trainWriter.ts')
+
+  const repo = 'acme/widget'
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+
+  // 1. Declarative consumerVerificationRules with requiredTests (fail-closed on candidate_report AND pull_verdict).
+  const parsedPolicy = repoPolicySchema.parse({
+    repo,
+    trainPolicy: true,
+    trainApprovalMode: 'independent_subagent',
+    trainReviewerSlots: ['air-macbook-1'],
+    consumerVerificationRules: [
+      {
+        name: 'core-cli-contract',
+        whenPathMatches: '^packages/core/src/.*\\.ts$',
+        gates: ['linux', 'review'],
+        requiredConsumers: ['cli-core-missing-members'],
+        requiredTests: ['packages/cli/test/core-missing-members.test.ts'],
+        hint: 'Run packages/cli/test/core-missing-members.test.ts and cite result.',
+      },
+    ],
+  })
+  const jobs = reservations(db, repo)
+  const queue = makeCandidates(db, repo, {
+    gates: ['review', 'linux'],
+    consumerRules: parsedPolicy.consumerVerificationRules,
+  })
+  const ticket1662 = {
+    number: 1662,
+    title: 'feat(core): adjust contract exports',
+    url: `https://github.com/${repo}/issues/1662`,
+    revision: 'rev-1662',
+    group: 'Todo',
+    workflow: 'ready',
+    stage: 'Todo',
+    labels: ['bakery:ready'],
+    assign: null,
+    owners: [],
+    children: 0,
+    scope: { paths: ['packages/core/src/exports.ts'], devices: [], dependsOn: [] },
+  }
+  const c1662 = jobs.claim(
+    [ticket1662 as never],
+    1662,
+    'macmini-1@u1',
+    '11111111-1111-4111-8111-111111111662',
+    'rev-1662',
+    ticket1662.scope,
+  )
+  const shaBase = 'a'.repeat(40)
+  const shaCand = 'b'.repeat(40)
+  const candId = queue.submit(c1662, shaCand, shaBase, {
+    files: ['packages/core/src/exports.ts'],
+  })
+  const batch = queue.stageBatch({
+    candidateIds: [candId],
+    parent: shaBase,
+    head: shaCand,
+    commits: { [candId]: shaCand },
+    core: false,
+  })
+  const linuxTake = queue.take('boat-linux-1@u2', '22222222-2222-4222-8222-222222221662', ['linux'])
+  assert.ok(linuxTake)
+  // Attesting verifiedConsumers WITHOUT citing required test path in evidence MUST fail closed!
+  assert.throws(
+    () =>
+      queue.report(
+        'boat-linux-1@u2',
+        linuxTake.fence,
+        batch.head,
+        'pass',
+        12,
+        'ran pnpm test on core package',
+        { verifiedConsumers: ['cli-core-missing-members'] },
+      ),
+    /Missing required consumer test evidence.*core-missing-members\.test\.ts/,
+  )
+  // Citing exact consumer test path in evidence + attesting verifiedConsumers succeeds!
+  assert.equal(
+    queue.report(
+      'boat-linux-1@u2',
+      linuxTake.fence,
+      batch.head,
+      'pass',
+      13,
+      'passed packages/cli/test/core-missing-members.test.ts (8/8) and core suite',
+      { verifiedConsumers: ['cli-core-missing-members'] },
+    ),
+    'pass',
+  )
+
+  // PR review pull_verdict also enforces review-scoped consumerVerificationRules fail-closed!
+  const slots = [
+    { slot: 'macmini-1@u1', device: 'macmini', roles: ['build'], revoked: false },
+    { slot: 'air-macbook-1@u2', device: 'air-macbook', roles: ['review'], revoked: false },
+  ]
+  const committedAt = new Date(Date.now() - 60_000).toISOString()
+  const prContract = {
+    number: 1662,
+    title: 'feat(core): adjust contract exports',
+    url: `https://github.com/${repo}/pull/1662`,
+    author: 'alice',
+    draft: false,
+    head: shaCand,
+    headAt: committedAt,
+    headPushedAt: committedAt,
+    base: shaBase,
+    target: 'main',
+    source: 'feat/1662',
+    labels: [] as string[],
+    files: ['packages/core/src/exports.ts'],
+    issues: [1662],
+    review: 'REVIEW_REQUIRED',
+    mergeable: 'MERGEABLE',
+    train: { fast: 'passed', scope: 'fast', previousFailure: false },
+  }
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: slots[1],
+        allSlots: slots,
+        policy: parsedPolicy,
+        main: { branch: 'main', sha: shaBase, state: 'passed' },
+        pr: prContract as never,
+        args: {
+          requestId: '33333333-3333-4333-8333-333333331662',
+          number: 1662,
+          kind: 'approve',
+          verdict: 'pass',
+          head: shaCand,
+          base: shaBase,
+          target: 'main',
+          summary: 'Verified core exports refactor and typecheck cleanly across core module.',
+          verifiedFiles: ['packages/core/src/exports.ts'],
+          checksObserved: ['CI gate'],
+          stopped: true,
+        },
+      }),
+    /Missing required consumer verification\(s\)/,
+  )
+  const prPass = recordPullVerdict({
+    db,
+    repo,
+    authenticatedSlot: slots[1],
+    allSlots: slots,
+    policy: parsedPolicy,
+    main: { branch: 'main', sha: shaBase, state: 'passed' },
+    pr: prContract as never,
+    args: {
+      requestId: '33333333-3333-4333-8333-333333331663',
+      number: 1662,
+      kind: 'approve',
+      verdict: 'pass',
+      head: shaCand,
+      base: shaBase,
+      target: 'main',
+      summary: 'Verified core exports and confirmed core-missing-members.test.ts passed cleanly.',
+      verifiedFiles: ['packages/core/src/exports.ts'],
+      checksObserved: ['CI gate'],
+      verifiedConsumers: ['cli-core-missing-members'],
+      stopped: true,
+    },
+  })
+  assert.equal(prPass.recorded, true)
+
+  // 2. Predecessor-SHA failure detection: pinpoints ce022120 under pending tip 2069a6ea,
+  //    stops walking at a green recovery SHA (zero false alarms), isolates ONLY broken descendant writes/platform gates,
+  //    prioritizes repair, and keeps independent review running!
+  const predSha = 'c'.repeat(40)
+  const tipSha = 'd'.repeat(40)
+  const greenRepairSha = 'e'.repeat(40)
+  const afterGreenTipSha = 'f'.repeat(40)
+  const recordedAudits: { id: string; sha: string; state: string }[] = []
+  const detected = await detectFailedPredecessorLanding({
+    db,
+    repo,
+    tipSha,
+    candidatesList: [
+      { id: 'cand-1662', state: 'landed', landedSha: predSha, landedAt: Date.now() - 120_000, claim: { number: 1662 } },
+      { id: 'cand-1669', state: 'landed', landedSha: tipSha, landedAt: Date.now() - 30_000, claim: { number: 1669 } },
+    ],
+    gitHasAncestor: () => true,
+    checkSha: async (s) =>
+      s === predSha
+        ? { sha: predSha, state: 'failed', problems: [{ name: 'Linux 3/8', result: 'failure' }] }
+        : { sha: s, state: 'pending', problems: [] },
+    recordOriginalShaFailure: (id, sha, state) => {
+      recordedAudits.push({ id, sha, state })
+    },
+  })
+  assert.ok(detected)
+  assert.equal(detected.sha, predSha)
+  assert.deepEqual(detected.failingChecks, ['Linux 3/8'])
+  assert.deepEqual(detected.suspectIssues, [1662])
+  assert.deepEqual(detected.affectedDescendants, [tipSha])
+  assert.equal(recordedAudits.length, 1)
+  assert.equal(recordedAudits[0].sha, predSha)
+
+  // Once a green repair SHA sits between predSha and a newer pending tip, detectFailedPredecessorLanding returns null!
+  const afterRecovery = await detectFailedPredecessorLanding({
+    db,
+    repo,
+    tipSha: afterGreenTipSha,
+    candidatesList: [
+      { id: 'cand-1662', state: 'landed', landedSha: predSha, landedAt: Date.now() - 300_000, claim: { number: 1662 } },
+      { id: 'cand-1677', state: 'landed', landedSha: greenRepairSha, landedAt: Date.now() - 60_000, claim: { number: 1677 } },
+      { id: 'cand-1678', state: 'landed', landedSha: afterGreenTipSha, landedAt: Date.now() - 10_000, claim: { number: 1678 } },
+    ],
+    gitHasAncestor: () => true,
+    checkSha: async (s) =>
+      s === greenRepairSha
+        ? { sha: greenRepairSha, state: 'passed', problems: [] }
+        : s === predSha
+          ? { sha: predSha, state: 'failed', problems: [{ name: 'Linux 3/8', result: 'failure' }] }
+          : { sha: s, state: 'pending', problems: [] },
+  })
+  assert.equal(afterRecovery, null, 'green recovery SHA must stop predecessor walk (zero false alarms)')
+
+  // integrate() holds normal verified batch on predecessor_sha_failed while allowing repair targeting predSha!
+  const intDb = new DatabaseSync(':memory:')
+  t.after(() => intDb.close())
+  const intJobs = reservations(intDb, repo)
+  const intQueue = makeCandidates(intDb, repo, { gates: ['review'] })
+  const normalTicket = {
+    ...ticket1662,
+    number: 1680,
+    title: 'feat: normal feature',
+    revision: 'rev-1680',
+    scope: { paths: ['src/normal.ts'], devices: [], dependsOn: [] },
+  }
+  const cNorm = intJobs.claim(
+    [normalTicket as never],
+    1680,
+    'macmini-1@u1',
+    '44444444-4444-4444-8444-444444441680',
+    'rev-1680',
+    normalTicket.scope,
+  )
+  const normHead = '1'.repeat(40)
+  const normId = intQueue.submit(cNorm, normHead, tipSha)
+  const normBatch = intQueue.stageBatch({
+    candidateIds: [normId],
+    parent: tipSha,
+    head: normHead,
+    commits: { [normId]: normHead },
+    core: false,
+  })
+  const revTake = intQueue.take('air-macbook-1@u2', '55555555-5555-4555-8555-555555551680', ['review'])
+  assert.ok(revTake)
+  intQueue.report('air-macbook-1@u2', revTake.fence, normBatch.head, 'pass', 1, 'review ok')
+
+  let advancedCount = 0
+  const mockIntGit = {
+    tip: () => tipSha,
+    tipAsync: async () => tipSha,
+    anchorTip: () => {},
+    anchorTipIfNewerAsync: async () => {},
+    cleanupStaleTmpPacks: () => [],
+    fetchCommit: () => {},
+    ensureLocalCommit: () => {},
+    ensureLocalCommitAsync: async () => {},
+    hasAncestor: () => true,
+    isAncestor: () => {},
+    isAncestorAsync: async () => {},
+    inspect: () => {},
+    inspectAsync: async () => [],
+    stack: () => '2'.repeat(40),
+    stage: () => {},
+    prune: () => true,
+    listCheckRefs: () => [],
+    listBranchNumbers: () => [],
+    advance: () => {
+      advancedCount++
+    },
+    assembleTrain: () => '2'.repeat(40),
+    verifyMergeTreeMatches: () => true,
+    anchorSpeculativeBase: (_t: string, h: string) => h,
+    pushNewBranch: () => {},
+    deleteRemoteBranch: () => true,
+    exclusive: async <T>(fn: () => Promise<T>) => fn(),
+  }
+  const heldResult = await runIntegrate(intQueue, mockIntGit as never, async () => {}, {
+    continuousLanding: true,
+    targetChecks: async () => ({ sha: tipSha, state: 'pending' }),
+    predecessorFailureCheck: async () => detected,
+  })
+  assert.equal(advancedCount, 0, 'normal batch MUST NOT land onto broken predecessor descendant chain')
+  assert.equal(heldResult.next, 'wait')
+  assert.equal((heldResult as { reason?: string }).reason, 'predecessor_sha_failed')
+
+  // dashboard() isolates broken descendant chain: holds normal builds & non-review gates, prioritizes repair,
+  // AND keeps independent `review` gate + read-only PR reviews runnable!
+  const board = dashboard(
+    repo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      truncated: false,
+      main: { sha: tipSha, state: 'pending', problems: [] },
+      pulls: [
+        {
+          number: 1690,
+          title: 'feat: independent PR',
+          url: `https://github.com/${repo}/pull/1690`,
+          author: 'bob',
+          draft: false,
+          head: '7'.repeat(40),
+          base: tipSha,
+          target: 'main',
+          source: 'feat/1690',
+          labels: [],
+          files: ['docs/readme.md'],
+          issues: [],
+          ci: 'SUCCESS',
+          failedChecks: [],
+          review: 'REVIEW_REQUIRED',
+          mergeable: 'MERGEABLE',
+          overlaps: [],
+          waitingHours: 1,
+          dependsOn: [],
+          nextAction: 'Request independent queue approval',
+        },
+      ],
+    } as never,
+    [
+      {
+        ...normalTicket,
+        number: 1681,
+        title: 'feat: queued normal issue',
+        group: 'Open',
+        stage: 'Todo',
+      } as never,
+      {
+        ...normalTicket,
+        number: 1677,
+        title: 'fix: repair cli consumer contract',
+        group: 'Open',
+        stage: 'Todo',
+        labels: ['bakery:ready', 'bakery:repair'],
+        scope: {
+          paths: ['packages/cli/test/core-missing-members.test.ts'],
+          devices: [],
+          dependsOn: [],
+          repair: { failingSha: predSha, repro: 'pnpm test', verify: 'pnpm test' },
+        },
+      } as never,
+    ],
+    [],
+    10,
+    [],
+    null,
+    [],
+    {
+      continuousLanding: true,
+      lastLandedHead: tipSha,
+      candidates: [],
+      batches: [
+        {
+          id: 'b-normal-review',
+          head: '8'.repeat(40),
+          parent: tipSha,
+          state: 'checking',
+          issues: [1680],
+          authors: ['macmini-1@u1'],
+          missing: ['review', 'linux'],
+          checks: [],
+          staleToMain: false,
+          heldForMainCi: false,
+        },
+      ],
+      checks: [],
+      staleChecks: [],
+      slots: [
+        { slot: 'macmini-1@u1', device: 'macmini', roles: ['build'], revoked: false },
+        { slot: 'air-macbook-1@u2', device: 'air-macbook', roles: ['review'], revoked: false },
+        { slot: 'boat-linux-1@u3', device: 'boat-linux', roles: ['linux'], revoked: false },
+      ],
+      metrics: { queuedCandidates: 0, blockedCandidates: 0, gates: {}, bottleneck: '' },
+    } as never,
+    { predecessorFailure: detected },
+  )
+  assert.equal(board.recovery.main.primaryBlocker?.kind, 'predecessor_main_ci')
+  assert.equal(board.recovery.saturation.laneScopes.isolatedDescendantChain?.failingPredecessorSha, predSha)
+  assert.equal(board.recovery.saturation.laneScopes.isolatedDescendantChain?.independentReviewAllowed, true)
+  assert.equal(board.recovery.saturation.laneScopes.implementation.mode, 'repair_only')
+  assert.equal(board.recovery.saturation.laneScopes.verification.allowed, true, 'independent review gate stays runnable')
+  assert.equal(board.recovery.saturation.runnableVerifications, 1, 'ONLY review gate is runnable on broken chain (linux held)')
+  assert.equal(board.recovery.saturation.laneScopes.readOnly.allowed, true, 'independent PR review stays runnable')
+
+  // 3. Readable commit titles on main: landingGit.stack preserves actual readable commit message (never "Issue #... from ..."),
+  //    and single-rider formatOfficialTrainTitle preserves readable Conventional Commit PR titles!
+  const tmp = mkdtempSync(join(tmpdir(), 'bakery-readable-msg-'))
+  t.after(() => rmSync(tmp, { recursive: true, force: true }))
+  const bare = join(tmp, 'remote.git')
+  const work = join(tmp, 'work')
+  const mirror = join(tmp, 'mirror.git')
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  }
+  const g = (cwd: string, args: string[]) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim()
+  g(tmp, ['init', '--bare', '--initial-branch=main', bare])
+  g(tmp, ['init', '--bare', mirror])
+  g(tmp, ['clone', bare, work])
+  writeFileSync(join(work, 'README.md'), 'init\n')
+  g(work, ['add', 'README.md'])
+  g(work, ['commit', '-m', 'chore: init'])
+  g(work, ['push', '-u', 'origin', 'main'])
+  const baseCommit = g(work, ['rev-parse', 'HEAD'])
+
+  // Advance main with another commit so stack() MUST restack the candidate onto the newer parent!
+  writeFileSync(join(work, 'other.txt'), 'other\n')
+  g(work, ['add', 'other.txt'])
+  g(work, ['commit', '-m', 'chore: advance main'])
+  g(work, ['push', 'origin', 'main'])
+  const newerParent = g(work, ['rev-parse', 'HEAD'])
+
+  // Create candidate on baseCommit with a real readable Conventional Commit message.
+  g(work, ['checkout', '-b', 'cand-1677', baseCommit])
+  writeFileSync(join(work, 'fix.ts'), 'export const fixed = true\n')
+  g(work, ['add', 'fix.ts'])
+  g(work, ['commit', '-m', 'fix(cli): export missing core members'])
+  const candCommit = g(work, ['rev-parse', 'HEAD'])
+  g(work, ['push', 'origin', `${candCommit}:refs/heads/cand-1677`])
+
+  const realGit = landingGit({ repo, remote: bare, target: 'main', directory: mirror } as never)
+  realGit.ensureLocalCommit(newerParent, 'fetch_target')
+  const restacked = realGit.stack(
+    {
+      id: 'c1',
+      source: candCommit,
+      claim: { number: 1677, owner: 'macmini-1', scope: { paths: ['fix.ts'], devices: [], dependsOn: [] } },
+    } as never,
+    newerParent,
+  )
+  const restackedMsg = g(mirror, ['show', '-s', '--format=%B', restacked])
+  assert.ok(
+    restackedMsg.startsWith('fix(cli): export missing core members'),
+    `restacked commit must preserve actual readable subject, got: ${restackedMsg}`,
+  )
+  assert.ok(!restackedMsg.startsWith('Issue #'), 'restacked commit must NEVER start with "Issue #"')
+  assert.ok(restackedMsg.includes('Refs: #1677'), 'restacked commit appends clean Refs trailer when issue ref absent')
+
+  assert.equal(
+    formatOfficialTrainTitle(261, 'main', [{ number: 1673, title: 'fix(starter): remove SVG transition' }], false),
+    'fix(starter): remove SVG transition (#1673) [train 261]',
+  )
+  assert.equal(
+    formatOfficialTrainTitle(262, 'main', [{ number: 1673, title: 'Remove SVG transition' }], true),
+    'fix(train): Remove SVG transition (#1673) [train 262]',
+  )
+  // Uppercase "Fix:" must NOT bypass strict lowercase Conventional Commits check.
+  assert.equal(
+    formatOfficialTrainTitle(263, 'main', [{ number: 1673, title: 'Fix: uppercase prefix' }], true),
+    'fix(train): Fix: uppercase prefix (#1673) [train 263]',
+  )
+
+  // 4. Recheck regression tests for Blockers 1–5:
+  // 4a. missingRequiredTestCitations rejects cross-directory basename spoof and accepts Windows backslashes.
+  const { missingRequiredTestCitations } = await import('../triage.ts')
+  assert.deepEqual(
+    missingRequiredTestCitations(
+      ['passed other/dir/core-missing-members.test.ts (8/8)'],
+      ['packages/cli/test/core-missing-members.test.ts'],
+    ),
+    ['packages/cli/test/core-missing-members.test.ts'],
+    'cross-directory basename spoof must be rejected',
+  )
+  assert.deepEqual(
+    missingRequiredTestCitations(
+      ['passed packages\\cli\\test\\core-missing-members.test.ts (8/8)'],
+      ['packages/cli/test/core-missing-members.test.ts'],
+    ),
+    [],
+    'Windows backslash path must normalize and match',
+  )
+  // 4b. recordPullVerdict rejects PR modifying the test file in verifiedFiles without citing it in summary/checksObserved.
+  const prTouchingTest = {
+    ...prContract,
+    number: 1663,
+    files: ['packages/core/src/exports.ts', 'packages/cli/test/core-missing-members.test.ts'],
+    issues: [1663],
+  }
+  const c1663 = jobs.claim(
+    [{ ...ticket1662, number: 1663, revision: 'rev-1663', scope: { paths: ['packages/core/src/other.ts'], devices: [], dependsOn: [] } } as never],
+    1663,
+    'macmini-1@u1',
+    '11111111-1111-4111-8111-111111111663',
+    'rev-1663',
+    { paths: ['packages/core/src/other.ts'], devices: [], dependsOn: [] },
+  )
+  jobs.finish(1663, c1663.fence, true)
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: slots[1],
+        allSlots: slots,
+        policy: parsedPolicy,
+        main: { branch: 'main', sha: shaBase, state: 'passed' },
+        pr: prTouchingTest as never,
+        args: {
+          requestId: '33333333-3333-4333-8333-333333331664',
+          number: 1663,
+          kind: 'approve',
+          verdict: 'pass',
+          head: shaCand,
+          base: shaBase,
+          target: 'main',
+          summary: 'Verified core exports refactor and typecheck cleanly across core module.',
+          verifiedFiles: ['packages/core/src/exports.ts', 'packages/cli/test/core-missing-members.test.ts'],
+          checksObserved: ['CI gate'],
+          verifiedConsumers: ['cli-core-missing-members'],
+          stopped: true,
+        },
+      }),
+    /Missing required consumer test evidence/,
+  )
+
+  // 4c. detectFailedPredecessorLanding fails closed on transient checkSha error (never walks past unreadable SHA or returns null).
+  await assert.rejects(
+    () =>
+      detectFailedPredecessorLanding({
+        db,
+        repo,
+        tipSha: afterGreenTipSha,
+        candidatesList: [
+          { id: 'cand-1662', state: 'landed', landedSha: predSha, landedAt: Date.now() - 300_000, claim: { number: 1662 } },
+          { id: 'cand-1677', state: 'landed', landedSha: greenRepairSha, landedAt: Date.now() - 60_000, claim: { number: 1677 } },
+        ],
+        gitHasAncestor: () => true,
+        checkSha: async (s) => {
+          if (s === greenRepairSha) throw Error('GitHub 502 transient')
+          return { sha: predSha, state: 'failed', problems: [{ name: 'Linux 3/8', result: 'failure' }] }
+        },
+      }),
+    /GitHub 502 transient/,
+  )
+
+  // 4d. integrate() with held normal batch in front stages and lands queued repair (repairBase=tip) on predecessor_sha_failed,
+  //     AND Step 5b probes predecessorFailureCheck even when observeTip=false so normal batches are NOT staged!
+  const repairTicket = {
+    ...normalTicket,
+    number: 1677,
+    title: 'fix: repair broken cli contract',
+    revision: 'rev-1677',
+    labels: ['bakery:ready', 'bakery:repair'],
+    scope: {
+      paths: ['packages/cli/test/core-missing-members.test.ts'],
+      devices: [],
+      dependsOn: [],
+      repair: { failingSha: predSha, repro: 'pnpm test', verify: 'pnpm test' },
+    },
+  }
+  const cRep = intJobs.claim(
+    [repairTicket as never],
+    1677,
+    'macmini-2@u3',
+    '66666666-6666-4666-8666-666666661677',
+    'rev-1677',
+    repairTicket.scope,
+    undefined,
+    { repairBase: tipSha, delivery: 'direct' },
+  )
+  // Second competing repair worker on the same tip MUST be rejected atomically!
+  assert.throws(
+    () =>
+      intJobs.claim(
+        [{ ...repairTicket, number: 1679, revision: 'rev-1679', scope: { ...repairTicket.scope, paths: ['src/other.ts'] } } as never],
+        1679,
+        'macmini-3@u4',
+        '66666666-6666-4666-8666-666666661679',
+        'rev-1679',
+        { ...repairTicket.scope, paths: ['src/other.ts'] },
+        undefined,
+        { repairBase: tipSha, delivery: 'direct' },
+      ),
+    /Repair reservation already active/,
+  )
+  const repHead = '3'.repeat(40)
+  intQueue.submit(cRep, repHead, tipSha, { core: true, repair: true, repairBase: tipSha })
+  // Even with verified normal batch held at front, integrate() MUST stage the queued repair batch!
+  const stagedRep = await runIntegrate(intQueue, mockIntGit as never, async () => {}, {
+    continuousLanding: true,
+    repairMode: 'direct',
+    targetChecks: async () => ({ sha: tipSha, state: 'pending' }),
+    predecessorFailureCheck: async () => detected,
+  })
+  assert.equal(stagedRep.next, 'verify')
+  assert.ok(intQueue.batches().some((b) => b.repair && b.state === 'checking' && b.repairBase === tipSha))
+
+  // Verify Step 5b probes predecessorFailureCheck when observeTip=false and refuses to stage normal batches.
+  const probeDb = new DatabaseSync(':memory:')
+  t.after(() => probeDb.close())
+  const probeJobs = reservations(probeDb, repo)
+  const probeQueue = makeCandidates(probeDb, repo, { gates: ['review'] })
+  const cProbe = probeJobs.claim(
+    [normalTicket as never],
+    1680,
+    'macmini-1@u1',
+    '77777777-7777-4777-8777-777777771680',
+    'rev-1680',
+    normalTicket.scope,
+  )
+  probeQueue.submit(cProbe, '4'.repeat(40), tipSha)
+  await runIntegrate(probeQueue, mockIntGit as never, async () => {}, {
+    continuousLanding: true,
+    observeTip: false,
+    targetChecks: async () => ({ sha: tipSha, state: 'pending' }),
+    predecessorFailureCheck: async () => detected,
+  })
+  assert.equal(
+    probeQueue.batches().filter((b) => b.state === 'checking' && !b.repair).length,
+    0,
+    'Step 5b must probe predecessorFailureCheck even when observeTip=false and refuse to stage normal batches',
+  )
+
+  // 4e. Repeated recordObservedBoardContext with identical predecessorFailure does NOT emit duplicate main_failed wakes.
+  const { recordObservedBoardContext } = await import('../fleet.ts')
+  const { readWakeEvents } = await import('../telemetry.ts')
+  const wakeDb = new DatabaseSync(':memory:')
+  t.after(() => wakeDb.close())
+  recordObservedBoardContext(wakeDb, repo, {
+    branch: 'main',
+    mainSha: tipSha,
+    mainState: 'pending',
+    predecessorFailure: detected,
+    now: 1_000_000,
+  })
+  const wakesAfter1 = readWakeEvents(wakeDb, repo, { afterId: 0 }).events.filter((e) => e.kind === 'main_failed').length
+  recordObservedBoardContext(wakeDb, repo, {
+    branch: 'main',
+    mainSha: tipSha,
+    mainState: 'pending',
+    predecessorFailure: detected,
+    now: 1_005_000,
+  })
+  const wakesAfter2 = readWakeEvents(wakeDb, repo, { afterId: 0 }).events.filter((e) => e.kind === 'main_failed').length
+  assert.equal(wakesAfter1, 1)
+  assert.equal(wakesAfter2, 1, 'repeated identical predecessorFailure must not emit duplicate wake loop events')
 })

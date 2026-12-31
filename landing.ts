@@ -386,7 +386,16 @@ export function landingGit(
       throw new MergeConflictError('merge_conflict')
     }
     paths(parent, tree, c.claim)
-    return sha.parse(git('commit-tree', tree, '-p', parent, '-m', 'Issue #' + c.claim.number + ' from ' + source))
+    const originalMsg = git('show', '-s', '--format=%B', source)
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+      .trim()
+    const issueRefRe = new RegExp(`#${c.claim.number}(?:\\b|$)`)
+    const message = originalMsg
+      ? issueRefRe.test(originalMsg)
+        ? originalMsg
+        : `${originalMsg}\n\nRefs: #${c.claim.number}`
+      : `chore: apply #${c.claim.number}`
+    return sha.parse(git('commit-tree', tree, '-p', parent, '-m', message))
   }
 
   function stage(head: string) {
@@ -612,8 +621,18 @@ export function landingGit(
   }
 }
 
+export type PredecessorShaFailure = {
+  sha: string
+  state: 'failed' | 'cancelled'
+  failingChecks: string[]
+  suspectIssues: number[]
+  affectedDescendants: string[]
+  detectedAt: number
+}
+
 export type IntegrateOptions = {
   targetChecks?: (tip: string) => Promise<{ sha: string; state: string }>
+  predecessorFailureCheck?: (tip: string) => Promise<PredecessorShaFailure | null>
   pendingAdvanceCheck?: (tip: string, opts?: { repair?: boolean }) => Promise<{
     safeToAdvance: boolean
     reason?: string
@@ -737,8 +756,8 @@ async function cycle(
   git.ensureLocalCommit(tip, 'fetch_target')
   git.anchorTip(tip)
 
-  // Memoize targetChecks(tip) once per cycle so integrate --watch observes red/recovered transitions
-  // promptly without redundant GitHub API calls across publicationHold, repair staging, and Step 5b.
+  // Memoize targetChecks(tip) and predecessorFailureCheck(tip) once per cycle so integrate --watch
+  // observes red/recovered transitions and broken-ancestor propagation promptly without redundant API calls.
   let cachedTipCheck: Promise<{ sha: string; state: string }> | undefined
   let lastTipCheck: { sha: string; state: string } | undefined
   const checkTipOnce = () => {
@@ -751,7 +770,24 @@ async function cycle(
     }
     return cachedTipCheck
   }
-  if (options?.observeTip && options?.targetChecks) await checkTipOnce()
+  let cachedPredecessorCheck: Promise<PredecessorShaFailure | null> | undefined
+  let lastPredecessorFailure: PredecessorShaFailure | null | undefined
+  const checkPredecessorOnce = () => {
+    if (!options?.predecessorFailureCheck) return Promise.resolve(null)
+    if (!cachedPredecessorCheck) {
+      cachedPredecessorCheck = options.predecessorFailureCheck(tip).then((res) => {
+        lastPredecessorFailure = res
+        return res
+      })
+    }
+    return cachedPredecessorCheck
+  }
+  if (options?.observeTip && options?.targetChecks) {
+    const observed = await checkTipOnce()
+    if (observed && observed.sha === tip && observed.state === 'pending' && options?.predecessorFailureCheck) {
+      await checkPredecessorOnce()
+    }
+  }
 
   async function publicationHold(batch: Batch) {
     const trainHold = options?.activeTrainHold?.()
@@ -811,6 +847,32 @@ async function cycle(
         }
       }
       return checkPendingAdvance()
+    }
+    if (result.sha === tip && result.state === 'pending') {
+      const predFailure = await checkPredecessorOnce()
+      if (predFailure) {
+        if (!batch.repair) {
+          return {
+            next: 'wait' as const,
+            head: batch.head,
+            tip,
+            reason: 'predecessor_sha_failed' as const,
+            state: 'failed' as const,
+            failingPredecessorSha: predFailure.sha,
+            failingChecks: predFailure.failingChecks,
+            suspectIssues: predFailure.suspectIssues,
+            affectedDescendants: predFailure.affectedDescendants,
+          }
+        }
+        if (
+          options?.repairMode !== 'pull_request' &&
+          batch.parent === tip &&
+          batch.candidateIds.length === 1 &&
+          batch.repairBase === tip
+        ) {
+          return checkPendingAdvance()
+        }
+      }
     }
     if (
       options?.continuousLanding &&
@@ -987,9 +1049,9 @@ async function cycle(
             git.prune(h)
           return hold
         }
-        // Never let a held (or interrupted publishing) normal batch on red main block staging/landing a repair on tip.
+        // Never let a held (or interrupted publishing) normal batch on red/predecessor-failed main block staging/landing a repair on tip.
         const repairForTip =
-          hold.reason === 'target_ci' &&
+          (hold.reason === 'target_ci' || hold.reason === 'predecessor_sha_failed') &&
           !ready.repair &&
           (hold.state === 'failed' || hold.state === 'cancelled') &&
           (queue.list().some((c) => (c.state === 'queued' || c.state === 'batched') && c.repair && c.repairBase === tip) ||
@@ -1000,7 +1062,7 @@ async function cycle(
           return cycle(queue, git, validate, options)
         }
         const pendingRepairOnTip =
-          hold.reason === 'target_ci' &&
+          (hold.reason === 'target_ci' || hold.reason === 'predecessor_sha_failed') &&
           !ready.repair &&
           queue.list().some((c) => c.state === 'queued' && c.repair && c.repairBase === tip)
         // When a checking front batch is only waiting on pending main CI / concurrency queue,
@@ -1130,12 +1192,21 @@ async function cycle(
       if (tipResult.sha === tip && tipResult.state === 'passed') {
         queue.blockCandidate(queuedRepair.id, 'main_already_passed')
         stageRepair = false
+      } else if (tipResult.sha === tip && tipResult.state === 'pending') {
+        const predFailure = await checkPredecessorOnce()
+        if (!predFailure) {
+          stageRepair = false
+        }
       } else if (tipResult.sha !== tip || (tipResult.state !== 'failed' && tipResult.state !== 'cancelled')) {
         stageRepair = false
       }
     }
     if (stageRepair) {
-      await tryStageGroup([queuedRepair.id], tip, { core: true, repair: true, repairBase: tip })
+      await tryStageGroup([queuedRepair.id], tip, {
+        core: true,
+        repair: true,
+        repairBase: tip,
+      })
     }
   }
 
@@ -1151,11 +1222,26 @@ async function cycle(
     })
   }
 
-  // 5b. If no parallel bisect, active repair, red tip, or failed speculative tail is active, fill speculative linear chain up to pipelineDepth.
+  // 5b. Before staging new normal speculative batches, ensure we have checked tip + predecessor failure
+  // when targetChecks + predecessorFailureCheck are configured (so broken chains never accumulate normal batches).
+  if (
+    options?.targetChecks &&
+    options?.predecessorFailureCheck &&
+    !lastTipCheck &&
+    queue.list().some((c) => c.state === 'queued' && !c.repair)
+  ) {
+    const probeTip = await checkTipOnce()
+    if (probeTip && probeTip.sha === tip && probeTip.state === 'pending') {
+      await checkPredecessorOnce()
+    }
+  }
+  // If no parallel bisect, active repair, red tip, failed predecessor chain, or failed speculative tail is active,
+  // fill speculative linear chain up to pipelineDepth. Never kills already-running independent review checks!
   const tipBlocksNormalStaging = Boolean(
-    lastTipCheck &&
-      lastTipCheck.sha === tip &&
-      ['failed', 'cancelled', 'action_required'].includes(lastTipCheck.state),
+    lastPredecessorFailure ||
+      (lastTipCheck &&
+        lastTipCheck.sha === tip &&
+        ['failed', 'cancelled', 'action_required'].includes(lastTipCheck.state)),
   )
   const hasBlockingChainState = () =>
     tipBlocksNormalStaging ||

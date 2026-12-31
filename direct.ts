@@ -5,7 +5,7 @@ import { matchesTask } from './queue.ts'
 import { normalizeRepoSlug, repoPolicy } from './repoPolicy.ts'
 import { row } from './src/mobileData.ts'
 import { moveStage, type StageIO } from './stage.ts'
-import { requiredConsumersFor } from './triage.ts'
+import { missingRequiredTestCitations, requiredConsumersFor } from './triage.ts'
 
 type Queue = ReturnType<typeof candidates>
 type Landing = { number: number; landed: string; head: string; reverifyOnDescendant?: boolean }
@@ -32,14 +32,19 @@ function batchGatesPassed(queue: Queue, batch: ReturnType<Queue['batches']>[numb
     )
   const batchPaths = batch.files?.length ? batch.files : batch.paths
   for (const gate of queue.gates) {
-    const required = queue.consumerRules.length
-      ? requiredConsumersFor(batchPaths, queue.consumerRules, gate).consumers
-      : []
+    const req = queue.consumerRules.length
+      ? requiredConsumersFor(batchPaths, queue.consumerRules, gate)
+      : { consumers: [], requiredTests: [] }
     const ok = passed.some((r) => {
       if (r.gate !== gate) return false
-      if (!required.length) return true
-      const attested = new Set((r.verifiedConsumers ?? []).map((c) => c.toLowerCase()))
-      return required.every((c) => attested.has(c.toLowerCase()))
+      if (req.consumers.length) {
+        const attested = new Set((r.verifiedConsumers ?? []).map((c) => c.toLowerCase()))
+        if (!req.consumers.every((c) => attested.has(c.toLowerCase()))) return false
+      }
+      if (req.requiredTests.length && missingRequiredTestCitations([r.evidence ?? ''], req.requiredTests).length) {
+        return false
+      }
+      return true
     })
     if (!ok) return null
   }
