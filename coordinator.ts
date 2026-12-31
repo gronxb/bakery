@@ -515,6 +515,7 @@ type Args = {
   outcome?: 'inspected' | 'updated' | 'blocked' | 'released'
   evidence?: string
   timings?: Record<string, number>
+  permitWaitMs?: number
   cache?: { status: 'hit' | 'miss' | 'partial' | 'unknown'; isolatedOutput?: boolean }
   failure?: import('./candidates.ts').FailureDiagnostic
   verifiedConsumers?: string[]
@@ -2832,6 +2833,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if (action === 'candidate_report')
       return queue.report(agent, args.fence, args.head, args.verdict, args.count, args.evidence, {
         timings: args.timings,
+        permitWaitMs: args.permitWaitMs,
         cache: args.cache,
         failure: args.failure,
         verifiedConsumers: args.verifiedConsumers,

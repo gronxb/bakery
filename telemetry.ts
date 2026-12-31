@@ -332,7 +332,8 @@ export function recordHold(
 function percentiles(values: readonly number[]): PercentileStats {
   const clean = values.filter((v) => Number.isFinite(v) && v >= 0).sort((a, b) => a - b)
   if (!clean.length) return { count: 0, p50: 0, p95: 0, max: 0, total: 0 }
-  const pick = (p: number) => clean[Math.min(clean.length - 1, Math.floor((clean.length - 1) * p))]
+  // Nearest-rank percentile (ceil(n * p) - 1) so small samples (e.g. n=2..19) never collapse p95 onto p50/min.
+  const pick = (p: number) => clean[Math.min(clean.length - 1, Math.max(0, Math.ceil(clean.length * p) - 1))]
   const total = clean.reduce((sum, v) => sum + v, 0)
   return {
     count: clean.length,
@@ -341,6 +342,19 @@ function percentiles(values: readonly number[]): PercentileStats {
     max: Math.round(clean[clean.length - 1]),
     total: Math.round(total),
   }
+}
+
+const PERMIT_TIMING_KEY_RE = /^(?:permit(?:wait|[_.:-]wait(?:[_.:-].*)?|:.*)?|.*[_.:-]permit(?:wait|[_.:-]?wait)?)$/i
+
+function formatLatencyFinding(label: string, stat: PercentileStats, extra?: string): string {
+  const showMax = stat.count < 20 || stat.max > stat.p95
+  const details = [
+    `p50 ${formatDuration(stat.p50)}`,
+    ...(showMax ? [`max ${formatDuration(stat.max)}`] : []),
+    `n=${stat.count}`,
+    ...(extra ? [extra] : []),
+  ]
+  return `${label} p95 ${formatDuration(stat.p95)} (${details.join(', ')})`
 }
 
 function formatDuration(ms: number): string {
@@ -398,6 +412,52 @@ export function summarizeTelemetry(
   const baseGates = options?.gates?.length ? [...new Set(options.gates)] : [...TELEMETRY_GATES]
   const gateDuration = new Map<string, number[]>(baseGates.map((g) => [g, []]))
   const stepDurations = new Map<string, number[]>()
+  type BreakdownBucket = {
+    runs: number
+    runsWithTimings: number
+    runsWithoutTimings: number
+    overAccountedRuns: number
+    accounted: number[]
+    permitWait: number[]
+    unclassifiedWithTimings: number[]
+    uninstrumentedGate: number[]
+  }
+  const newBreakdownBucket = (): BreakdownBucket => ({
+    runs: 0,
+    runsWithTimings: 0,
+    runsWithoutTimings: 0,
+    overAccountedRuns: 0,
+    accounted: [],
+    permitWait: [],
+    unclassifiedWithTimings: [],
+    uninstrumentedGate: [],
+  })
+  const totalBreakdown = newBreakdownBucket()
+  const gateBreakdownMap = new Map<string, BreakdownBucket>(baseGates.map((g) => [g, newBreakdownBucket()]))
+  const recordGateBreakdown = (
+    bucket: BreakdownBucket,
+    durationMs: number,
+    hasTimingData: boolean,
+    hasPermitSample: boolean,
+    accountedMs: number,
+    effectivePermitWaitMs: number,
+  ) => {
+    bucket.runs++
+    if (hasPermitSample) bucket.permitWait.push(effectivePermitWaitMs)
+    if (hasTimingData) {
+      bucket.runsWithTimings++
+      bucket.accounted.push(accountedMs)
+      if (accountedMs > durationMs) {
+        bucket.overAccountedRuns++
+        bucket.unclassifiedWithTimings.push(0)
+      } else {
+        bucket.unclassifiedWithTimings.push(durationMs - accountedMs)
+      }
+    } else {
+      bucket.runsWithoutTimings++
+      bucket.uninstrumentedGate.push(durationMs)
+    }
+  }
   const cacheSummary = {
     hits: 0,
     misses: 0,
@@ -485,7 +545,7 @@ export function summarizeTelemetry(
       if (batchId && gate && gate !== 'review') {
         clearHostClaim(p.slotLabel, `gate:${batchId}:${typeof p.head === 'string' ? p.head : ''}:${gate}`)
       }
-      if (gate && typeof p.durationMs === 'number') {
+      if (gate && typeof p.durationMs === 'number' && Number.isFinite(p.durationMs) && p.durationMs >= 0) {
         let arr = gateDuration.get(gate)
         if (!arr) {
           arr = []
@@ -493,6 +553,10 @@ export function summarizeTelemetry(
         }
         arr.push(p.durationMs)
       }
+      let timingsPermitCount = 0
+      let timingsPermitSum = 0
+      let nonPermitTimingsCount = 0
+      let nonPermitTimingsSum = 0
       if (p.timings && typeof p.timings === 'object' && !Array.isArray(p.timings)) {
         for (const [step, ms] of Object.entries(p.timings as Record<string, unknown>)) {
           if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
@@ -502,8 +566,34 @@ export function summarizeTelemetry(
               stepDurations.set(step, arr)
             }
             arr.push(ms)
+            if (PERMIT_TIMING_KEY_RE.test(step)) {
+              timingsPermitCount++
+              timingsPermitSum += ms
+            } else {
+              nonPermitTimingsCount++
+              nonPermitTimingsSum += ms
+            }
           }
         }
+      }
+      const explicitPermitWaitMs =
+        typeof p.permitWaitMs === 'number' && Number.isFinite(p.permitWaitMs) && p.permitWaitMs >= 0
+          ? Math.round(p.permitWaitMs)
+          : undefined
+      if (gate && typeof p.durationMs === 'number' && Number.isFinite(p.durationMs) && p.durationMs >= 0) {
+        const hasPermitSample = explicitPermitWaitMs !== undefined || timingsPermitCount > 0
+        // Require at least one non-permit execution step timing before treating a run as instrumented;
+        // permit-only reports still populate permitWaitMs without fabricating 100% unclassified overhead.
+        const hasTimingData = nonPermitTimingsCount > 0
+        const effectivePermitWaitMs = Math.max(explicitPermitWaitMs ?? 0, Math.round(timingsPermitSum))
+        const accountedMs = Math.round(nonPermitTimingsSum) + effectivePermitWaitMs
+        let gb = gateBreakdownMap.get(gate)
+        if (!gb) {
+          gb = newBreakdownBucket()
+          gateBreakdownMap.set(gate, gb)
+        }
+        recordGateBreakdown(totalBreakdown, p.durationMs, hasTimingData, hasPermitSample, accountedMs, effectivePermitWaitMs)
+        recordGateBreakdown(gb, p.durationMs, hasTimingData, hasPermitSample, accountedMs, effectivePermitWaitMs)
       }
       if (p.cache && typeof p.cache === 'object' && !Array.isArray(p.cache)) {
         const c = p.cache as Record<string, unknown>
@@ -589,13 +679,33 @@ export function summarizeTelemetry(
 
   const gateDurationEntries = [...gateDuration.entries()].map(([g, vals]) => [g, percentiles(vals)] as const)
   const gateDurationByGate = Object.fromEntries(gateDurationEntries) as Record<string, PercentileStats>
+  const serializeBreakdown = (b: BreakdownBucket) => ({
+    runs: b.runs,
+    runsWithTimings: b.runsWithTimings,
+    runsWithoutTimings: b.runsWithoutTimings,
+    overAccountedRuns: b.overAccountedRuns,
+    accountedMs: percentiles(b.accounted),
+    permitWaitMs: percentiles(b.permitWait),
+    unclassifiedWithTimingsMs: percentiles(b.unclassifiedWithTimings),
+    uninstrumentedGateMs: percentiles(b.uninstrumentedGate),
+  })
+  const gateBreakdownByGate = Object.fromEntries(
+    [...gateBreakdownMap.entries()].map(([g, b]) => [g, serializeBreakdown(b)] as const),
+  )
+  const gateBreakdown = {
+    ...serializeBreakdown(totalBreakdown),
+    byGate: gateBreakdownByGate,
+  }
 
   const rankedFindings: { score: number; text: string }[] = []
   for (const [g, stat] of gateDurationEntries) {
     if (stat.count > 0) {
+      const bd = gateBreakdownMap.get(g)
+      const timingNote =
+        bd && bd.runsWithoutTimings > 0 ? `timings ${bd.runsWithTimings}/${bd.runs}` : undefined
       rankedFindings.push({
         score: stat.p95,
-        text: `${g} gate p95 ${formatDuration(stat.p95)} (p50 ${formatDuration(stat.p50)}, n=${stat.count})`,
+        text: formatLatencyFinding(`${g} gate`, stat, timingNote),
       })
     }
   }
@@ -607,12 +717,24 @@ export function summarizeTelemetry(
   const stageToAllGatesStats = percentiles(stageToAllGates)
   const dispatchToClaimStats = percentiles(dispatchToClaim)
   for (const [step, stat] of stepDurationEntries) {
-    if (stat.count > 0 && stat.p95 > 0) {
+    if (stat.count > 0 && stat.p95 > 0 && !PERMIT_TIMING_KEY_RE.test(step)) {
       rankedFindings.push({
         score: stat.p95,
-        text: `step ${step} p95 ${formatDuration(stat.p95)} (p50 ${formatDuration(stat.p50)}, n=${stat.count})`,
+        text: formatLatencyFinding(`step ${step}`, stat),
       })
     }
+  }
+  if (gateBreakdown.permitWaitMs.count > 0 && gateBreakdown.permitWaitMs.p95 > 0) {
+    rankedFindings.push({
+      score: gateBreakdown.permitWaitMs.p95,
+      text: formatLatencyFinding('host permit wait', gateBreakdown.permitWaitMs),
+    })
+  }
+  if (gateBreakdown.unclassifiedWithTimingsMs.count > 0 && gateBreakdown.unclassifiedWithTimingsMs.p95 > 0) {
+    rankedFindings.push({
+      score: gateBreakdown.unclassifiedWithTimingsMs.p95,
+      text: formatLatencyFinding('unclassified gate overhead', gateBreakdown.unclassifiedWithTimingsMs),
+    })
   }
   for (const [host, h] of hostStats.entries()) {
     if (h.peakConcurrent >= 3 || h.contendedClaims > 0) {
@@ -631,13 +753,13 @@ export function summarizeTelemetry(
   if (dispatchToClaimStats.count > 0 && dispatchToClaimStats.p95 > 0) {
     rankedFindings.push({
       score: dispatchToClaimStats.p95,
-      text: `dispatch→claim p95 ${formatDuration(dispatchToClaimStats.p95)} (p50 ${formatDuration(dispatchToClaimStats.p50)}, n=${dispatchToClaimStats.count})`,
+      text: formatLatencyFinding('dispatch→claim', dispatchToClaimStats),
     })
   }
   if (verifiedToLandStats.count > 0 && verifiedToLandStats.p95 > 0) {
     rankedFindings.push({
       score: verifiedToLandStats.p95,
-      text: `single-writer verified→land p95 ${formatDuration(verifiedToLandStats.p95)} (p50 ${formatDuration(verifiedToLandStats.p50)}, n=${verifiedToLandStats.count})`,
+      text: formatLatencyFinding('single-writer verified→land', verifiedToLandStats),
     })
   }
   if (rateLimitedCount > 0) {
@@ -821,6 +943,7 @@ export function summarizeTelemetry(
       stageToAllGates: stageToAllGatesStats,
       dispatchToClaim: dispatchToClaimStats,
       gateDurationByGate,
+      gateBreakdown,
       ...(stepDurationEntries.length ? { stepDurationByStep } : {}),
       verifiedToLand: verifiedToLandStats,
       stageToLand: percentiles(stageToLand),
@@ -852,7 +975,7 @@ export function summarizeTelemetry(
     ...(reapedChecks || requeuedCandidates
       ? { autoRecovered: { reapedChecks, requeuedCandidates } }
       : {}),
-    bottlenecks: rankedFindings.slice(0, 3).map((f) => f.text),
+    bottlenecks: rankedFindings.slice(0, 5).map((f) => f.text),
     ...(limit > 0 ? { recentEvents: events.slice(-limit) } : {}),
   }
 }

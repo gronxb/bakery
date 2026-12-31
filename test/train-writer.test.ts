@@ -7687,3 +7687,211 @@ test('early speculative singleton defect isolation separates corroborated self-f
   )
   assert.ok((cycleRes as { autoRequeued?: { number: number; attempt: number }[] }).autoRequeued?.some((r) => r.number === 1681 && r.attempt === 1))
 })
+
+test('small-sample nearest-rank p95/max bottlenecks, permit wait, and unclassified gate overhead breakdown work without double-counting', async (t) => {
+  const { recordEvent, summarizeTelemetry } = await import('../telemetry.ts')
+  const { candidates: makeCandidates } = await import('../candidates.ts')
+  const { reservations } = await import('../queue.ts')
+  const { workerActions } = await import('../worker.ts')
+
+  const repo = 'acme/widget'
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const now = 1_800_000_000_000
+
+  // Exact n=3 small-sample reproduction: 2 fast macos runs (no timings) + 1 36m25s run (1396900ms check + 788342ms unclassified)
+  // vs 3 linux runs (~3m). Under old floor((n-1)*0.95), macos p95 collapsed onto p50 (156135) and lost to linux!
+  recordEvent(db, repo, 'gate_reported', { batchId: 'b1', head: '1'.repeat(40), gate: 'macos', slotLabel: 'host-a-2', verdict: 'pass', count: 10, durationMs: 145_705 }, now - 50 * 60_000)
+  recordEvent(db, repo, 'gate_reported', { batchId: 'b2', head: '2'.repeat(40), gate: 'macos', slotLabel: 'host-b-4', verdict: 'pass', count: 10, durationMs: 156_135 }, now - 35 * 60_000)
+  recordEvent(
+    db,
+    repo,
+    'gate_reported',
+    {
+      batchId: 'b3',
+      head: '3'.repeat(40),
+      gate: 'macos',
+      slotLabel: 'host-a-2',
+      verdict: 'pass',
+      count: 41,
+      durationMs: 2_185_242,
+      timings: { full_check: 1_396_900 },
+    },
+    now - 5 * 60_000,
+  )
+  recordEvent(db, repo, 'gate_reported', { batchId: 'b1', head: '1'.repeat(40), gate: 'linux', slotLabel: 'host-c-1', verdict: 'pass', count: 10, durationMs: 175_722 }, now - 49 * 60_000)
+  recordEvent(db, repo, 'gate_reported', { batchId: 'b2', head: '2'.repeat(40), gate: 'linux', slotLabel: 'host-c-2', verdict: 'pass', count: 10, durationMs: 191_446 }, now - 34 * 60_000)
+  recordEvent(db, repo, 'gate_reported', { batchId: 'b3', head: '3'.repeat(40), gate: 'linux', slotLabel: 'host-c-1', verdict: 'pass', count: 10, durationMs: 198_994 }, now - 4 * 60_000)
+
+  const tel1 = summarizeTelemetry(db, repo, { sinceHours: 1, now, gates: ['review', 'linux', 'macos', 'windows'] })
+  assert.equal(tel1.latenciesMs.gateDurationByGate.macos.count, 3)
+  assert.equal(tel1.latenciesMs.gateDurationByGate.macos.p50, 156_135)
+  assert.equal(tel1.latenciesMs.gateDurationByGate.macos.p95, 2_185_242, 'nearest-rank p95 must expose n=3 tail outlier')
+  assert.equal(tel1.latenciesMs.gateDurationByGate.macos.max, 2_185_242)
+  assert.equal(tel1.latenciesMs.gateDurationByGate.linux.p95, 198_994)
+
+  // Bottleneck #1 must be macos with max, n=3, and timings coverage (1/3), plus step + unclassified overhead!
+  assert.ok(
+    tel1.bottlenecks[0]?.includes('macos gate p95 36m25s') &&
+      tel1.bottlenecks[0]?.includes('max 36m25s') &&
+      tel1.bottlenecks[0]?.includes('n=3') &&
+      tel1.bottlenecks[0]?.includes('timings 1/3'),
+    `unexpected top bottleneck: ${tel1.bottlenecks[0]}`,
+  )
+  assert.ok(tel1.bottlenecks.some((b) => b.includes('step full_check') && b.includes('23m17s')))
+  assert.ok(tel1.bottlenecks.some((b) => b.includes('unclassified gate overhead') && b.includes('13m8s') && b.includes('n=1')))
+
+  // Breakdown cleanly separates runs with timings (unclassified 788342ms) vs uninstrumented runs (2 runs).
+  assert.equal(tel1.latenciesMs.gateBreakdown.byGate.macos.runs, 3)
+  assert.equal(tel1.latenciesMs.gateBreakdown.byGate.macos.runsWithTimings, 1)
+  assert.equal(tel1.latenciesMs.gateBreakdown.byGate.macos.runsWithoutTimings, 2)
+  assert.equal(tel1.latenciesMs.gateBreakdown.byGate.macos.unclassifiedWithTimingsMs.max, 788_342)
+  assert.equal(tel1.latenciesMs.gateBreakdown.byGate.macos.uninstrumentedGateMs.count, 2)
+  assert.equal(tel1.latenciesMs.gateBreakdown.byGate.macos.uninstrumentedGateMs.max, 156_135)
+
+  // Permit wait via timings key + explicit permitWaitMs (deduped, no double-counting) + over-accounted nested steps.
+  recordEvent(
+    db,
+    repo,
+    'gate_reported',
+    {
+      batchId: 'b4',
+      head: '4'.repeat(40),
+      gate: 'windows',
+      slotLabel: 'host-d-1',
+      verdict: 'pass',
+      count: 20,
+      durationMs: 600_000,
+      permitWaitMs: 180_000,
+      timings: { permit_wait: 180_000, check: 300_000 },
+    },
+    now - 2 * 60_000,
+  )
+  recordEvent(
+    db,
+    repo,
+    'gate_reported',
+    {
+      batchId: 'b5',
+      head: '5'.repeat(40),
+      gate: 'review',
+      slotLabel: 'host-c-2',
+      verdict: 'pass',
+      count: 5,
+      durationMs: 100_000,
+      timings: { total_pass: 90_000, sub_step: 40_000 },
+    },
+    now - 60_000,
+  )
+
+  const tel2 = summarizeTelemetry(db, repo, { sinceHours: 1, now, gates: ['review', 'linux', 'macos', 'windows'] })
+  assert.equal(tel2.latenciesMs.gateBreakdown.byGate.windows.permitWaitMs.count, 1)
+  assert.equal(tel2.latenciesMs.gateBreakdown.byGate.windows.permitWaitMs.max, 180_000)
+  assert.equal(tel2.latenciesMs.gateBreakdown.byGate.windows.accountedMs.max, 480_000, 'permit_wait + permitWaitMs must not double-count')
+  assert.equal(tel2.latenciesMs.gateBreakdown.byGate.windows.unclassifiedWithTimingsMs.max, 120_000)
+  assert.equal(tel2.latenciesMs.gateBreakdown.byGate.review.overAccountedRuns, 1)
+  assert.equal(tel2.latenciesMs.gateBreakdown.byGate.review.unclassifiedWithTimingsMs.max, 0, 'over-accounted steps clamp unclassified to 0')
+  assert.ok(!tel2.bottlenecks.some((b) => b.includes('step permit_wait')), 'permit_wait should not duplicate host permit wait bottleneck')
+
+  // End-to-end candidates.report() + workerActions.candidate_report permitWaitMs validation.
+  const db3 = new DatabaseSync(':memory:')
+  t.after(() => db3.close())
+  const jobs3 = reservations(db3, repo)
+  const queue3 = makeCandidates(db3, repo, { gates: ['macos'] })
+  const ticket = {
+    repo,
+    number: 1700,
+    url: `https://github.com/${repo}/issues/1700`,
+    title: 'Issue #1700',
+    revision: 'rev-1700',
+    stage: 'Todo',
+    githubStatus: 'Todo',
+    stateReason: null,
+    workflow: 'ready' as const,
+    assign: null,
+    scope: { paths: ['src/a.ts'], devices: [], dependsOn: [] },
+    group: 'Open' as const,
+    labels: ['bakery:ready'],
+    priority: 'P1',
+    owners: [],
+    parent: null,
+    children: 0,
+  }
+  const c = jobs3.claim([ticket as never], 1700, 'host-a-1@u1', '55555555-1111-4111-8111-111111111700', 'rev-1700', ticket.scope)
+  const cid = queue3.submit(c, 'a'.repeat(40), '0'.repeat(40), { files: ['src/a.ts'] })
+  const b = queue3.stageBatch({ candidateIds: [cid], parent: '0'.repeat(40), head: 'a'.repeat(40), commits: { [cid]: 'a'.repeat(40) }, core: false })
+  const chk = queue3.take('host-b-1@u2', '55555555-2222-4222-8222-222222221700', ['macos'])!
+  assert.throws(
+    () => queue3.report('host-b-1@u2', chk.fence, b.head, 'pass', 1, 'bad', { permitWaitMs: -5 }),
+    /Invalid permitWaitMs/,
+  )
+  assert.throws(() =>
+    workerActions.candidate_report.parse({
+      fence: chk.fence,
+      head: b.head,
+      verdict: 'pass',
+      count: 1,
+      evidence: 'ok',
+      permitWaitMs: -1,
+      stopped: true,
+    }),
+  )
+  queue3.report('host-b-1@u2', chk.fence, b.head, 'pass', 1, 'ok', {
+    timings: { check: 5000 },
+    permitWaitMs: 1200,
+  })
+  const tel3 = summarizeTelemetry(db3, repo, { sinceHours: 1, gates: ['macos'] })
+  assert.equal(tel3.latenciesMs.gateBreakdown.permitWaitMs.max, 1200)
+
+  // Permit-only reports (permitWaitMs=0, permitWaitMs>0, or timings:{permit_wait} with no execution steps)
+  // must record permitWaitMs WITHOUT fabricating 100% unclassified overhead or hiding timings 0/N.
+  {
+    const dbPermitOnly = new DatabaseSync(':memory:')
+    t.after(() => dbPermitOnly.close())
+    recordEvent(dbPermitOnly, repo, 'gate_reported', { batchId: 'p1', head: 'a'.repeat(40), gate: 'macos', slotLabel: 'host-a-1', verdict: 'pass', count: 1, durationMs: 240_000, permitWaitMs: 0 }, now - 3 * 60_000)
+    const tZero = summarizeTelemetry(dbPermitOnly, repo, { sinceHours: 1, now, gates: ['macos'] })
+    assert.equal(tZero.latenciesMs.gateBreakdown.runsWithTimings, 0)
+    assert.equal(tZero.latenciesMs.gateBreakdown.runsWithoutTimings, 1)
+    assert.equal(tZero.latenciesMs.gateBreakdown.permitWaitMs.count, 1)
+    assert.equal(tZero.latenciesMs.gateBreakdown.permitWaitMs.max, 0)
+    assert.equal(tZero.latenciesMs.gateBreakdown.unclassifiedWithTimingsMs.count, 0)
+    assert.equal(tZero.latenciesMs.gateBreakdown.uninstrumentedGateMs.max, 240_000)
+    assert.ok(tZero.bottlenecks[0]?.includes('timings 0/1'))
+    assert.ok(!tZero.bottlenecks.some((b) => b.includes('unclassified gate overhead')))
+
+    recordEvent(dbPermitOnly, repo, 'gate_reported', { batchId: 'p2', head: 'b'.repeat(40), gate: 'macos', slotLabel: 'host-a-2', verdict: 'pass', count: 1, durationMs: 300_000, permitWaitMs: 30_000 }, now - 2 * 60_000)
+    recordEvent(dbPermitOnly, repo, 'gate_reported', { batchId: 'p3', head: 'c'.repeat(40), gate: 'macos', slotLabel: 'host-a-2', verdict: 'pass', count: 1, durationMs: 310_000, timings: { permit_wait: 45_000 } }, now - 60_000)
+    const tPermit = summarizeTelemetry(dbPermitOnly, repo, { sinceHours: 1, now, gates: ['macos'] })
+    assert.equal(tPermit.latenciesMs.gateBreakdown.runsWithTimings, 0)
+    assert.equal(tPermit.latenciesMs.gateBreakdown.runsWithoutTimings, 3)
+    assert.equal(tPermit.latenciesMs.gateBreakdown.permitWaitMs.count, 3)
+    assert.equal(tPermit.latenciesMs.gateBreakdown.permitWaitMs.max, 45_000)
+    assert.equal(tPermit.latenciesMs.gateBreakdown.unclassifiedWithTimingsMs.count, 0)
+    assert.ok(tPermit.bottlenecks.some((b) => b.includes('host permit wait') && b.includes('45s')))
+    assert.ok(!tPermit.bottlenecks.some((b) => b.includes('unclassified gate overhead')))
+  }
+
+  // Percentile boundaries: n=2 (p95===max) and n=20 (p95 < max, bottlenecks still displays max alongside p95)
+  // plus repo-agnostic step named permit_tests must NOT be misclassified as permit wait.
+  {
+    const dbBound = new DatabaseSync(':memory:')
+    t.after(() => dbBound.close())
+    recordEvent(dbBound, repo, 'gate_reported', { batchId: 'd1', head: 'd'.repeat(40), gate: 'linux', slotLabel: 'host-b-1', verdict: 'pass', count: 1, durationMs: 10_000, timings: { permit_tests: 8_000 } }, now - 25 * 60_000)
+    recordEvent(dbBound, repo, 'gate_reported', { batchId: 'd2', head: 'e'.repeat(40), gate: 'linux', slotLabel: 'host-b-2', verdict: 'pass', count: 1, durationMs: 90_000, timings: { permit_tests: 80_000 } }, now - 24 * 60_000)
+    for (let i = 1; i <= 20; i++) {
+      const dur = i === 20 ? 900_000 : i * 10_000
+      recordEvent(dbBound, repo, 'gate_reported', { batchId: `m${i}`, head: 'f'.repeat(40), gate: 'macos', slotLabel: 'host-a-1', verdict: 'pass', count: 1, durationMs: dur, timings: { check: dur } }, now - (21 - i) * 60_000)
+    }
+    const tBound = summarizeTelemetry(dbBound, repo, { sinceHours: 1, now, gates: ['linux', 'macos'] })
+    assert.equal(tBound.latenciesMs.gateDurationByGate.linux.p95, 90_000, 'n=2 nearest-rank p95 equals max')
+    assert.equal(tBound.latenciesMs.gateBreakdown.byGate.linux.permitWaitMs.count, 0, 'permit_tests is not a permit wait')
+    assert.equal(tBound.latenciesMs.gateBreakdown.byGate.linux.runsWithTimings, 2)
+    assert.equal(tBound.latenciesMs.gateDurationByGate.macos.count, 20)
+    assert.equal(tBound.latenciesMs.gateDurationByGate.macos.p95, 190_000, 'n=20 nearest-rank p95 is 19th item')
+    assert.equal(tBound.latenciesMs.gateDurationByGate.macos.max, 900_000)
+    assert.ok(
+      tBound.bottlenecks.some((b) => b.includes('macos gate p95 3m10s') && b.includes('max 15m') && b.includes('n=20')),
+      'n=20 bottleneck must still surface max when max > p95',
+    )
+  }
+})

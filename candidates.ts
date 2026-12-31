@@ -1349,6 +1349,7 @@ export function candidates(
     evidence: string,
     meta?: {
       timings?: Record<string, number>
+      permitWaitMs?: number
       cache?: { status: 'hit' | 'miss' | 'partial' | 'unknown'; isolatedOutput?: boolean }
       failure?: FailureDiagnostic
       verifiedConsumers?: readonly string[]
@@ -1357,6 +1358,18 @@ export function candidates(
     const cleanFailure = sanitizeFailureDiagnostic(meta?.failure)
     if (cleanFailure && outcome !== 'blocked')
       throw Error('Failure diagnostic is only allowed when verdict is blocked.')
+    let cleanPermitWaitMs: number | undefined
+    if (meta?.permitWaitMs !== undefined) {
+      if (
+        typeof meta.permitWaitMs !== 'number' ||
+        !Number.isFinite(meta.permitWaitMs) ||
+        meta.permitWaitMs < 0 ||
+        meta.permitWaitMs > 86_400_000
+      ) {
+        throw Error('Invalid permitWaitMs.')
+      }
+      cleanPermitWaitMs = Math.round(meta.permitWaitMs)
+    }
     const cleanConsumers = meta?.verifiedConsumers?.length
       ? [...new Set(meta.verifiedConsumers.map((c) => c.trim()).filter(Boolean))].sort((a, b) =>
           a.toLowerCase().localeCompare(b.toLowerCase()),
@@ -1479,6 +1492,7 @@ export function candidates(
           count,
           durationMs: Math.max(0, reportedAt - claimedAt),
           ...(hasTimings ? { timings: cleanTimings } : {}),
+          ...(cleanPermitWaitMs !== undefined ? { permitWaitMs: cleanPermitWaitMs } : {}),
           ...(cleanCache ? { cache: cleanCache } : {}),
           ...(cleanFailure ? { failureClass: cleanFailure.class } : {}),
         },
