@@ -749,11 +749,16 @@ if (args.action === 'worker') {
         while (!stop.signal.aborted) {
           const tokenBefore = readWakeToken()
           try {
-            const result = (await coordinate('integrate', { ...args, writerInstanceId })) as { next: string }
+            const result = (await coordinate('integrate', { ...args, writerInstanceId })) as {
+              next: string
+              reason?: string
+            }
             console.log(JSON.stringify(result))
             if (stop.signal.aborted) break
-            if (result.next === 'wait') await waitForWake(15000, stop.signal, undefined, tokenBefore)
-            else if (result.next === 'idle') await waitForWake(30000, stop.signal, undefined, tokenBefore)
+            if (result.next === 'wait') {
+              const waitMs = result.reason === 'workflow_run_not_spawned' ? 5000 : 15000
+              await waitForWake(waitMs, stop.signal, undefined, tokenBefore)
+            } else if (result.next === 'idle') await waitForWake(30000, stop.signal, undefined, tokenBefore)
           } catch (error) {
             if (stop.signal.aborted) break
             console.error(error instanceof Error ? error.message : 'Reconcile before retrying.')

@@ -17,7 +17,20 @@ type Brief = { base: string; done: string } & (
       toolPreflight: PullToolPreflight
       claimRequired: true
     }
-  | { kind: 'inspect_main'; readOnly: true; branch: string; checks: Live['main']['problems'] }
+  | {
+      kind: 'inspect_main'
+      readOnly: true
+      branch: string
+      checks: Live['main']['problems']
+      effectiveRepairMode?: 'direct' | 'pull_request'
+      suspectLandings?: { number: number; candidateId: string; landedSha: string }[]
+      repairContractTemplate?: {
+        label: 'bakery:repair'
+        failingSha: string
+        delivery: 'direct' | 'pull_request'
+        requiredFields: readonly string[]
+      }
+    }
   | {
       kind: 'inspect_pull'
       claimRequired: boolean
@@ -135,6 +148,7 @@ export function frame(
       progress: board.progress,
       recovery: board.recovery,
       saturation: board.recovery.saturation,
+      laneScopes: board.recovery.saturation.laneScopes,
       approvals: board.approvals,
       ...(board.inheritedFailureWaitlist?.length
         ? { inheritedFailureWaitlist: board.inheritedFailureWaitlist }
@@ -163,15 +177,20 @@ export function frame(
   const mainBlocksSwarm = isDirectFleet(board.direct)
     ? main.state !== 'passed' && main.state !== 'pending'
     : main.state !== 'passed'
-  if (mainBlocksSwarm)
+  if (mainBlocksSwarm) {
+    const primary = board.recovery?.main?.primaryBlocker
     briefs.push({
       kind: 'inspect_main',
       readOnly: true,
       base: main.sha,
       branch,
       checks: main.problems,
+      ...(primary?.effectiveRepairMode ? { effectiveRepairMode: primary.effectiveRepairMode } : {}),
+      ...(primary?.suspectLandings?.length ? { suspectLandings: primary.suspectLandings } : {}),
+      ...(primary?.repairContractTemplate ? { repairContractTemplate: primary.repairContractTemplate } : {}),
       done: 'Identify the blocking check, owner and next action. No reruns.',
     })
+  }
   const policy = repoPolicy(board.repo)
   if (!board.truncated)
     for (const handoff of board.team?.work ?? []) {
@@ -275,7 +294,7 @@ export function frame(
     })
   }
   const pullEdits: Brief[] = []
-  if (board.authority === 'local-coordinator-only' && canEditPull) {
+  if (board.authority === 'local-coordinator-only' && canEditPull && !mainBlocksSwarm) {
     for (const p of pulls.filter(
       (p) =>
         !('handoff' in p && p.handoff) &&
@@ -317,7 +336,7 @@ export function frame(
   if (board.authority === 'local-coordinator-only' && mainFailing && !board.truncated) {
     const hasActiveRepair =
       hasOpenRepairPr ||
-      board.reservations.some((r) => !r.candidate && Boolean(r.repairBase)) ||
+      board.reservations.some((r) => !r.candidate && r.repairBase === main.sha) ||
       Boolean(
         board.direct?.candidates.some(
           (c) => c.repair && c.repairBase === main.sha && (c.state === 'queued' || c.state === 'batched'),
@@ -380,10 +399,20 @@ export function frame(
         done: reservationOnly ? 'Reserve only. Do not start implementation.' : 'Claim before any work. Verify the issue acceptance criteria and report evidence for the exact commit.',
       })
   }
+  const blockedCandidateRevs = new Map<number, string>()
+  for (const c of board.direct?.candidates ?? []) {
+    if (c.state === 'blocked' && c.number != null && c.revision) {
+      blockedCandidateRevs.set(c.number, c.revision)
+    }
+  }
   if (board.authority !== 'local-coordinator-only' || (!mainBlocksSwarm && !ready.length)) {
     for (const r of [
       ...ready,
-      ...held.filter((h) => h.reason === 'triage' || h.reason === 'declare_scope'),
+      ...held.filter(
+        (h) =>
+          (h.reason === 'triage' || h.reason === 'declare_scope') &&
+          blockedCandidateRevs.get(h.number) !== h.revision,
+      ),
     ]) {
       work.push({
         kind: 'triage',
@@ -399,7 +428,11 @@ export function frame(
     }
   } else if (mainBlocksSwarm) {
     // While main is failing, write candidates remain blocked; allow non-conflicting read-only triage/scope prep.
-    for (const r of held.filter((h) => h.reason === 'triage' || h.reason === 'declare_scope')) {
+    for (const r of held.filter(
+      (h) =>
+        (h.reason === 'triage' || h.reason === 'declare_scope') &&
+        blockedCandidateRevs.get(h.number) !== h.revision,
+    )) {
       work.push({
         kind: 'triage',
         track: r.track,
@@ -426,7 +459,8 @@ export function frame(
     progress: board.progress,
     recovery: board.recovery,
     saturation: board.recovery.saturation,
-    approvals:board.approvals,
+    laneScopes: board.recovery.saturation.laneScopes,
+    approvals: board.approvals,
     ...(board.inheritedFailureWaitlist?.length
       ? { inheritedFailureWaitlist: board.inheritedFailureWaitlist }
       : {}),

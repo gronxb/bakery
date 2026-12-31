@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
@@ -492,16 +492,20 @@ export function recordObservedBoardContext(
   ensureWakeEventsTable(db)
   let context: ObservedBoardContext
   let mainRecovered = false
+  let mainFailed = false
   db.exec('BEGIN IMMEDIATE')
   try {
     const prior = readObservedBoardContext(db, repo, { now, staleAfterMs: OBSERVED_BOARD_STALE_MS })
     const priorState = prior.context?.mainState
+    const priorSha = prior.context?.mainSha
+    const isNowFailing = mainState === 'failed' || mainState === 'cancelled' || mainState === 'action_required'
+    const wasFailing = priorState === 'failed' || priorState === 'cancelled' || priorState === 'action_required'
     mainRecovered = Boolean(
       priorState &&
-        (((priorState === 'failed' || priorState === 'cancelled' || priorState === 'action_required') &&
-          (mainState === 'pending' || mainState === 'passed')) ||
+        ((wasFailing && (mainState === 'pending' || mainState === 'passed')) ||
           (priorState === 'pending' && mainState === 'passed')),
     )
+    mainFailed = Boolean(priorState && isNowFailing && (!wasFailing || priorSha !== mainSha))
     let repairPulls: ObservedRepairPull[] | undefined
     if (input.repairPulls !== undefined) {
       repairPulls = input.repairPulls
@@ -574,6 +578,20 @@ export function recordObservedBoardContext(
         { now, emitWake: false },
       )
     }
+    if (mainFailed) {
+      recordWakeEvent(
+        db,
+        repo,
+        'main_failed',
+        {
+          branch,
+          sha: mainSha.slice(0, 12),
+          fromState: priorState ?? 'unknown',
+          toState: mainState,
+        },
+        { now, emitWake: false },
+      )
+    }
     db.exec('COMMIT')
   } catch (error) {
     try {
@@ -583,7 +601,7 @@ export function recordObservedBoardContext(
     }
     throw error
   }
-  if (mainRecovered) {
+  if (mainRecovered || mainFailed) {
     try {
       wakeCoordinator()
     } catch {
@@ -591,6 +609,76 @@ export function recordObservedBoardContext(
     }
   }
   return context
+}
+
+export type LocalPoolLockHolder = {
+  slot: string
+  pid: number
+  acquiredAt: number
+  poolFile: string
+}
+
+function defaultProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+// Strictly read-only inspection of local `.bakery-slot-locks` under the coordinator's official pools directory.
+// Never reads/exposes tokens, never mutates lock files, and never kills processes.
+export function inspectLocalPoolLocksReadOnly(options?: {
+  poolsDir?: string
+  isAlive?: (pid: number) => boolean
+}): Map<string, LocalPoolLockHolder> {
+  const poolsDir = options?.poolsDir ?? join(dataDir, 'fleet', 'pools')
+  const isAlive = options?.isAlive ?? defaultProcessAlive
+  const lockDir = join(poolsDir, '.bakery-slot-locks')
+  const result = new Map<string, LocalPoolLockHolder>()
+  if (!existsSync(poolsDir) || !existsSync(lockDir)) return result
+  try {
+    for (const entry of readdirSync(poolsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      const fullPath = join(poolsDir, entry.name)
+      try {
+        const raw = JSON.parse(readFileSync(fullPath, 'utf8'))
+        const list: { slot?: unknown }[] = Array.isArray(raw)
+          ? raw
+          : raw && typeof raw === 'object' && Array.isArray(raw.slots)
+            ? raw.slots
+            : raw && typeof raw === 'object' && typeof raw.slot === 'string'
+              ? [raw]
+              : []
+        for (const item of list) {
+          const slot = typeof item?.slot === 'string' ? item.slot.trim() : ''
+          if (!slot) continue
+          const lockFile = join(
+            lockDir,
+            createHash('sha256').update(slot, 'utf8').digest('hex').slice(0, 24) + '.lock',
+          )
+          if (!existsSync(lockFile)) continue
+          try {
+            const parsed = JSON.parse(readFileSync(lockFile, 'utf8')) as { pid?: unknown; acquiredAt?: unknown }
+            const pid = Number(parsed?.pid)
+            const acquiredAt = Number(parsed?.acquiredAt ?? 0)
+            if (isAlive(pid)) {
+              result.set(slot, { slot, pid, acquiredAt: Number.isFinite(acquiredAt) ? acquiredAt : 0, poolFile: entry.name })
+            }
+          } catch {
+            // Ignore unreadable or concurrently released lock file.
+          }
+        }
+      } catch {
+        // Ignore malformed JSON file.
+      }
+    }
+  } catch {
+    // Ignore unreadable pools directory.
+  }
+  return result
 }
 
 export function readObservedBoardContext(

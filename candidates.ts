@@ -861,6 +861,7 @@ export function candidates(
       candidates: activeCandidates.map((c) => ({
         id: c.id,
         number: c.claim.number,
+        revision: c.claim.revision,
         source: c.source,
         base: c.base,
         core: c.core,
@@ -1757,7 +1758,7 @@ export function candidates(
   // Bounded autonomous rework: withdraw blocked non-repair candidates up to maxAttempts once zero
   // active checks remain on their batches, so the issue immediately re-enters ready for a builder to fix.
   // Once attempts >= maxAttempts, leave blocked in Needs you for human attention (no infinite rework loop).
-  function requeueBlocked(maxAttempts = 2, now = Date.now()) {
+  function requeueBlocked(maxAttempts = 2, now = Date.now(), currentTip?: string) {
     if (maxAttempts <= 0) return [] as {
       candidateId: string
       number: number
@@ -1784,8 +1785,15 @@ export function candidates(
         category: string
       }[] = []
       for (const c of allCandidates) {
-        if (c.state !== 'blocked' || c.repair) continue
-        if (c.blockReason === 'main_already_passed' || c.blockReason === 'repair_base_moved') continue
+        if (c.state !== 'blocked') continue
+        // Direct repairs only auto-rework when repairing the live failing tip (never an old SHA or PR-mode repair).
+        if (c.repair && (!currentTip || c.repairBase !== currentTip)) continue
+        if (
+          c.blockReason === 'main_already_passed' ||
+          c.blockReason === 'repair_base_moved' ||
+          c.blockReason === 'repair_pr_required'
+        )
+          continue
         // Never auto-rework environmental, upstream/pre-existing, or undetermined blocks:
         // preserve diagnostics for diagnosis instead of mutating unrelated candidate files.
         const candidateBatchIds = new Set(

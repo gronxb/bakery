@@ -242,6 +242,15 @@ export async function checks(
               : items.some((c) => c.result === 'success')
                 ? 'passed'
                 : 'unknown'
+  const skippedChecks = items
+    .filter((c) => c.kind === 'check_run' && c.result === 'skipped')
+    .map((c) => ({
+      name: c.name,
+      ...(c.app ? { app: c.app } : {}),
+      ...(typeof c.checkSuiteId === 'number' ? { checkSuiteId: c.checkSuiteId } : {}),
+      ...(c.detailsUrl ? { detailsUrl: c.detailsUrl } : {}),
+      ...(c.url ? { url: c.url } : {}),
+    }))
   return {
     sha,
     state,
@@ -250,6 +259,7 @@ export async function checks(
     count: items.length,
     incomplete,
     passed: items.filter((c) => c.result === 'success').map((c) => c.name),
+    ...(skippedChecks.length ? { skippedChecks } : {}),
   } as {
     sha: string
     state: string
@@ -258,7 +268,132 @@ export async function checks(
     count: number
     incomplete?: boolean
     passed?: string[]
+    skippedChecks?: { name: string; app?: string; checkSuiteId?: number; detailsUrl?: string; url?: string }[]
   }
+}
+
+export type SkippedCheckItem = {
+  name: string
+  app?: string
+  checkSuiteId?: number
+  detailsUrl?: string
+  url?: string
+}
+
+export type PushWorkflowRunSummary = {
+  id?: number
+  check_suite_id?: number
+  path?: string
+  event?: string
+  head_branch?: string
+  head_sha?: string
+  status?: string
+  conclusion?: string | null
+}
+
+// Single fail-closed source of truth shared by mainChecks, verifyDirect, and verifiedDelivery:
+// A conditional required check completed with conclusion='skipped' is ONLY legitimately non-applicable
+// (never missing) when ALL hold:
+// 1. It is a GitHub Actions check_run (`app === 'github-actions'`), never a third-party app or status context.
+// 2. Its parent push workflow run on this exact (repo, branch, sha) is the LATEST run for a non-empty workflow path
+//    and completed with conclusion='success'.
+// 3. Its checkSuiteId matches the winning run's check_suite_id (when both present) and has zero problems in that suite.
+// 4. Any run-ID URL attribution strictly matches `https://github.com/<repo>/actions/runs/<id>` (preferring GitHub's html_url).
+export function partitionRequiredMainChecks(input: {
+  repo: string
+  branch: string
+  sha: string
+  requiredChecks: readonly string[]
+  passed: readonly string[]
+  problems: readonly { name: string; checkSuiteId?: number }[]
+  skippedChecks?: readonly SkippedCheckItem[]
+  workflowRuns?: readonly PushWorkflowRunSummary[]
+}): { missingRequiredChecks: string[]; legitimatelySkippedRequiredChecks: string[] } {
+  const { repo, branch, sha, requiredChecks, passed, problems, skippedChecks, workflowRuns } = input
+  const passedNames = new Set(passed)
+  const problemNames = new Set(problems.map((p) => p.name))
+  const problemSuiteIds = new Set(
+    problems
+      .map((p) => p.checkSuiteId)
+      .filter((id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0),
+  )
+
+  // Group push runs on exact (branch, sha) by non-empty workflow path and keep ONLY the latest run per path.
+  const runsByPath = new Map<string, PushWorkflowRunSummary[]>()
+  for (const r of workflowRuns ?? []) {
+    const wfPath = r.path?.trim()
+    if (!wfPath || r.event !== 'push' || r.head_branch !== branch || r.head_sha !== sha) continue
+    const list = runsByPath.get(wfPath) ?? []
+    list.push(r)
+    runsByPath.set(wfPath, list)
+  }
+
+  const winningSucceededBySuite = new Map<number, PushWorkflowRunSummary>()
+  const winningSucceededByRunId = new Map<number, PushWorkflowRunSummary>()
+  for (const list of runsByPath.values()) {
+    list.sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
+    const latest = list[0]
+    if (!latest) continue
+    const succeeded = latest.status === 'completed' && latest.conclusion === 'success'
+    if (succeeded) {
+      if (typeof latest.check_suite_id === 'number' && Number.isSafeInteger(latest.check_suite_id) && latest.check_suite_id > 0) {
+        winningSucceededBySuite.set(latest.check_suite_id, latest)
+      }
+      if (typeof latest.id === 'number' && Number.isSafeInteger(latest.id) && latest.id > 0) {
+        winningSucceededByRunId.set(latest.id, latest)
+      }
+    } else {
+      for (const r of list) {
+        if (typeof r.check_suite_id === 'number' && Number.isSafeInteger(r.check_suite_id) && r.check_suite_id > 0) {
+          problemSuiteIds.add(r.check_suite_id)
+        }
+      }
+    }
+  }
+
+  const escapedRepo = repo.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const exactRunUrlRe = new RegExp(`^https://github\\.com/${escapedRepo}/actions/runs/([1-9][0-9]*)(?:/|$)`, 'i')
+  const parseExactRunId = (url?: string): number | null => {
+    if (!url) return null
+    const m = url.trim().match(exactRunUrlRe)
+    return m ? Number(m[1]) : null
+  }
+
+  const isLegitimatelySkipped = (name: string): boolean => {
+    for (const sc of skippedChecks ?? []) {
+      if (sc.name !== name) continue
+      if (sc.app !== 'github-actions') continue
+      if (typeof sc.checkSuiteId === 'number' && problemSuiteIds.has(sc.checkSuiteId)) continue
+      if (typeof sc.checkSuiteId === 'number' && winningSucceededBySuite.has(sc.checkSuiteId)) {
+        return true
+      }
+      // Prefer GitHub-generated html_url over app-controlled details_url, requiring exact repo path AND suite consistency.
+      const runId = parseExactRunId(sc.url) ?? parseExactRunId(sc.detailsUrl)
+      if (runId !== null) {
+        const matched = winningSucceededByRunId.get(runId)
+        if (!matched) continue
+        if (
+          typeof sc.checkSuiteId === 'number' &&
+          typeof matched.check_suite_id === 'number' &&
+          sc.checkSuiteId !== matched.check_suite_id
+        ) {
+          continue
+        }
+        if (typeof matched.check_suite_id === 'number' && problemSuiteIds.has(matched.check_suite_id)) continue
+        return true
+      }
+    }
+    return false
+  }
+
+  const missingRequiredChecks: string[] = []
+  const legitimatelySkippedRequiredChecks: string[] = []
+  for (const name of requiredChecks) {
+    if (passedNames.has(name) || problemNames.has(name)) continue
+    if (isLegitimatelySkipped(name)) legitimatelySkippedRequiredChecks.push(name)
+    else missingRequiredChecks.push(name)
+  }
+  return { missingRequiredChecks, legitimatelySkippedRequiredChecks }
 }
 
 // Single source of truth for default-branch CI shared by the main board, PR gate, and single merge writer.
@@ -269,6 +404,7 @@ export type MainChecksResult = Awaited<ReturnType<typeof checks>> & {
   missingWorkflows?: string[]
   pendingWorkflows?: string[]
   missingRequiredChecks?: string[]
+  legitimatelySkippedRequiredChecks?: string[]
   guardReasons?: string[]
 }
 
@@ -312,6 +448,7 @@ export async function mainChecks(
   const workflowRuns: {
     id?: number
     run_number?: number
+    check_suite_id?: number
     path?: string
     event?: string
     head_branch?: string
@@ -390,11 +527,16 @@ export async function mainChecks(
       id: Number(latest.id ?? 0),
     })
   }
-  const passedNames = new Set(base.passed ?? [])
-  const problemNames = new Set(base.problems.map((p) => p.name))
-  const missingRequiredChecks = requiredChecks.filter(
-    (name) => !passedNames.has(name) && !problemNames.has(name),
-  )
+  const { missingRequiredChecks, legitimatelySkippedRequiredChecks } = partitionRequiredMainChecks({
+    repo,
+    branch,
+    sha,
+    requiredChecks,
+    passed: base.passed ?? [],
+    problems: base.problems,
+    skippedChecks: base.skippedChecks,
+    workflowRuns,
+  })
   for (const name of missingRequiredChecks) {
     guardReasons.push('missing_required_main_check:' + name)
   }
@@ -424,6 +566,7 @@ export async function mainChecks(
     ...(missingWorkflows.length ? { missingWorkflows } : {}),
     ...(pendingWorkflows.length ? { pendingWorkflows } : {}),
     ...(missingRequiredChecks.length ? { missingRequiredChecks } : {}),
+    ...(legitimatelySkippedRequiredChecks.length ? { legitimatelySkippedRequiredChecks } : {}),
     ...(guardReasons.length ? { guardReasons } : {}),
   } as MainChecksResult
 }
@@ -1344,10 +1487,23 @@ export async function mainPushQueue(
 
     let safe = true
     let reason: MainWorkflowQueueState['reason']
+    const tipAlreadyHasCompletedFailure = branchPushRuns.some(
+      (r) =>
+        r.head_sha === tipSha &&
+        r.status === 'completed' &&
+        Boolean(r.conclusion) &&
+        !['success', 'neutral', 'skipped'].includes(String(r.conclusion)),
+    )
     if (role !== 'observed_push') {
       if (!tipRun) {
-        safe = false
-        reason = 'workflow_run_not_spawned'
+        // When a direct repair is healing a broken tip where another workflow already finished failing
+        // and no runs are active in this workflow, do not permanently deadlock on workflow_run_not_spawned
+        // (e.g., if the broken commit itself prevented this workflow from spawning). Still enforce all
+        // concurrency-queue checks below.
+        if (!(options?.allowFailedTip && active.length === 0 && tipAlreadyHasCompletedFailure)) {
+          safe = false
+          reason = 'workflow_run_not_spawned'
+        }
       } else if (!options?.allowFailedTip && tipRun.status === 'completed' && tipRun.conclusion !== 'success') {
         safe = false
         reason = 'target_ci'

@@ -72,8 +72,11 @@ import {
   inheritedFailureSchema,
   inspections,
   MAX_PULL_RENEWALS,
+  pullEvidenceMatches,
+  pullEvidenceSnapshot,
   type InheritedFailureAttestation,
   type Inspection,
+  type PullEvidenceSnapshot,
 } from './inspection.ts'
 import {
   readLocalOrchestratorConsumerHeartbeat,
@@ -1791,7 +1794,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     const enrolledDefault = direct ? direct.slots.filter((s) => !s.revoked).length : 0
     const inspLedger = local ? inspections(db, repo) : null
     const activeTrain = local && boardEffectivePolicy.trainPolicy ? activeTrainRun(db, repo) : null
-    const board = dashboard(
+        const { inspectLocalPoolLocksReadOnly } = await import('./fleet.ts')
+        const localPoolLocks = local ? inspectLocalPoolLocksReadOnly() : undefined
+        const board = dashboard(
       repo,
       local ? 'local-coordinator-only' : 'recommendation-only',
       snapshot.delivery,
@@ -1816,6 +1821,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         directRepairAfterShaLineage: boardRepairLineage,
         pauseObserved: args.pauseObserved,
         callCancelled: args.callCancelled,
+        ...(localPoolLocks ? { localPoolLocks } : {}),
       },
     )
     if (!linksOnly) {
@@ -2120,7 +2126,23 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             policy: fleetPolicy,
             git: landingGit(config, resolvedTrain.gitEnv),
             writer: resolvedTrain.writer,
-            readOverview: () => overview(get, repo, repository(repo, id), { policy: fleetPolicy }),
+            readOverview: async () => {
+              const ov = await overview(get, repo, repository(repo, id), { policy: fleetPolicy })
+              if (!ov.truncated && ov.main.sha && ov.main.state && ov.main.state !== 'unknown') {
+                try {
+                  const { recordObservedBoardContext } = await import('./fleet.ts')
+                  recordObservedBoardContext(db, repo, {
+                    branch: ov.branch,
+                    mainSha: ov.main.sha,
+                    mainState: ov.main.state,
+                    preserveRepairPullsOnSameSha: true,
+                  })
+                } catch {
+                  // Best-effort observed main context recording.
+                }
+              }
+              return ov
+            },
             readHeadChecks: (headSha) => checks(get, root, headSha),
             readAuthority: (pulls) =>
               readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config)),
@@ -2179,6 +2201,16 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           hasOpenRepairPull: Boolean(openRepairPrForIntegrate),
           directRepairAfterShaLineage: integrateLineage,
         })
+        const { readObservedBoardContext: readObsBeforeIntegrate } = await import('./fleet.ts')
+        const priorObs = readObsBeforeIntegrate(db, repo)
+        const shouldObserveTip = Boolean(
+          requireTargetChecks &&
+            (priorObs.stale ||
+              !priorObs.context ||
+              (currentTipForMode && priorObs.context.mainSha !== currentTipForMode) ||
+              priorObs.context.mainState !== 'passed' ||
+              (priorObs.ageMs ?? 0) >= 60_000),
+        )
         const directResult = await integrate(
           queue,
           landingGit(config, extraEnv),
@@ -2199,6 +2231,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             autoReapExpiredChecks: config.autoReapExpiredChecks,
             maxAutoRework: config.maxAutoRework,
             repairMode: integrateRepairMode,
+            observeTip: shouldObserveTip,
             activeSlots,
             targetChecks: requireTargetChecks
               ? async (tip) => {
@@ -2208,6 +2241,28 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
                     serialMainWorkflows: fleetPolicy.serialMainWorkflows,
                     inspectPushRuns: true,
                   })
+                  if (checked.sha && (checked.state === 'failed' || checked.state === 'cancelled')) {
+                    try {
+                      const failingCheckNames = checked.problems
+                        .filter((p) => !['pending', 'success', 'neutral', 'skipped'].includes(p.result.toLowerCase()))
+                        .map((p) => p.name)
+                      for (const landedCand of queue.list()) {
+                        if (
+                          (landedCand.state === 'landed' || landedCand.state === 'complete') &&
+                          landedCand.landedSha === checked.sha
+                        ) {
+                          queue.recordOriginalShaFailure(
+                            landedCand.id,
+                            checked.sha,
+                            checked.state === 'cancelled' ? 'cancelled' : 'failed',
+                            failingCheckNames,
+                          )
+                        }
+                      }
+                    } catch {
+                      // Best-effort post-merge failure audit recording.
+                    }
+                  }
                   if (checked.sha && checked.state && checked.state !== 'unknown') {
                     try {
                       const { recordObservedBoardContext } = await import('./fleet.ts')
@@ -2269,14 +2324,40 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             policy: fleetPolicy,
             git: landingGit(config, trainGitEnv),
             writer: resolvedTrain.writer,
-            readOverview: () => overview(get, repo, repository(repo, id), { policy: fleetPolicy }),
+            readOverview: async () => {
+              const ov = await overview(get, repo, repository(repo, id), { policy: fleetPolicy })
+              if (!ov.truncated && ov.main.sha && ov.main.state && ov.main.state !== 'unknown') {
+                try {
+                  const { recordObservedBoardContext } = await import('./fleet.ts')
+                  recordObservedBoardContext(db, repo, {
+                    branch: ov.branch,
+                    mainSha: ov.main.sha,
+                    mainState: ov.main.state,
+                    preserveRepairPullsOnSameSha: true,
+                  })
+                } catch {
+                  // Best-effort observed main context recording.
+                }
+              }
+              return ov
+            },
             readHeadChecks: (headSha) => checks(get, root, headSha),
             readAuthority: (pulls) =>
               readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config)),
             pendingAdvanceCheck,
           })
+          const elevatedNext =
+            directResult.next === 'idle'
+              ? trainResult.action === 'landed_train'
+                ? ('continue' as const)
+                : trainResult.action === 'staged_train' ||
+                    trainResult.action === 'waiting_train_ci' ||
+                    trainResult.action === 'held_train_concurrency'
+                  ? ('wait' as const)
+                  : directResult.next
+              : directResult.next
           beatWriter(trainResult.action === 'idle' ? directResult.next : trainResult.action)
-          return { ...directResult, train: trainResult }
+          return { ...directResult, next: elevatedNext, train: trainResult }
         }
         beatWriter(directResult.next)
         return directResult
@@ -3195,7 +3276,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       }
       if (!current && mainBroken) {
         const { candidates: createQueue } = await import('./candidates.ts')
-        const activeRepairRes = local.list().find((c) => !c.candidate && Boolean(c.repairBase))
+        const activeRepairRes = local
+          .list()
+          .find((c) => !c.candidate && c.repairBase === board.main.sha)
         if (activeRepairRes) {
           return {
             next: 'wait',
@@ -3842,7 +3925,36 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           }),
         }
       }
-      const inspectClaimed = ledger.claim({ number, head, base, owner, requestId }, live)
+      let claimLiveEvidence: PullEvidenceSnapshot | undefined
+      let claimReverifyAfterMainRecovery = false
+      try {
+        const livePrChecks = await checks(get, root, pr.head.sha, {
+          policyCheckName: policy.deferredCheckPolicy?.checkName,
+        })
+        const hardFailed = livePrChecks.problems
+          .filter((p) => isHardCheckFailureResult(p.result))
+          .map((p) => p.name)
+        claimLiveEvidence = pullEvidenceSnapshot({
+          draft: Boolean(prAfter.draft ?? pr.draft),
+          mergeable: prAfter.mergeable ?? pr.mergeable,
+          ci: livePrChecks.state,
+          failedChecks: hardFailed,
+        })
+        const priorPeek = ledger.peek(number)
+        if (priorPeek?.inheritedFailure && priorPeek.inheritedFailure.failingMainSha.toLowerCase() !== targetTip.toLowerCase()) {
+          claimReverifyAfterMainRecovery = true
+        }
+      } catch {
+        // Best-effort live evidence capture; fallback uses lease window.
+      }
+      const inspectClaimed = ledger.claim(
+        { number, head, base, owner, requestId },
+        live,
+        {
+          ...(claimLiveEvidence ? { liveEvidence: claimLiveEvidence } : {}),
+          ...(claimReverifyAfterMainRecovery ? { reverifyAfterMainRecovery: true } : {}),
+        },
+      )
       return {
         ...inspectClaimed,
         toolPreflight: buildPullToolPreflight(head, policy.toolCacheRules, {
@@ -3851,8 +3963,35 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         }),
       }
     }
+    let capturedEvidenceSnapshot: PullEvidenceSnapshot | undefined
+    if (outcome === 'blocked' || outcome === 'inspected') {
+      try {
+        const livePrChecks = await checks(get, root, pr.head.sha, {
+          policyCheckName: policy.deferredCheckPolicy?.checkName,
+        })
+        const hardFailed = livePrChecks.problems
+          .filter((p) => isHardCheckFailureResult(p.result))
+          .map((p) => p.name)
+        capturedEvidenceSnapshot = pullEvidenceSnapshot({
+          draft: Boolean(prAfter.draft ?? pr.draft),
+          mergeable: prAfter.mergeable ?? pr.mergeable,
+          ci: livePrChecks.state,
+          failedChecks: hardFailed,
+        })
+      } catch {
+        // Best-effort snapshot capture; fall back to exact (head, base, target) matching.
+      }
+    }
     const finished = ledger.finish(
-      { number, fence, stopped: true, outcome, evidence, inheritedFailure: args.inheritedFailure },
+      {
+        number,
+        fence,
+        stopped: true,
+        outcome,
+        evidence,
+        inheritedFailure: args.inheritedFailure,
+        ...(capturedEvidenceSnapshot ? { evidenceSnapshot: capturedEvidenceSnapshot } : {}),
+      },
       live,
     )
     recordWakeEvent(db, repo, 'slot_released', { number, outcome, reason: 'finish_pull' }, { wakeFile: args.wakeFile })
@@ -4192,6 +4331,7 @@ export function dashboard(
     directRepairAfterShaLineage?: RepairAfterShaLineage
     pauseObserved?: boolean
     callCancelled?: boolean
+    localPoolLocks?: ReadonlyMap<string, { slot: string; pid: number; acquiredAt: number; poolFile: string }>
   },
 ) {
   const runtime = options?.runtime ?? runtimeStatus()
@@ -4206,16 +4346,15 @@ export function dashboard(
     editorByPullHead.set(`${e.number}:${e.newHead}`, e.owner)
   }
   const policyCheckNameLc = policyForRepo.deferredCheckPolicy?.checkName
+  let suppressedUnchangedPullInspections = 0
   const pulls = delivery.pulls.map(({ files, ...p }) => {
-    const inspection = records.find(
-      (r) =>
-        r.number === p.number &&
-        (r.outcome === 'active' ||
-          (r.head === p.head &&
-            r.base === p.base &&
-            (!r.target || r.target === p.target) &&
-            r.expires > Date.now())),
-    )
+    const liveEvidence = pullEvidenceSnapshot({
+      draft: p.draft,
+      mergeable: p.mergeable,
+      ci: p.ci,
+      review: p.review,
+      failedChecks: p.failedChecks,
+    })
     const latestRecord = records.find(
       (r) =>
         r.number === p.number &&
@@ -4238,6 +4377,21 @@ export function dashboard(
       conflicting: p.mergeable === 'CONFLICTING',
       review: p.review,
     })
+    const reverifyAfterMainRecovery = inheritedFailure?.status === 'ready_to_reverify_after_main_recovery'
+    const inspection = records.find(
+      (r) =>
+        r.number === p.number &&
+        (r.outcome === 'active' ||
+          ((r.outcome === 'blocked' || r.outcome === 'inspected') &&
+            r.head === p.head &&
+            r.base === p.base &&
+            (!r.target || r.target === p.target) &&
+            !reverifyAfterMainRecovery &&
+            pullEvidenceMatches(r.evidenceSnapshot, liveEvidence))),
+    )
+    if (inspection && (inspection.outcome === 'blocked' || inspection.outcome === 'inspected')) {
+      suppressedUnchangedPullInspections++
+    }
     const lastEditedBy = editorByPullHead.get(`${p.number}:${p.head}`)
     const editAssessment = assessPullEditPath({ ...p, files }, delivery.branch, policyForRepo, {
       canEditPull,
@@ -4397,13 +4551,34 @@ export function dashboard(
   const activePullEditLocks = records
     .filter((r) => r.outcome === 'active' && r.mode === 'edit' && Array.isArray(r.paths) && r.paths.length > 0)
     .map((r) => ({ number: r.number, paths: r.paths! }))
+  const blockedCandidateKeys = new Set<string>()
+  const blockedCandidateRevisions = new Map<number, string>()
+  for (const cand of direct?.candidates ?? []) {
+    if (cand.state === 'blocked' && cand.number != null && cand.revision) {
+      blockedCandidateKeys.add(`${cand.number}:${cand.revision}`)
+      blockedCandidateRevisions.set(cand.number, cand.revision)
+    }
+  }
+  const claimedNumbers = new Set(claims.map((c) => c.number))
+  const blockedSameRevRows = rows.filter(
+    (r) =>
+      r.group !== 'Closed' &&
+      !claimedNumbers.has(r.number) &&
+      blockedCandidateKeys.has(`${r.number}:${r.revision}`),
+  )
+  const blockedSameRevNums = new Set(blockedSameRevRows.map((r) => r.number))
+  const planRows = blockedSameRevNums.size ? rows.filter((r) => !blockedSameRevNums.has(r.number)) : rows
   const { ready: candidates, held: waiting } = plan(
-    rows,
+    planRows,
     claims,
     delivery.truncated ? 0 : limit,
     linked,
     activePullEditLocks,
   )
+  const suppressedUnchangedBlockedIssues = blockedSameRevRows.length
+  for (const r of blockedSameRevRows) {
+    waiting.push({ number: r.number, reason: 'candidate_blocked_same_revision', owner: undefined })
+  }
   if (delivery.truncated)
     for (const item of waiting) if (item.reason === 'capacity') item.reason = 'verify_pr_links'
   const byNumber = new Map(rows.map((r) => [r.number, r]))
@@ -4954,14 +5129,47 @@ export function dashboard(
     hasOpenRepairPull: repairPulls.length > 0,
     directRepairAfterShaLineage: options?.directRepairAfterShaLineage,
   })
+  const suspectLandings = [
+    ...(direct?.candidates ?? [])
+      .filter((c) => c.landedSha && c.landedSha.toLowerCase() === delivery.main.sha.toLowerCase())
+      .map((c) => ({ number: c.number, candidateId: c.id, landedSha: c.landedSha! })),
+    ...(direct?.postMergeAudits ?? [])
+      .filter((a) => a.audit.originalLandedSha.toLowerCase() === delivery.main.sha.toLowerCase())
+      .map((a) => ({ number: a.number, candidateId: a.candidateId, landedSha: a.audit.originalLandedSha })),
+  ].filter((item, idx, arr) => arr.findIndex((x) => x.number === item.number && x.candidateId === item.candidateId) === idx)
+  const hasActiveRepairCandidate = Boolean(
+    direct?.candidates.some(
+      (c) => c.repair && c.repairBase === delivery.main.sha && (c.state === 'queued' || c.state === 'batched'),
+    ),
+  )
+  const hasActiveRepairReservation = claims.some((c) => !c.candidate && c.repairBase === delivery.main.sha)
+  const hasActiveRepair = hasActiveRepairCandidate || hasActiveRepairReservation || repairPulls.length > 0
+  const readyRepair =
+    main === 'failed' || main === 'cancelled'
+      ? [...ready, ...held.filter((h) => h.reason === 'capacity')].find((r) =>
+          isEligibleRepairIssue(r, delivery.main.sha, boardRepairMode),
+        )
+      : undefined
+  const repairContractTemplate =
+    (main === 'failed' || main === 'cancelled') && !hasActiveRepair && !readyRepair
+      ? {
+          label: 'bakery:repair' as const,
+          failingSha: delivery.main.sha,
+          delivery: boardRepairMode,
+          requiredFields: ['scope.paths', 'repair.failingSha', 'repair.repro', 'repair.verify'] as const,
+        }
+      : undefined
   const primaryBlocker =
     main !== 'passed' && main !== 'pending'
       ? {
           kind: 'main_ci' as const,
           sha: delivery.main.sha,
           state: main,
+          effectiveRepairMode: boardRepairMode,
           failingChecks: delivery.main.problems.map(({ name, result, url }) => ({ name, result, url })),
           repairPulls,
+          ...(suspectLandings.length ? { suspectLandings } : {}),
+          ...(repairContractTemplate ? { repairContractTemplate } : {}),
         }
       : null
 
@@ -5029,25 +5237,15 @@ export function dashboard(
   const actionableVerify = actionableCandidates[0]
   const heldVerify = candidatesToCheck.find((entry) => entry.hold !== null)
 
-  const hasActiveRepairCandidate = Boolean(
-    direct?.candidates.some(
-      (c) => c.repair && c.repairBase === delivery.main.sha && (c.state === 'queued' || c.state === 'batched'),
-    ),
-  )
-  const hasActiveRepairReservation = claims.some((c) => !c.candidate && Boolean(c.repairBase))
-  const hasActiveRepair = hasActiveRepairCandidate || hasActiveRepairReservation || repairPulls.length > 0
-  const readyRepair =
-    main === 'failed' || main === 'cancelled'
-      ? [...ready, ...held.filter((h) => h.reason === 'capacity')].find((r) =>
-          isEligibleRepairIssue(r, delivery.main.sha, boardRepairMode),
-        )
-      : undefined
+  const mainBlocksWrites = isDirectFleet(direct)
+    ? main !== 'passed' && main !== 'pending'
+    : main !== 'passed'
   const runnableVerifications = actionableCandidates.reduce((sum, entry) => sum + entry.unclaimed.length, 0)
   const runnableBuilds =
     !uncertain && authority === 'local-coordinator-only'
-      ? main === 'passed' || main === 'pending'
+      ? !mainBlocksWrites
         ? ready.length
-        : readyRepair && !hasActiveRepair
+        : (main === 'failed' || main === 'cancelled') && readyRepair && !hasActiveRepair
           ? 1
           : 0
       : 0
@@ -5105,7 +5303,76 @@ export function dashboard(
 
   // Read-only non-binding parallel fan-out preview across ALL healthy idle slots on ALL hosts.
   // Never confers ownership; workers still claim atomically via bakery_work / bakery_candidate_take.
-  const dispatchPlan: { slot: string; host: string; action: 'verify' | 'build'; ref: string; gate?: string }[] = []
+  const dispatchPlan: {
+    slot: string
+    host: string
+    lane: 'verification' | 'implementation'
+    action: 'verify' | 'build'
+    ref: string
+    gate?: string
+    reason: string
+  }[] = []
+  const readOnlyDispatchPlan: {
+    slot: string
+    host: string
+    lane: 'read_only'
+    action: 'inspect_main' | 'inspect_pull' | 'triage'
+    ref: string
+    reason: string
+  }[] = []
+
+  const freshInspectPullItems = pulls
+    .filter(
+      (p) =>
+        !('handoff' in p && p.handoff) &&
+        !p.inspection &&
+        p.nextAction !== 'Parked' &&
+        (isRepairLabels(p.labels) ||
+          !p.draft ||
+          p.blocker ||
+          p.mergeable === 'CONFLICTING' ||
+          p.review === 'CHANGES_REQUESTED' ||
+          ['FAILURE', 'ERROR'].includes(p.ci)),
+    )
+    .sort((a, b) => Number(isRepairLabels(b.labels)) - Number(isRepairLabels(a.labels)))
+  const freshTriageItems = held.filter(
+    (h) =>
+      (h.reason === 'triage' || h.reason === 'declare_scope') &&
+      blockedCandidateRevisions.get(h.number) !== h.revision,
+  )
+  const readOnlyWorkItems: {
+    action: 'inspect_main' | 'inspect_pull' | 'triage'
+    ref: string
+    reason: string
+  }[] = []
+  if (mainBlocksWrites && !options?.activeTrain && !repairPulls.length) {
+    readOnlyWorkItems.push({
+      action: 'inspect_main',
+      ref: `${delivery.branch}@${delivery.main.sha.slice(0, 7)}`,
+      reason: 'diagnose_failing_main_ci',
+    })
+  }
+  for (const p of freshInspectPullItems) {
+    readOnlyWorkItems.push({
+      action: 'inspect_pull',
+      ref: 'PR #' + p.number,
+      reason: isRepairLabels(p.labels)
+        ? 'priority_repair_pull_inspection'
+        : mainBlocksWrites
+          ? 'non_mutating_pull_inspection_during_main_hold'
+          : 'fresh_pull_inspection',
+    })
+  }
+  if (authority !== 'local-coordinator-only' || mainBlocksWrites || !ready.length) {
+    for (const h of freshTriageItems) {
+      readOnlyWorkItems.push({
+        action: 'triage',
+        ref: '#' + h.number,
+        reason: mainBlocksWrites ? 'non_mutating_triage_during_main_hold' : 'fresh_issue_triage',
+      })
+    }
+  }
+
   if (!haltedByOrchestrator && !uncertain && !full && authority === 'local-coordinator-only' && idleSlots > 0) {
     const maxBudget =
       roster?.maxActive != null ? Math.min(idleSlots, Math.max(0, roster.maxActive - progress.active)) : idleSlots
@@ -5113,7 +5380,7 @@ export function dashboard(
     const hostLoad = new Map<string, number>()
     for (const h of byHost) hostLoad.set(h.host, h.active)
     const pickIdleSlot = (predicate: (s: (typeof activeEnrolled)[number]) => boolean) => {
-      if (dispatchPlan.length >= maxBudget) return null
+      if (dispatchPlan.length + readOnlyDispatchPlan.length >= maxBudget) return null
       const candidatesForSlot = healthyIdleList
         .map((s, idx) => ({ s, idx, host: hostBySlot.get(s.slot) ?? s.slot.split('@', 1)[0] }))
         .filter(({ s }) => !usedSlots.has(s.slot) && predicate(s))
@@ -5131,6 +5398,11 @@ export function dashboard(
     // Pass 1a: Scarce OS gates first across every eligible batch.
     for (const item of planBatches) {
       const ref = item.batch.issues.map((n) => '#' + n).join(', ')
+      const verifyReason = item.batch.repair
+        ? 'repair_gate_verification'
+        : main === 'pending'
+          ? 'speculative_verification_during_main_pending'
+          : 'gate_verification'
       for (const gate of [...item.unclaimed]) {
         if (gate === 'review') continue
         const chosen = pickIdleSlot(
@@ -5143,9 +5415,11 @@ export function dashboard(
         dispatchPlan.push({
           slot: chosen.s.slot.split('@', 1)[0],
           host: chosen.host,
+          lane: 'verification',
           action: 'verify',
           ref,
           gate,
+          reason: verifyReason,
         })
       }
     }
@@ -5153,6 +5427,11 @@ export function dashboard(
     for (const item of planBatches) {
       if (!item.unclaimed.includes('review')) continue
       const ref = item.batch.issues.map((n) => '#' + n).join(', ')
+      const verifyReason = item.batch.repair
+        ? 'repair_gate_verification'
+        : main === 'pending'
+          ? 'speculative_verification_during_main_pending'
+          : 'gate_verification'
       const chosen = pickIdleSlot(
         (s) => s.roles.includes('review') && !item.batch.authors.includes(s.slot.split('@', 1)[0]),
       )
@@ -5161,18 +5440,25 @@ export function dashboard(
       dispatchPlan.push({
         slot: chosen.s.slot.split('@', 1)[0],
         host: chosen.host,
+        lane: 'verification',
         action: 'verify',
         ref,
         gate: 'review',
+        reason: verifyReason,
       })
     }
     // Pass 2: Ready builds spread across ALL hosts with healthy idle build slots.
-    const buildCandidates =
-      main === 'passed' || main === 'pending'
-        ? ready
-        : (main === 'failed' || main === 'cancelled') && readyRepair && !hasActiveRepair
-          ? [readyRepair]
-          : []
+    const buildCandidates = !mainBlocksWrites
+      ? ready
+      : (main === 'failed' || main === 'cancelled') && readyRepair && !hasActiveRepair
+        ? [readyRepair]
+        : []
+    const buildReason =
+      main === 'pending'
+        ? 'parallel_build_during_main_pending'
+        : main === 'failed' || main === 'cancelled'
+          ? 'isolated_repair_build'
+          : 'ready_scoped_build'
     for (const issue of buildCandidates) {
       const chosen = pickIdleSlot(
         (s) =>
@@ -5184,8 +5470,23 @@ export function dashboard(
       dispatchPlan.push({
         slot: chosen.s.slot.split('@', 1)[0],
         host: chosen.host,
+        lane: 'implementation',
         action: 'build',
         ref: '#' + issue.number,
+        reason: buildReason,
+      })
+    }
+    // Pass 3: Independent non-mutating read-only work on remaining healthy idle slots (never mutates or lands).
+    for (const ro of readOnlyWorkItems) {
+      const chosen = pickIdleSlot((s) => s.roles.includes('review') || s.roles.length > 0)
+      if (!chosen) break
+      readOnlyDispatchPlan.push({
+        slot: chosen.s.slot.split('@', 1)[0],
+        host: chosen.host,
+        lane: 'read_only',
+        action: ro.action,
+        ref: ro.ref,
+        reason: ro.reason,
       })
     }
   }
@@ -5211,8 +5512,184 @@ export function dashboard(
   }
 
   const fleetHasDispatchableWork = enrolledSlots > 0 ? dispatchPlan.length > 0 : hasRunnableWork
+  const writeDispatchCount = dispatchPlan.filter((d) => d.action === 'build').length
+  const verifyDispatchCount = dispatchPlan.filter((d) => d.action === 'verify').length
   const blockedByGlobalStop = enrolledSlots === 0 && expiredOrStopRequired.length > 0
   const allRemainingSlotsStale = enrolledSlots > 0 && idleSlots === 0 && staleSlots > 0
+  const baseCanDispatch =
+    !haltedByOrchestrator &&
+    !uncertain &&
+    !blockedByGlobalStop &&
+    !full &&
+    !allSlotsRevoked &&
+    !slotsExhausted
+  const shouldDispatchWrite =
+    baseCanDispatch && (enrolledSlots > 0 ? writeDispatchCount > 0 : runnableBuilds > 0)
+  const shouldDispatchVerify =
+    baseCanDispatch && (enrolledSlots > 0 ? verifyDispatchCount > 0 : runnableVerifications > 0)
+  const shouldDispatchReadOnly =
+    baseCanDispatch &&
+    readOnlyWorkItems.length > 0 &&
+    (enrolledSlots > 0 ? readOnlyDispatchPlan.length > 0 : true)
+
+  const globalHoldReason = staleSession
+    ? 'reconnect_stale_mcp_session'
+    : uncertain
+      ? 'refresh_required'
+      : clearedObserved
+        ? 'orchestrator_goal_cleared'
+        : pauseObserved
+          ? 'orchestrator_paused'
+          : blockedByGlobalStop || allRemainingSlotsStale
+            ? 'confirm_stop_before_dispatch'
+            : full
+              ? 'capacity_full'
+              : allSlotsRevoked
+                ? 'no_enrolled_slots'
+                : slotsExhausted
+                  ? 'all_slots_busy'
+                  : null
+
+  const mainPushQueueState = direct?.pushQueue
+  const ownPendingLanding =
+    Boolean(direct?.continuousLanding) &&
+    Boolean(direct?.lastLandedHead) &&
+    direct?.lastLandedHead === delivery.main.sha
+  const writerLane: {
+    allowed: boolean
+    status: 'allowed' | 'repair_only' | 'active_train' | 'held_concurrency' | 'held_main_pending' | 'blocked_main_ci' | 'paused' | 'disabled'
+    reason: string
+  } = staleSession || uncertain
+    ? { allowed: false, status: 'paused', reason: staleSession ? 'reconnect_stale_mcp_session' : 'refresh_required' }
+    : clearedObserved
+      ? { allowed: false, status: 'paused', reason: 'orchestrator_goal_cleared' }
+      : pauseObserved
+        ? { allowed: false, status: 'paused', reason: 'orchestrator_paused' }
+        : options?.activeTrain
+          ? {
+              allowed: false,
+              status: 'active_train',
+              reason: `active_official_train_${options.activeTrain.state}:${options.activeTrain.trainBranch}`,
+            }
+          : main === 'failed' || main === 'cancelled' || main === 'action_required'
+            ? boardRepairMode === 'direct' &&
+              (Boolean(readyRepair) ||
+                hasActiveRepairCandidate ||
+                Boolean(direct?.batches.some((b) => b.repair && b.state === 'checking')))
+              ? {
+                  allowed: true,
+                  status: 'repair_only',
+                  reason: 'direct_repair_landing_allowed_normal_landings_held',
+                }
+              : { allowed: false, status: 'blocked_main_ci', reason: 'main_ci_blocked' }
+            : main === 'pending' && mainPushQueueState && !mainPushQueueState.safeToAdvance
+              ? {
+                  allowed: false,
+                  status: 'held_concurrency',
+                  reason: mainPushQueueState.reason ?? 'target_ci_concurrency_queue',
+                }
+              : main === 'pending' && !ownPendingLanding
+                ? {
+                    allowed: false,
+                    status: 'held_main_pending',
+                    reason: direct?.continuousLanding ? 'waiting_on_external_main_ci' : 'waiting_on_main_ci',
+                  }
+                : isDirectFleet(direct) ||
+                    Boolean(options?.writerHeartbeat?.heartbeat?.directLanding) ||
+                    Boolean(options?.trainExecutor?.canExecuteNow)
+                  ? {
+                      allowed: true,
+                      status: 'allowed',
+                      reason:
+                        main === 'pending'
+                          ? 'continuous_landing_allowed_on_own_pending_tip'
+                          : 'ready_to_land',
+                    }
+                  : { allowed: false, status: 'disabled', reason: 'landing_writer_not_enabled' }
+
+  const implementationLane: {
+    allowed: boolean
+    mode: 'normal' | 'repair_only' | 'paused'
+    runnableCount: number
+    reason: string
+  } = {
+    allowed: shouldDispatchWrite,
+    mode: globalHoldReason
+      ? 'paused'
+      : !mainBlocksWrites
+        ? 'normal'
+        : (main === 'failed' || main === 'cancelled') && readyRepair && !hasActiveRepair
+          ? 'repair_only'
+          : 'paused',
+    runnableCount: runnableBuilds,
+    reason: globalHoldReason
+      ? globalHoldReason
+      : shouldDispatchWrite
+        ? main === 'pending'
+          ? 'main_ci_pending_parallel_builds_allowed'
+          : main === 'failed' || main === 'cancelled'
+            ? 'repair_only_build_runnable_normal_writes_held'
+            : 'runnable_builds_available'
+        : main === 'pending' && mainBlocksWrites
+          ? 'waiting_on_main_ci'
+          : main === 'failed' || main === 'cancelled' || main === 'action_required'
+            ? 'main_ci_blocked_normal_writes_held'
+            : runnableBuilds > 0 && enrolledSlots > 0
+              ? 'no_matching_idle_build_slot'
+              : 'no_ready_builds',
+  }
+
+  const verificationLane: {
+    allowed: boolean
+    runnableCount: number
+    reason: string
+  } = {
+    allowed: shouldDispatchVerify,
+    runnableCount: runnableVerifications,
+    reason: globalHoldReason
+      ? globalHoldReason
+      : shouldDispatchVerify
+        ? main === 'pending'
+          ? 'main_ci_pending_speculative_verification_allowed'
+          : main === 'failed' || main === 'cancelled'
+            ? 'repair_verification_runnable'
+            : 'runnable_verifications_available'
+        : runnableVerifications > 0 && enrolledSlots > 0
+          ? 'no_matching_idle_verifier_slot'
+          : main === 'failed' || main === 'cancelled' || main === 'action_required'
+            ? 'no_runnable_verifications_during_main_hold'
+            : 'no_runnable_verifications',
+  }
+
+  const readOnlyLane: {
+    allowed: boolean
+    runnableCount: number
+    suppressedUnchangedCount: number
+    reason: string
+  } = {
+    allowed: shouldDispatchReadOnly,
+    runnableCount: readOnlyWorkItems.length,
+    suppressedUnchangedCount: suppressedUnchangedPullInspections + suppressedUnchangedBlockedIssues,
+    reason: globalHoldReason
+      ? globalHoldReason
+      : shouldDispatchReadOnly
+        ? mainBlocksWrites
+          ? 'non_mutating_read_only_allowed_during_main_hold'
+          : 'read_only_work_available'
+        : readOnlyWorkItems.length === 0
+          ? suppressedUnchangedPullInspections + suppressedUnchangedBlockedIssues > 0
+            ? 'unchanged_completed_or_blocked_items_suppressed'
+            : 'no_fresh_read_only_work'
+          : 'no_idle_slot_for_read_only',
+  }
+
+  const laneScopes = {
+    writer: writerLane,
+    implementation: implementationLane,
+    verification: verificationLane,
+    readOnly: readOnlyLane,
+  }
+
   const saturation = {
     enrolledSlots,
     activeSlots: activeSlotsCount,
@@ -5220,14 +5697,14 @@ export function dashboard(
     idleSlots,
     runnableBuilds,
     runnableVerifications,
-    shouldDispatch:
-      !haltedByOrchestrator &&
-      !uncertain &&
-      !blockedByGlobalStop &&
-      !full &&
-      !allSlotsRevoked &&
-      !slotsExhausted &&
-      fleetHasDispatchableWork,
+    runnableReadOnly: readOnlyWorkItems.length,
+    suppressedUnchangedPullInspections,
+    suppressedUnchangedBlockedIssues,
+    shouldDispatch: baseCanDispatch && fleetHasDispatchableWork,
+    shouldDispatchWrite,
+    shouldDispatchVerify,
+    shouldDispatchReadOnly,
+    laneScopes,
     reason: staleSession
       ? 'reconnect_stale_mcp_session'
       : uncertain
@@ -5252,15 +5729,20 @@ export function dashboard(
                     : 'runnable_work_available'
                 : hasRunnableWork && enrolledSlots > 0
                   ? 'no_matching_idle_slot'
-                  : expiredOrStopRequired.length
-                    ? 'confirm_stop_before_dispatch'
-                    : main === 'pending'
-                      ? 'waiting_on_main_ci'
-                      : main === 'failed' || main === 'cancelled' || main === 'action_required'
-                        ? 'main_ci_blocked'
-                        : 'queue_clear',
+                  : shouldDispatchReadOnly
+                    ? main === 'failed' || main === 'cancelled' || main === 'action_required'
+                      ? 'main_ci_blocked_read_only_allowed'
+                      : 'read_only_work_available'
+                    : expiredOrStopRequired.length
+                      ? 'confirm_stop_before_dispatch'
+                      : main === 'pending'
+                        ? 'waiting_on_main_ci'
+                        : main === 'failed' || main === 'cancelled' || main === 'action_required'
+                          ? 'main_ci_blocked'
+                          : 'queue_clear',
     ...(byHost.length ? { byHost } : {}),
     ...(dispatchPlan.length ? { dispatchPlan } : {}),
+    ...(readOnlyDispatchPlan.length ? { readOnlyDispatchPlan } : {}),
   }
 
   const waitingStatus = staleSession
@@ -5403,12 +5885,60 @@ export function dashboard(
             : orchestratorLinkState === 'no_available_workers'
               ? 'No enrolled active worker slots are available; enroll or reconnect healthy workers before dispatching.'
               : orchestratorLinkState === 'external_orchestrator_disconnected'
-                ? 'Bakery internal wake events (main_recovered, slot_released, approval_arrived, repair_audit_arrived, batch_landed) fire locally, but no active external orchestrator event consumer is attached (liveness=' +
+                ? 'Bakery internal wake events (main_failed, main_recovered, slot_released, approval_arrived, repair_audit_arrived, batch_landed) fire locally, but no active external orchestrator event consumer is attached (liveness=' +
                   consumerLiveness +
                   '). Internal wakes alone cannot wake an idle external orchestrator; subscribe an approved active orchestrator via bakery_wait or `bakery events <repo> --consumer <id> --wait 25`.'
                 : 'Approved external orchestrator is active and linked via live event consumer' +
                   (consumerObserved?.consumer?.consumerId ? ' (' + consumerObserved.consumer.consumerId + ')' : '') +
-                  '; ready for immediate redispatch on main_recovered, slot_released, approval_arrived, repair_audit_arrived, and batch_landed without bypassing pause/clear boundaries.'
+                  '; ready for immediate redispatch on main_failed, main_recovered, slot_released, approval_arrived, repair_audit_arrived, and batch_landed without bypassing pause/clear boundaries.'
+
+  const revokedByStem = new Map<string, number>()
+  const activeStems = new Set<string>()
+  for (const s of direct?.slots ?? []) {
+    const stem = s.slot.split('@', 1)[0]
+    if (s.revoked) revokedByStem.set(stem, (revokedByStem.get(stem) ?? 0) + 1)
+    else activeStems.add(stem)
+  }
+  const revokedStandaloneCoexisting = [...activeStems]
+    .filter((stem) => (revokedByStem.get(stem) ?? 0) > 0)
+    .sort()
+    .map((stem) => ({
+      slot: stem,
+      officialPoolAvailable: true as const,
+      revokedDuplicateCount: revokedByStem.get(stem)!,
+      guidance:
+        'Official pool slot is active and healthy; HTTP 403 on a revoked legacy standalone credential for ' +
+        stem +
+        ' does not mean the official pool slot is unavailable. Disconnect legacy standalone clients and use the official --slot-pool.',
+    }))
+  const lockHeldByLiveIdleProcess: {
+    slot: string
+    pid: number
+    poolFile: string
+    boardState: 'idle'
+    guidance: string
+  }[] = []
+  const localPoolLocks = options?.localPoolLocks
+  if (localPoolLocks) {
+    for (const s of healthyIdleList) {
+      const lock = localPoolLocks.get(s.slot)
+      if (!lock) continue
+      const stem = s.slot.split('@', 1)[0]
+      lockHeldByLiveIdleProcess.push({
+        slot: stem,
+        pid: lock.pid,
+        poolFile: lock.poolFile,
+        boardState: 'idle',
+        guidance:
+          'A live local worker process (PID ' +
+          lock.pid +
+          ') holds the local pool lock for ' +
+          stem +
+          ' while the slot is idle on the board. Reuse that existing session or reconnect it when idle rather than spawning a competing worker process.',
+      })
+    }
+  }
+  const remoteSlotsUnobservable = activeEnrolled.filter((s) => !localPoolLocks?.has(s.slot)).length
 
   const diagnostics = {
     pause: {
@@ -5439,6 +5969,12 @@ export function dashboard(
       writerLiveness,
       writerConfiguredHere,
       canReclaimWithoutStopConfirmation: false as const,
+    },
+    connectionAvailability: {
+      localLockObservability: localPoolLocks ? ('local_coordinator_host_only' as const) : ('unobserved' as const),
+      remoteSlotsLocalLockUnobservable: remoteSlotsUnobservable,
+      lockHeldByLiveIdleProcess,
+      revokedStandaloneCoexisting,
     },
     orchestratorLink: {
       state: orchestratorLinkState,
@@ -5544,12 +6080,13 @@ export function dashboard(
   }
   const needsPullFix = (p: (typeof pulls)[number]) =>
     !('handoff' in p && p.handoff) &&
+    !('inheritedFailure' in p && p.inheritedFailure?.doNotDuplicateFixOnPull) &&
     (!p.inspection || p.inspection.outcome === 'blocked') &&
     (p.inspection?.outcome === 'blocked' ||
       p.mergeable === 'CONFLICTING' ||
       ['FAILURE', 'ERROR'].includes(p.ci) ||
       p.review === 'CHANGES_REQUESTED')
-  const editPullCandidates = canEditPull
+  const editPullCandidates = canEditPull && !mainBlocksWrites
     ? pulls.filter((p) => p.editEligible && p.editPath === 'incremental_edit' && needsPullFix(p))
     : []
   const replacementPullCandidates = pulls.filter(
@@ -5765,6 +6302,9 @@ export function dashboard(
       ...(delivery.main.pendingWorkflows?.length ? { pendingWorkflows: delivery.main.pendingWorkflows } : {}),
       ...(delivery.main.missingRequiredChecks?.length
         ? { missingRequiredChecks: delivery.main.missingRequiredChecks }
+        : {}),
+      ...(delivery.main.legitimatelySkippedRequiredChecks?.length
+        ? { legitimatelySkippedRequiredChecks: delivery.main.legitimatelySkippedRequiredChecks }
         : {}),
       ...(direct?.pushQueue
         ? {

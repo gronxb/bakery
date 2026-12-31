@@ -714,6 +714,7 @@ export function summarizeTelemetry(
 }
 
 export const WAKE_EVENT_KINDS = [
+  'main_failed',
   'main_recovered',
   'slot_released',
   'approval_arrived',

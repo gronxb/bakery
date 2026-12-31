@@ -47,6 +47,72 @@ export const inheritedFailureSchema = z
   )
 export type InheritedFailureAttestation = z.infer<typeof inheritedFailureSchema>
 
+export type PullEvidenceSnapshot = {
+  draft: boolean
+  mergeable: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN'
+  ci?: 'passed' | 'pending' | 'failed' | 'unknown'
+  review?: string
+  failedChecks: string[]
+}
+
+function normalizeEvidenceCi(raw?: string | null): 'passed' | 'pending' | 'failed' | 'unknown' {
+  const v = String(raw ?? '').trim().toLowerCase()
+  if (v === 'success' || v === 'passed') return 'passed'
+  if (v === 'pending' || v === 'expected') return 'pending'
+  if (v === 'failure' || v === 'error' || v === 'failed' || v === 'cancelled' || v === 'action_required')
+    return 'failed'
+  return 'unknown'
+}
+
+export function pullEvidenceSnapshot(input: {
+  draft?: boolean
+  mergeable?: string | boolean | null
+  ci?: string | null
+  review?: string | null
+  failedChecks?: readonly string[]
+}): PullEvidenceSnapshot {
+  const mergeable =
+    input.mergeable === true || String(input.mergeable ?? '').toUpperCase() === 'MERGEABLE'
+      ? 'MERGEABLE'
+      : input.mergeable === false || String(input.mergeable ?? '').toUpperCase() === 'CONFLICTING'
+        ? 'CONFLICTING'
+        : 'UNKNOWN'
+  const ci = normalizeEvidenceCi(input.ci)
+  const rawReview = String(input.review ?? '').trim().toUpperCase()
+  const review = rawReview && rawReview !== 'UNKNOWN' ? rawReview : undefined
+  const failedChecks = [
+    ...new Set((input.failedChecks ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean)),
+  ].sort()
+  return {
+    draft: Boolean(input.draft),
+    mergeable,
+    ...(ci !== 'unknown' ? { ci } : {}),
+    ...(review ? { review } : {}),
+    failedChecks,
+  }
+}
+
+export function pullEvidenceMatches(
+  stored: PullEvidenceSnapshot | undefined,
+  live: PullEvidenceSnapshot,
+): boolean {
+  if (!stored) return true
+  if (Boolean(stored.draft) !== Boolean(live.draft)) return false
+  if (live.mergeable === 'CONFLICTING' && stored.mergeable !== 'CONFLICTING') return false
+  if (
+    stored.mergeable !== 'UNKNOWN' &&
+    live.mergeable !== 'UNKNOWN' &&
+    stored.mergeable !== live.mergeable
+  )
+    return false
+  if (stored.ci && stored.ci !== 'unknown' && live.ci && live.ci !== 'unknown' && stored.ci !== live.ci)
+    return false
+  if (stored.review && live.review && stored.review !== live.review) return false
+  const a = [...stored.failedChecks].sort()
+  const b = [...live.failedChecks].sort()
+  return a.length === b.length && a.every((v, i) => v === b[i])
+}
+
 export type InspectionMode = 'inspect' | 'edit'
 type Revision = { number: number; head: string; base: string; target?: string; headRef?: string; author?: string }
 type Outcome = 'released' | 'blocked' | 'inspected' | 'updated'
@@ -75,6 +141,7 @@ type Finish = {
   evidence?: string
   newHead?: string
   inheritedFailure?: InheritedFailureAttestation
+  evidenceSnapshot?: PullEvidenceSnapshot
 }
 export type Inspection = Revision & {
   mode?: InspectionMode
@@ -88,6 +155,7 @@ export type Inspection = Revision & {
   outcome: 'active' | Outcome
   evidence?: string
   inheritedFailure?: InheritedFailureAttestation
+  evidenceSnapshot?: PullEvidenceSnapshot
 }
 
 const fullShaRe = /^[0-9a-f]{40}$/i
@@ -152,7 +220,11 @@ export function inspections(db: DatabaseSync, repository: string) {
       .filter((item): item is Inspection & { newHead: string } => typeof item.newHead === 'string' && Boolean(item.newHead))
       .map((item) => ({ number: item.number, newHead: item.newHead, owner: item.owner }))
   }
-  function claim(input: Request, live: Revision) {
+  function claim(
+    input: Request,
+    live: Revision,
+    claimOptions?: { liveEvidence?: PullEvidenceSnapshot; reverifyAfterMainRecovery?: boolean },
+  ) {
     const mode: InspectionMode = input.mode ?? 'inspect'
     if (!matches(input, live))
       throw Error(mode === 'edit' ? 'PR changed. Refresh before editing.' : 'PR changed. Refresh before inspection.')
@@ -213,8 +285,14 @@ export function inspections(db: DatabaseSync, repository: string) {
           db.exec('COMMIT')
           return { ...item, fence: String(prior.fence) }
         }
-        if (mode === 'inspect' && item.outcome === 'inspected' && matches(item, live) && item.expires > Date.now())
-          throw Error('This PR revision was already inspected.')
+        if (mode === 'inspect' && item.outcome === 'inspected' && matches(item, live)) {
+          const alreadySuppressed =
+            claimOptions?.liveEvidence && item.evidenceSnapshot
+              ? !claimOptions.reverifyAfterMainRecovery &&
+                pullEvidenceMatches(item.evidenceSnapshot, claimOptions.liveEvidence)
+              : item.expires > Date.now()
+          if (alreadySuppressed) throw Error('This PR revision was already inspected.')
+        }
       }
       if (mode === 'inspect') {
         const updatedRows = db
@@ -359,6 +437,9 @@ export function inspections(db: DatabaseSync, repository: string) {
       outcome,
       ...(evidence ? { evidence } : {}),
       ...(cleanInherited ? { inheritedFailure: cleanInherited } : {}),
+      ...(input.evidenceSnapshot && (outcome === 'blocked' || outcome === 'inspected')
+        ? { evidenceSnapshot: input.evidenceSnapshot }
+        : {}),
     }
     const changed = db
       .prepare('UPDATE inspections SET payload=? WHERE id=? AND payload=?')

@@ -2,7 +2,7 @@ import { changeStatus, type Choice } from './src/issueStatus.ts'
 import { row } from './src/mobileData.ts'
 import { matchesTask, type TaskIdentity, type Claim } from './queue.ts'
 import { isDeepStrictEqual } from 'node:util'
-import { checks } from './delivery.ts'
+import { checks, partitionRequiredMainChecks } from './delivery.ts'
 import { normalizeRepoSlug, repoPolicy } from './repoPolicy.ts'
 
 type Get = (path: string) => Promise<any>
@@ -105,6 +105,37 @@ export async function verifiedDelivery(proof: DeliveryProof, get: Get, options?:
     checks(get, root, main),
     get(root + '/issues/' + issue + '/timeline?per_page=100'),
   ])
+  let unresolvedRequiredChecks = requiredChecks.filter((name) => !(ci.passed ?? []).includes(name))
+  if (
+    unresolvedRequiredChecks.length > 0 &&
+    (ci.skippedChecks ?? []).some((sc) => unresolvedRequiredChecks.includes(sc.name))
+  ) {
+    try {
+      const runs = await get(
+        root +
+          '/actions/runs?event=push&branch=' +
+          encodeURIComponent(branchName) +
+          '&head_sha=' +
+          main +
+          '&per_page=100',
+      )
+      const workflowRuns = Array.isArray(runs?.workflow_runs) ? runs.workflow_runs : []
+      if (runs?.total_count === workflowRuns.length) {
+        unresolvedRequiredChecks = partitionRequiredMainChecks({
+          repo: targetRepo,
+          branch: branchName,
+          sha: main,
+          requiredChecks,
+          passed: ci.passed ?? [],
+          problems: ci.problems,
+          skippedChecks: ci.skippedChecks,
+          workflowRuns,
+        }).missingRequiredChecks
+      }
+    } catch {
+      // Fail closed: keep unresolvedRequiredChecks intact on transient workflow-run lookup errors.
+    }
+  }
   if (
     pr.head.sha !== head ||
     pr.base.ref !== branchName ||
@@ -113,7 +144,7 @@ export async function verifiedDelivery(proof: DeliveryProof, get: Get, options?:
     landing.sha !== main ||
     landing.parents[0]?.sha !== base ||
     ci.state !== 'passed' ||
-    requiredChecks.some((name) => !ci.passed.includes(name)) ||
+    unresolvedRequiredChecks.length > 0 ||
     events.length >= 100 ||
     events.some((e) => ['reopened', 'unassigned', 'assigned'].includes(e.event))
   )

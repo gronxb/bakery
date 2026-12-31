@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { slotLabel, type candidates } from './candidates.ts'
-import { checks, mainChecks } from './delivery.ts'
+import { checks, mainChecks, partitionRequiredMainChecks } from './delivery.ts'
 import { matchesTask } from './queue.ts'
 import { normalizeRepoSlug, repoPolicy } from './repoPolicy.ts'
 import { row } from './src/mobileData.ts'
@@ -235,17 +235,9 @@ export async function verifyDirect(
       }
       throw Error('Successful default-branch push CI required for the exact batch.')
     }
-    if (requiredChecks.length) {
-      const passedSet = new Set(ci.passed ?? [])
-      const missingChecks = requiredChecks.filter((name) => !passedSet.has(name))
-      if (missingChecks.length) {
-        throw Error(
-          `Missing required default-branch CI check(s) for ${head.slice(0, 7)}: ${missingChecks.join(', ')}.`,
-        )
-      }
-    }
     const workflowRuns: {
       id?: number
+      check_suite_id?: number
       path?: string
       event?: string
       head_branch?: string
@@ -255,6 +247,23 @@ export async function verifyDirect(
     }[] = Array.isArray(runs?.workflow_runs) ? runs.workflow_runs : []
     if (runs?.total_count !== workflowRuns.length)
       throw Error('Successful default-branch push CI required for the exact batch.')
+    if (requiredChecks.length) {
+      const { missingRequiredChecks } = partitionRequiredMainChecks({
+        repo: targetRepo,
+        branch: branchName,
+        sha: head,
+        requiredChecks,
+        passed: ci.passed ?? [],
+        problems: ci.problems,
+        skippedChecks: ci.skippedChecks,
+        workflowRuns,
+      })
+      if (missingRequiredChecks.length) {
+        throw Error(
+          `Missing required default-branch CI check(s) for ${head.slice(0, 7)}: ${missingRequiredChecks.join(', ')}.`,
+        )
+      }
+    }
     if (!requiredWorkflows.length && !workflowRuns.length) return
     const matchingRuns = workflowRuns.filter(
       (r) => r.event === 'push' && r.head_branch === branchName && r.head_sha === head,

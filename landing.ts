@@ -588,6 +588,7 @@ export type IntegrateOptions = {
   autoReapExpiredChecks?: boolean
   maxAutoRework?: number
   repairMode?: 'pull_request' | 'direct'
+  observeTip?: boolean
   activeSlots?: readonly { slot: string; roles: readonly FleetRole[] }[]
 }
 
@@ -694,6 +695,22 @@ async function cycle(
   git.ensureLocalCommit(tip, 'fetch_target')
   git.anchorTip(tip)
 
+  // Memoize targetChecks(tip) once per cycle so integrate --watch observes red/recovered transitions
+  // promptly without redundant GitHub API calls across publicationHold, repair staging, and Step 5b.
+  let cachedTipCheck: Promise<{ sha: string; state: string }> | undefined
+  let lastTipCheck: { sha: string; state: string } | undefined
+  const checkTipOnce = () => {
+    if (!options?.targetChecks) return undefined
+    if (!cachedTipCheck) {
+      cachedTipCheck = options.targetChecks(tip).then((res) => {
+        lastTipCheck = res
+        return res
+      })
+    }
+    return cachedTipCheck
+  }
+  if (options?.observeTip && options?.targetChecks) await checkTipOnce()
+
   async function publicationHold(batch: Batch) {
     const trainHold = options?.activeTrainHold?.()
     if (trainHold) {
@@ -740,7 +757,7 @@ async function cycle(
     if (!options?.targetChecks) {
       return checkPendingAdvance()
     }
-    const result = await options.targetChecks(tip)
+    const result = await checkTipOnce()!
     if (result.sha === tip && result.state === 'passed') {
       if (batch.repair) {
         return {
@@ -872,9 +889,15 @@ async function cycle(
   // 2b. Optional autonomous self-healing (opt-in via FleetConfig):
   // Reap expired read-only verification leases (never writable build reservations), then
   // requeue blocked non-repair candidates up to maxAutoRework bounded attempts.
+  const repairReworkTip =
+    options?.repairMode === 'pull_request' || (lastTipCheck?.sha === tip && lastTipCheck.state === 'passed')
+      ? undefined
+      : tip
   const autoReaped = options?.autoReapExpiredChecks ? queue.reapStaleChecks() : []
   const autoRequeued =
-    options?.maxAutoRework && options.maxAutoRework > 0 ? queue.requeueBlocked(options.maxAutoRework) : []
+    options?.maxAutoRework && options.maxAutoRework > 0
+      ? queue.requeueBlocked(options.maxAutoRework, Date.now(), repairReworkTip)
+      : []
   const healingMeta = {
     ...(autoReaped.length ? { autoReaped } : {}),
     ...(autoRequeued.length ? { autoRequeued } : {}),
@@ -1048,7 +1071,7 @@ async function cycle(
     if (options?.repairMode === 'pull_request') {
       for (const h of queue.blockCandidate(activeCheckingRepair.candidateIds[0], 'repair_pr_required')) git.prune(h)
     } else if (options?.targetChecks) {
-      const tipResult = await options.targetChecks(tip)
+      const tipResult = await checkTipOnce()!
       if (tipResult.sha === tip && tipResult.state === 'passed') {
         for (const h of queue.blockCandidate(activeCheckingRepair.candidateIds[0], 'main_already_passed')) git.prune(h)
       }
@@ -1061,7 +1084,7 @@ async function cycle(
   if (queuedRepair && !queue.batches().some((b) => (b.state === 'checking' || b.state === 'publishing') && b.repair)) {
     let stageRepair = true
     if (options?.targetChecks) {
-      const tipResult = await options.targetChecks(tip)
+      const tipResult = await checkTipOnce()!
       if (tipResult.sha === tip && tipResult.state === 'passed') {
         queue.blockCandidate(queuedRepair.id, 'main_already_passed')
         stageRepair = false
@@ -1086,8 +1109,14 @@ async function cycle(
     })
   }
 
-  // 5b. If no parallel bisect, active repair, or failed speculative tail is active, fill speculative linear chain up to pipelineDepth.
+  // 5b. If no parallel bisect, active repair, red tip, or failed speculative tail is active, fill speculative linear chain up to pipelineDepth.
+  const tipBlocksNormalStaging = Boolean(
+    lastTipCheck &&
+      lastTipCheck.sha === tip &&
+      ['failed', 'cancelled', 'action_required'].includes(lastTipCheck.state),
+  )
   const hasBlockingChainState = () =>
+    tipBlocksNormalStaging ||
     queue.bisects().length > 0 ||
     queue.batches().some(
       (b) => (b.state === 'checking' || b.state === 'publishing') && (b.bisectOf || b.blockReason || b.repair),

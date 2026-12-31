@@ -761,8 +761,10 @@ test('inheritedFailureWaitlist groups verified inherited main failures without r
 
   const failingSwarm = frame(failingBoard, 6)
   assert.equal(failingSwarm.stale, false)
-  assert.equal(failingSwarm.briefs.some((b) => b.kind === 'edit_pull' && b.number === 1578), false)
-  assert.equal(failingSwarm.briefs.some((b) => b.kind === 'edit_pull' && b.number === 1579), true)
+  // During failing main, mutating edit_pull stays strictly held for ALL normal PRs (including #1578 and #1579),
+  // while inheritedFailure still distinguishes doNotDuplicateFixOnPull (#1578=true vs #1579=false) on the board.
+  assert.equal(failingSwarm.briefs.some((b) => b.kind === 'edit_pull'), false)
+  assert.equal(failingBoard.recovery.nextPermittedActions.some((a) => a.action === 'edit_pull'), false)
   assert.ok('inheritedFailureWaitlist' in failingSwarm && failingSwarm.inheritedFailureWaitlist?.length === 1)
 
   // 2. Once main recovers at recoveredMainSha (even after inspection expiry), grouped PRs transition
@@ -843,7 +845,23 @@ test('inheritedFailureWaitlist groups verified inherited main failures without r
   assert.equal(edgeBoard.pulls.find((p) => p.number === 1578)?.inheritedFailure?.doNotDuplicateFixOnPull, false)
   assert.equal(edgeBoard.pulls.find((p) => p.number === 1579)?.inheritedFailure, undefined)
   const edgeSwarm = frame(edgeBoard, 6)
-  assert.equal(edgeSwarm.briefs.some((b) => b.kind === 'edit_pull' && b.number === 1578), true)
+  assert.equal(edgeSwarm.briefs.some((b) => b.kind === 'edit_pull'), false, 'normal mutating edit_pull remains held while main is failed')
+  // Once main is passed, PR-owned failure (CHANGES_REQUESTED) immediately allows edit_pull on the PR branch.
+  const passedEdgeBoard = dashboard(
+    'acme/widget',
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: failingMainSha, state: 'passed', count: 2, problems: [] },
+      truncated: false,
+      pulls: [changesRequestedPr, stackedPr],
+    } as never,
+    [],
+    [],
+    6,
+    records,
+  )
+  assert.equal(frame(passedEdgeBoard, 6).briefs.some((b) => b.kind === 'edit_pull' && b.number === 1578), true)
 
   const movedStillFailingBoard = dashboard(
     'acme/widget',

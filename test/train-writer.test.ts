@@ -4047,3 +4047,681 @@ test('official train PR/squash titles follow Conventional Commits and legacy wri
     assert.equal('commit_title' in (sentPayloads[2] ?? {}), false)
   }
 })
+
+test('per-lane pause scoping separates writer/implementation/verification/readOnly, suppresses unchanged completed/blocked PRs and issue revisions, isolates stale slots, keeps pending parallel work running, and resumes immediately on recovery', async () => {
+  const { dashboard } = await import('../coordinator.ts')
+  const { frame } = await import('../swarm.ts')
+  const { pullEvidenceSnapshot } = await import('../inspection.ts')
+
+  const repo = 'acme/widget'
+  const redSha = 'b35829b62991a9ea5b0d9acda9e69b65f6616369'
+  const greenSha = 'c46930c73002b0fb6c1e0bdeb0f70c76a7727470'
+  const blockedPrHead = 'bbd452cd41dec1c23d3749bb66cced984f5042f9'
+  const freshPrHead = '1111111111111111111111111111111111111111'
+
+  const slots = [
+    { slot: 'macmini-1@u1', roles: ['build', 'macos', 'review'], revoked: false },
+    { slot: 'macmini-2@u2', roles: ['build', 'macos', 'review'], revoked: false },
+    { slot: 'win-sgkang-1@u3', roles: ['build', 'windows', 'review'], revoked: false },
+    { slot: 'win-sgkang-2@u4', roles: ['build', 'windows', 'review'], revoked: false },
+  ]
+
+  const baseDirectObj = {
+    continuousLanding: true,
+    lastLandedHead: redSha,
+    slots,
+    candidates: [
+      {
+        id: 'cand-blocked-900',
+        number: 900,
+        revision: 'rev-900-v1',
+        source: '0'.repeat(40),
+        base: redSha,
+        core: false,
+        state: 'blocked',
+        blockReason: 'defect_blocked:linux',
+      },
+    ],
+    batches: [],
+    staleChecks: [],
+    metrics: {
+      throughput: { submitted: 0, stagedBatches: 0, landedBatches: 0, landedCandidates: 0, landedRepairs: 0, avgBatchSize: 0, bisectedBatches: 0, isolatedCandidates: 0 },
+      blockedCandidates: 1,
+      bottleneck: null,
+    },
+  }
+  const baseDirect = baseDirectObj as never
+
+  const issues = [
+    {
+      number: 900,
+      title: 'Previously blocked issue unchanged revision',
+      url: 'https://github.com/acme/widget/issues/900',
+      revision: 'rev-900-v1',
+      group: 'Todo',
+      workflow: 'ready',
+      stage: 'Todo',
+      labels: ['bakery:ready'],
+      assign: null,
+      owners: [],
+      children: 0,
+      scope: { paths: ['src/blocked.ts'], devices: [], dependsOn: [] },
+    },
+    {
+      number: 901,
+      title: 'Ready scoped feature',
+      url: 'https://github.com/acme/widget/issues/901',
+      revision: 'rev-901-v1',
+      group: 'Todo',
+      workflow: 'ready',
+      stage: 'Todo',
+      labels: ['bakery:ready'],
+      assign: null,
+      owners: [],
+      children: 0,
+      scope: { paths: ['src/feature.ts'], devices: [], dependsOn: [] },
+    },
+    {
+      number: 902,
+      title: 'Unscoped triage issue',
+      url: 'https://github.com/acme/widget/issues/902',
+      revision: 'rev-902-v1',
+      group: 'Todo',
+      workflow: 'unplanned',
+      stage: 'Todo',
+      labels: [],
+      assign: null,
+      owners: [],
+      children: 0,
+      scope: null,
+    },
+  ] as never
+
+  const blockedPr = {
+    number: 1578,
+    title: 'fix: markdown parser',
+    url: 'https://github.com/acme/widget/pull/1578',
+    draft: true,
+    author: 'dev-a',
+    source: 'fix/markdown',
+    target: 'main',
+    head: blockedPrHead,
+    base: redSha,
+    mergeable: 'MERGEABLE',
+    review: 'REVIEW_REQUIRED',
+    labels: [],
+    issues: [],
+    files: ['src/md.ts'],
+    ci: 'FAILURE',
+    failedChecks: ['Scaffold smoke'],
+    overlaps: [],
+    waitingHours: 2,
+    dependsOn: [],
+    nextAction: 'Fix CI',
+  }
+  const freshPr = {
+    ...blockedPr,
+    number: 1649,
+    title: 'feat: fresh uninspected PR',
+    url: 'https://github.com/acme/widget/pull/1649',
+    draft: false,
+    source: 'feat/fresh',
+    head: freshPrHead,
+    files: ['src/fresh.ts'],
+    failedChecks: ['CI gate'],
+  }
+
+  // Historical blocked inspection whose 15-min lease `expires` is hours in the past (still same head/base/evidence).
+  const oldExpiredBlockedInspection = {
+    number: 1578,
+    head: blockedPrHead,
+    base: redSha,
+    target: 'main',
+    owner: 'macmini-3',
+    expires: Date.now() - 3_600_000,
+    outcome: 'blocked' as const,
+    evidence: 'Already inspected and blocked on same head/base.',
+    evidenceSnapshot: pullEvidenceSnapshot({ draft: true, mergeable: 'MERGEABLE', failedChecks: ['Scaffold smoke'] }),
+  }
+
+  // Active stale lease on win-sgkang-1 ONLY — must NOT freeze healthy sibling win-sgkang-2 or macmini-1..2!
+  const staleSlotReservation = {
+    number: 999,
+    owner: 'win-sgkang-1@u3',
+    revision: 'rev-999',
+    fence: 'fence-stale',
+    expires: Date.now() - 60_000,
+    scope: { paths: ['src/other.ts'], devices: [], dependsOn: [] },
+  } as never
+
+  // 1. Failing main + active train/260: writer/implementation/verification held, readOnly independently allowed;
+  //    blocked PR #1578 (even after 15-min expires) is NOT re-recommended, and healthy sibling slots stay active.
+  const redBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: redSha, state: 'failed', count: 10, problems: [{ kind: 'check_run', name: 'Scaffold smoke', result: 'failure', url: '', id: 1 }] },
+      truncated: false,
+      pulls: [blockedPr, freshPr] as never,
+    },
+    issues,
+    [staleSlotReservation],
+    4,
+    [oldExpiredBlockedInspection],
+    null,
+    [],
+    baseDirect,
+    {
+      activeTrain: {
+        id: 2,
+        trainNumber: 260,
+        repo,
+        baseSha: redSha,
+        targetBranch: 'main',
+        trainBranch: 'train/260',
+        trainHead: 'a'.repeat(40),
+        trainPullNumber: 1675,
+        trainPullUrl: 'https://github.com/acme/widget/pull/1675',
+        repair: true,
+        riders: [],
+        state: 'checking',
+        createdAt: Date.now() - 5000,
+        updatedAt: Date.now(),
+      },
+    },
+  )
+  const satRed = redBoard.recovery.saturation
+  assert.equal(satRed.shouldDispatch, false)
+  assert.equal(satRed.shouldDispatchWrite, false)
+  assert.equal(satRed.shouldDispatchVerify, false)
+  assert.equal(satRed.shouldDispatchReadOnly, true)
+  assert.equal(satRed.suppressedUnchangedPullInspections, 1)
+  assert.equal(satRed.suppressedUnchangedBlockedIssues, 1)
+  assert.equal(satRed.laneScopes.writer.allowed, false)
+  assert.equal(satRed.laneScopes.writer.status, 'active_train')
+  assert.match(satRed.laneScopes.writer.reason, /active_official_train_checking:train\/260/)
+  assert.equal(satRed.laneScopes.implementation.allowed, false)
+  assert.equal(satRed.laneScopes.implementation.mode, 'paused')
+  assert.equal(satRed.laneScopes.implementation.reason, 'main_ci_blocked_normal_writes_held')
+  assert.equal(satRed.laneScopes.verification.allowed, false)
+  assert.equal(satRed.laneScopes.readOnly.allowed, true)
+  assert.equal(satRed.laneScopes.readOnly.reason, 'non_mutating_read_only_allowed_during_main_hold')
+  assert.equal(satRed.laneScopes.readOnly.suppressedUnchangedCount, 2)
+  // Healthy siblings (macmini-1, macmini-2, win-sgkang-2) remain idle and receive readOnlyDispatchPlan while stale win-sgkang-1 is isolated.
+  assert.equal(satRed.staleSlots, 1)
+  assert.equal(satRed.idleSlots, 3)
+  assert.equal(satRed.reason, 'main_ci_blocked_read_only_allowed', 'one stale slot must NOT mask read-only dispatch reason on healthy siblings')
+  assert.equal(redBoard.recovery.nextPermittedActions.some((a) => a.action === 'edit_pull'), false, 'bakery_next must agree with bakery_swarm and suppress mutating edit_pull during failing main')
+  assert.ok(satRed.readOnlyDispatchPlan && satRed.readOnlyDispatchPlan.length === 2)
+  assert.ok(satRed.readOnlyDispatchPlan.every((d) => d.slot !== 'win-sgkang-1'))
+  assert.ok(satRed.readOnlyDispatchPlan.some((d) => d.action === 'inspect_pull' && d.ref === 'PR #1649'))
+  assert.ok(satRed.readOnlyDispatchPlan.some((d) => d.action === 'triage' && d.ref === '#902'))
+  assert.equal(satRed.readOnlyDispatchPlan.some((d) => d.ref === 'PR #1578'), false, 'unchanged blocked PR #1578 must NOT be re-dispatched')
+
+  const redSwarm = frame(redBoard, 4)
+  assert.equal(redSwarm.briefs.some((b) => b.kind === 'inspect_pull' && b.number === 1578), false)
+  assert.equal(redSwarm.briefs.some((b) => b.kind === 'edit_pull'), false, 'normal mutating edit_pull must NOT emit during failed main')
+  assert.equal(redSwarm.briefs.some((b) => b.kind === 'candidate'), false, 'normal mutating candidate must NOT emit during failed main')
+  assert.equal(redSwarm.briefs.some((b) => b.kind === 'inspect_pull' && b.number === 1649), true)
+  assert.equal(redSwarm.briefs.some((b) => b.kind === 'triage' && b.number === 902), true)
+  assert.ok(redBoard.held.some((h) => h.number === 900 && h.reason === 'candidate_blocked_same_revision'))
+
+  // 1b. Tight capacity (limit=1) with blocked #900 preceding healthy #901 MUST NOT starve #901!
+  const tightLimitBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: greenSha, state: 'passed', count: 10, problems: [] }, truncated: false, pulls: [] as never },
+    issues,
+    [],
+    1,
+    [],
+    null,
+    [],
+    baseDirect,
+  )
+  assert.deepEqual(tightLimitBoard.ready.map((r) => r.number), [901], 'blocked #900 must be filtered before plan() so #901 is not starved at limit=1')
+  assert.ok(tightLimitBoard.held.some((h) => h.number === 900 && h.reason === 'candidate_blocked_same_revision'))
+
+  // 1c. Evidence snapshot catches CI pass (PENDING->SUCCESS), review change, UNKNOWN->CONFLICTING, and aligns claim_pull write gate!
+  {
+    const { inspections: createInspections, pullEvidenceMatches } = await import('../inspection.ts')
+    const snapPending = pullEvidenceSnapshot({ draft: false, mergeable: 'UNKNOWN', ci: 'PENDING', review: 'REVIEW_REQUIRED', failedChecks: [] })
+    const snapPassed = pullEvidenceSnapshot({ draft: false, mergeable: 'MERGEABLE', ci: 'SUCCESS', review: 'REVIEW_REQUIRED', failedChecks: [] })
+    const snapConflicting = pullEvidenceSnapshot({ draft: false, mergeable: 'CONFLICTING', ci: 'PENDING', review: 'REVIEW_REQUIRED', failedChecks: [] })
+    const snapChangesReq = pullEvidenceSnapshot({ draft: false, mergeable: 'UNKNOWN', ci: 'PENDING', review: 'CHANGES_REQUESTED', failedChecks: [] })
+    assert.equal(pullEvidenceMatches(snapPending, snapPassed), false, 'PENDING->SUCCESS must invalidate cached inspection')
+    assert.equal(pullEvidenceMatches(snapPending, snapConflicting), false, 'UNKNOWN->CONFLICTING must invalidate cached inspection')
+    assert.equal(pullEvidenceMatches(snapPending, snapChangesReq), false, 'REVIEW_REQUIRED->CHANGES_REQUESTED must invalidate cached inspection')
+
+    const inspDb = new DatabaseSync(':memory:')
+    const ledger = createInspections(inspDb, repo)
+    const rev = { number: 1578, head: blockedPrHead, base: redSha, target: 'main' }
+    const firstClaim = ledger.claim({ ...rev, owner: 'reviewer-a', requestId: 'req-e1' }, rev)
+    ledger.finish({ number: 1578, fence: firstClaim.fence, stopped: true, outcome: 'inspected', evidence: 'Pending CI check', evidenceSnapshot: snapPending }, rev)
+    // Same unchanged evidence rejects duplicate claim immediately (even without waiting for lease expiry)
+    assert.throws(
+      () => ledger.claim({ ...rev, owner: 'reviewer-b', requestId: 'req-e2' }, rev, { liveEvidence: snapPending }),
+      /already inspected/,
+    )
+    // Changed evidence (CI turned SUCCESS) allows immediate re-claim within the 15-min lease window!
+    const freshClaim = ledger.claim({ ...rev, owner: 'reviewer-b', requestId: 'req-e3' }, rev, { liveEvidence: snapPassed })
+    assert.ok(freshClaim.fence)
+  }
+
+  // 2. Evidence change on PR #1578 (e.g. draft -> ready or failedChecks changed on same SHA) re-opens inspect_pull.
+  const changedEvidenceBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: redSha, state: 'failed', count: 10, problems: [{ kind: 'check_run', name: 'Scaffold smoke', result: 'failure', url: '', id: 1 }] },
+      truncated: false,
+      pulls: [{ ...blockedPr, draft: false }] as never,
+    },
+    issues,
+    [],
+    4,
+    [oldExpiredBlockedInspection],
+    null,
+    [],
+    baseDirect,
+  )
+  assert.equal(changedEvidenceBoard.recovery.saturation.suppressedUnchangedPullInspections, 0)
+  assert.ok(
+    changedEvidenceBoard.recovery.saturation.readOnlyDispatchPlan?.some(
+      (d) => d.action === 'inspect_pull' && d.ref === 'PR #1578',
+    ),
+  )
+
+  // 3. Main pending with concurrency hold on writer: writer held (`held_concurrency`), implementation + verification STAY ALLOWED in parallel!
+  const pendingDirect = {
+    ...baseDirectObj,
+    pushQueue: { safeToAdvance: false, reason: 'target_ci_concurrency_queue', workflows: [] },
+    batches: [
+      {
+        id: 'batch-spec-1',
+        head: 'd'.repeat(40),
+        parent: redSha,
+        state: 'checking',
+        issues: [905],
+        authors: ['macmini-1'],
+        missing: ['windows'],
+        checks: [],
+      },
+    ],
+  } as never
+  const pendingBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: {
+        sha: redSha,
+        state: 'pending',
+        count: 5,
+        problems: [],
+      },
+      truncated: false,
+      pulls: [] as never,
+    },
+    issues,
+    [staleSlotReservation],
+    4,
+    [],
+    null,
+    [],
+    pendingDirect,
+  )
+  const satPending = pendingBoard.recovery.saturation
+  assert.equal(satPending.shouldDispatch, true)
+  assert.equal(satPending.shouldDispatchWrite, true)
+  assert.equal(satPending.shouldDispatchVerify, true)
+  assert.equal(satPending.laneScopes.writer.allowed, false)
+  assert.equal(satPending.laneScopes.writer.status, 'held_concurrency')
+  assert.equal(satPending.laneScopes.writer.reason, 'target_ci_concurrency_queue')
+  assert.equal(satPending.laneScopes.implementation.allowed, true)
+  assert.equal(satPending.laneScopes.implementation.mode, 'normal')
+  assert.equal(satPending.laneScopes.implementation.reason, 'main_ci_pending_parallel_builds_allowed')
+  assert.equal(satPending.laneScopes.verification.allowed, true)
+  assert.equal(satPending.laneScopes.verification.reason, 'main_ci_pending_speculative_verification_allowed')
+  assert.ok(satPending.dispatchPlan?.some((d) => d.lane === 'verification' && d.slot === 'win-sgkang-2' && d.gate === 'windows'))
+  assert.ok(satPending.dispatchPlan?.some((d) => d.lane === 'implementation' && d.ref === '#901'))
+  assert.equal(satPending.dispatchPlan?.some((d) => d.ref === '#900'), false, 'blocked issue #900 unchanged revision stays suppressed')
+
+  // 4. Main recovers to passed on new SHA greenSha + issue #900 revision bumped -> writer, implementation, and updated #900 immediately resume!
+  const recoveredIssues = (issues as { number: number; revision: string }[]).map((it) =>
+    it.number === 900 ? { ...it, revision: 'rev-900-v2' } : it,
+  ) as never
+  const greenBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: greenSha, state: 'passed', count: 10, problems: [] },
+      truncated: false,
+      pulls: [] as never,
+    },
+    recoveredIssues,
+    [],
+    4,
+    [],
+    null,
+    [],
+    baseDirect,
+  )
+  const satGreen = greenBoard.recovery.saturation
+  assert.equal(satGreen.shouldDispatch, true)
+  assert.equal(satGreen.shouldDispatchWrite, true)
+  assert.equal(satGreen.laneScopes.writer.allowed, true)
+  assert.equal(satGreen.laneScopes.writer.status, 'allowed')
+  assert.equal(satGreen.laneScopes.writer.reason, 'ready_to_land')
+  assert.equal(satGreen.laneScopes.implementation.allowed, true)
+  assert.equal(satGreen.laneScopes.implementation.mode, 'normal')
+  assert.equal(satGreen.suppressedUnchangedBlockedIssues, 0)
+  assert.ok(satGreen.dispatchPlan?.some((d) => d.ref === '#900'), 'issue #900 resumes once revision changes')
+  assert.ok(satGreen.dispatchPlan?.some((d) => d.ref === '#901'))
+})
+
+test('conditional skipped required main checks pass ONLY when parent push workflow succeeded, connectionAvailability separates live-idle pool locks & revoked standalone 403s, and self-healing continuity covers main_failed wakes, bounded repair rework, stale old-SHA repair isolation, and unspawned-workflow repair landing', async () => {
+  const { mainChecks, mainPushQueue } = await import('../delivery.ts')
+  const { recordObservedBoardContext } = await import('../fleet.ts')
+  const { readWakeEvents } = await import('../telemetry.ts')
+  const { candidates: createCandidates } = await import('../candidates.ts')
+  const { dashboard } = await import('../coordinator.ts')
+  const { frame } = await import('../swarm.ts')
+
+  const repo = 'acme/widget'
+  const sha = '49158325d4e8b857ff339891cb3f7008ed1f35a1'
+  const oldSha = 'b35829b62991a9ea5b0d9acda9e69b65f6616369'
+
+  // 1. Legitimate planner-skipped required check inside a SUCCEEDED push workflow passes (not missing!),
+  //    while a skipped check in a FAILED/CANCELLED workflow or an absent check run FAILS CLOSED.
+  const makeCheckApi = (opts: {
+    macosWorkflowConclusion: 'success' | 'failure' | 'cancelled'
+    includeSkippedRuns: boolean
+  }) => {
+    return async (path: string) => {
+      if (path.includes('/check-runs')) {
+        const check_runs: Record<string, unknown>[] = [
+          { id: 1, name: 'CI gate', status: 'completed', conclusion: 'success', html_url: '', check_suite: { id: 1001 }, app: { slug: 'github-actions' } },
+          { id: 2, name: 'Plan Platform (Linux)', status: 'completed', conclusion: 'success', html_url: '', check_suite: { id: 1002 }, app: { slug: 'github-actions' } },
+        ]
+        if (opts.includeSkippedRuns) {
+          check_runs.push(
+            { id: 3, name: 'Platform Host Suite', status: 'completed', conclusion: 'skipped', html_url: '', details_url: 'https://github.com/acme/widget/actions/runs/5002/job/3', check_suite: { id: 1002 }, app: { slug: 'github-actions' } },
+            { id: 4, name: 'Engine Conformance Suite', status: 'completed', conclusion: 'skipped', html_url: '', details_url: 'https://github.com/acme/widget/actions/runs/5002/job/4', check_suite: { id: 1002 }, app: { slug: 'github-actions' } },
+          )
+        }
+        return { total_count: check_runs.length, check_runs }
+      }
+      if (path.includes('/status')) return { total_count: 0, statuses: [] }
+      if (path.includes('/actions/runs')) {
+        return {
+          total_count: 2,
+          workflow_runs: [
+            { id: 5001, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: sha, status: 'completed', conclusion: 'success', check_suite_id: 1001, html_url: '' },
+            { id: 5002, path: '.github/workflows/platform.yml', event: 'push', head_branch: 'main', head_sha: sha, status: 'completed', conclusion: opts.macosWorkflowConclusion, check_suite_id: 1002, html_url: '' },
+          ],
+        }
+      }
+      throw Error('unexpected api ' + path)
+    }
+  }
+
+  const legitSkipped = await mainChecks(makeCheckApi({ macosWorkflowConclusion: 'success', includeSkippedRuns: true }), `/repos/${repo}`, sha, repo, 'main', {
+    requiredMainWorkflows: ['.github/workflows/ci.yml', '.github/workflows/platform.yml'],
+    requiredMainChecks: ['CI gate', 'Platform Host Suite', 'Engine Conformance Suite'],
+  })
+  assert.equal(legitSkipped.state, 'passed', 'legitimately planner-skipped checks inside a succeeded push workflow must pass')
+  assert.equal(legitSkipped.missingRequiredChecks, undefined)
+  assert.deepEqual(legitSkipped.legitimatelySkippedRequiredChecks, ['Platform Host Suite', 'Engine Conformance Suite'])
+
+  const absentRuns = await mainChecks(makeCheckApi({ macosWorkflowConclusion: 'success', includeSkippedRuns: false }), `/repos/${repo}`, sha, repo, 'main', {
+    requiredMainWorkflows: ['.github/workflows/ci.yml', '.github/workflows/platform.yml'],
+    requiredMainChecks: ['CI gate', 'Platform Host Suite', 'Engine Conformance Suite'],
+  })
+  assert.equal(absentRuns.state, 'unknown', 'absent required check runs must still fail closed as unknown')
+  assert.deepEqual(absentRuns.missingRequiredChecks, ['Platform Host Suite', 'Engine Conformance Suite'])
+
+  const cancelledWorkflow = await mainChecks(makeCheckApi({ macosWorkflowConclusion: 'cancelled', includeSkippedRuns: true }), `/repos/${repo}`, sha, repo, 'main', {
+    requiredMainWorkflows: ['.github/workflows/ci.yml', '.github/workflows/platform.yml'],
+    requiredMainChecks: ['CI gate', 'Platform Host Suite', 'Engine Conformance Suite'],
+  })
+  assert.equal(cancelledWorkflow.state, 'cancelled', 'skipped checks inside a cancelled workflow must NEVER pass')
+  assert.deepEqual(cancelledWorkflow.missingRequiredChecks, ['Platform Host Suite', 'Engine Conformance Suite'])
+
+  // 2. main_failed wake event emitted when main transitions to failed or new failing SHA.
+  const db = new DatabaseSync(':memory:')
+  recordObservedBoardContext(db, repo, { branch: 'main', mainSha: oldSha, mainState: 'passed', now: 1000 })
+  recordObservedBoardContext(db, repo, { branch: 'main', mainSha: sha, mainState: 'failed', now: 2000 })
+  const { events } = readWakeEvents(db, repo)
+  assert.ok(events.some((e) => e.kind === 'main_failed' && e.detail.sha === sha.slice(0, 12)))
+
+  // 3. Direct repair candidate blocked on a defect auto-reworks on live failing tip (bounded), never on old tip or non-defect.
+  const { reservations: createReservations } = await import('../queue.ts')
+  const jobs = createReservations(db, repo)
+  const repairIssueRows = [
+    {
+      number: 700,
+      title: 'Repair main',
+      url: 'https://github.com/acme/widget/issues/700',
+      revision: 'rev-700',
+      group: 'Todo',
+      workflow: 'ready',
+      stage: 'Todo',
+      labels: ['bakery:ready', 'bakery:repair'],
+      assign: null,
+      owners: [],
+      children: 0,
+      scope: { paths: ['src/a.ts'], devices: [], dependsOn: [] },
+    },
+  ] as never
+  const repairClaim = jobs.claim(repairIssueRows, 700, 'macmini-1@u1', 'req-rep-700', 'rev-700', {
+    paths: ['src/a.ts'],
+    devices: [],
+    dependsOn: [],
+  })
+  const queue = createCandidates(db, repo, { gates: ['review'] })
+  const repairHead = '9'.repeat(40)
+  const candId = queue.submit(repairClaim, repairHead, sha, { repair: true, repairBase: sha })
+  queue.blockCandidate(candId, 'defect_blocked:review')
+  assert.equal(queue.requeueBlocked(2, Date.now(), oldSha).length, 0, 'repair for different tip must NOT auto-rework')
+  const reworked = queue.requeueBlocked(2, Date.now(), sha)
+  assert.equal(reworked.length, 1, 'live-tip defect-blocked direct repair must auto-rework once')
+  assert.equal(reworked[0]?.number, 700)
+
+  // 4. Connection availability separates live-idle local pool locks and revoked standalone 403s from healthy official pool slots,
+  //    AND stale repair reservation on oldSha does NOT block fresh repair framing on new failing sha, AND primaryBlocker carries repairContractTemplate.
+  const localLocks = new Map([
+    ['macmini-3@u3', { slot: 'macmini-3@u3', pid: 4242, acquiredAt: Date.now() - 10_000, poolFile: 'macmini-pool.json' }],
+  ])
+  const staleOldRepairReservation = {
+    number: 600,
+    owner: 'macmini-2@u2',
+    revision: 'rev-600',
+    fence: 'f-old',
+    expires: Date.now() - 60_000,
+    repairBase: oldSha,
+    scope: { paths: ['src/old.ts'], devices: [], dependsOn: [] },
+  } as never
+  const connBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: {
+        sha,
+        state: 'failed',
+        count: 4,
+        problems: [{ kind: 'check_run', name: 'CI gate', result: 'failure', url: 'https://example.com/1', id: 1 }],
+        legitimatelySkippedRequiredChecks: ['Platform Host Suite'],
+      },
+      truncated: false,
+      pulls: [] as never,
+    },
+    [],
+    [staleOldRepairReservation],
+    4,
+    [],
+    null,
+    [],
+    {
+      continuousLanding: true,
+      slots: [
+        { slot: 'macmini-1@old-revoked', roles: ['build', 'review'], revoked: true },
+        { slot: 'macmini-1@u1', roles: ['build', 'review'], revoked: false },
+        { slot: 'macmini-3@u3', roles: ['build', 'review'], revoked: false },
+        { slot: 'win-sgkang-4@u4', roles: ['build', 'windows'], revoked: false },
+      ],
+      candidates: [],
+      batches: [],
+      staleChecks: [],
+      metrics: {
+        throughput: { submitted: 0, stagedBatches: 0, landedBatches: 0, landedCandidates: 0, landedRepairs: 0, avgBatchSize: 0, bisectedBatches: 0, isolatedCandidates: 0 },
+        blockedCandidates: 0,
+        bottleneck: null,
+      },
+    } as never,
+    { localPoolLocks: localLocks },
+  )
+  assert.deepEqual(connBoard.recovery.main.legitimatelySkippedRequiredChecks, ['Platform Host Suite'])
+  assert.equal(connBoard.recovery.main.primaryBlocker?.effectiveRepairMode, 'direct')
+  assert.equal(connBoard.recovery.main.primaryBlocker?.repairContractTemplate?.failingSha, sha)
+  assert.equal(connBoard.recovery.diagnostics.connectionAvailability.revokedStandaloneCoexisting.length, 1)
+  assert.equal(connBoard.recovery.diagnostics.connectionAvailability.revokedStandaloneCoexisting[0]?.slot, 'macmini-1')
+  assert.equal(connBoard.recovery.diagnostics.connectionAvailability.lockHeldByLiveIdleProcess.length, 1)
+  assert.equal(connBoard.recovery.diagnostics.connectionAvailability.lockHeldByLiveIdleProcess[0]?.slot, 'macmini-3')
+  assert.equal(connBoard.recovery.diagnostics.connectionAvailability.remoteSlotsLocalLockUnobservable, 2)
+  const inspectMainBrief = frame(connBoard, 4).briefs.find((b) => b.kind === 'inspect_main')
+  assert.ok(inspectMainBrief && inspectMainBrief.kind === 'inspect_main')
+  assert.equal(inspectMainBrief.repairContractTemplate?.failingSha, sha)
+
+  // 5. mainPushQueue allows direct repair (allowFailedTip=true) past unspawned workflow once another workflow on tipSha completed failing.
+  const repairQueue = await mainPushQueue(
+    async (path: string) => {
+      if (path.includes('/rules/branches/')) return []
+      if (path.includes('/contents/.github/workflows/')) {
+        return { content: Buffer.from('name: CI\nconcurrency:\n  group: ci-${{ github.sha }}\n').toString('base64') }
+      }
+      if (path.includes('/actions/runs')) {
+        return {
+          total_count: 1,
+          workflow_runs: [
+            { id: 7001, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: sha, status: 'completed', conclusion: 'failure', html_url: '' },
+          ],
+        }
+      }
+      throw Error('unexpected ' + path)
+    },
+    `/repos/${repo}`,
+    sha,
+    repo,
+    'main',
+    [],
+    {
+      requiredMainWorkflows: ['.github/workflows/ci.yml', '.github/workflows/broken-trigger.yml'],
+      allowFailedTip: true,
+    },
+  )
+  assert.equal(repairQueue.safeToAdvance, true, 'direct repair must not permanently deadlock on workflow_run_not_spawned when broken tip already failed')
+
+  // 6. Atomic queue.claim() scopes repair exclusion strictly to repairBase:
+  //    a dead repair reservation for oldSha MUST NOT block claiming repair for newSha,
+  //    while a second competing worker claiming for the same newSha IS atomically rejected!
+  {
+    const claimDb = new DatabaseSync(':memory:')
+    const claimJobs = createReservations(claimDb, repo)
+    const rowsOldNew = [
+      {
+        number: 801,
+        title: 'Old repair',
+        url: 'https://github.com/acme/widget/issues/801',
+        revision: 'rev-801',
+        group: 'Todo',
+        workflow: 'ready',
+        stage: 'Todo',
+        labels: ['bakery:ready', 'bakery:repair'],
+        assign: null,
+        owners: [],
+        children: 0,
+        scope: { paths: ['src/old.ts'], devices: [], dependsOn: [] },
+      },
+      {
+        number: 802,
+        title: 'New repair',
+        url: 'https://github.com/acme/widget/issues/802',
+        revision: 'rev-802',
+        group: 'Todo',
+        workflow: 'ready',
+        stage: 'Todo',
+        labels: ['bakery:ready', 'bakery:repair'],
+        assign: null,
+        owners: [],
+        children: 0,
+        scope: { paths: ['src/new.ts'], devices: [], dependsOn: [] },
+      },
+      {
+        number: 803,
+        title: 'Competing repair on newSha',
+        url: 'https://github.com/acme/widget/issues/803',
+        revision: 'rev-803',
+        group: 'Todo',
+        workflow: 'ready',
+        stage: 'Todo',
+        labels: ['bakery:ready', 'bakery:repair'],
+        assign: null,
+        owners: [],
+        children: 0,
+        scope: { paths: ['src/other.ts'], devices: [], dependsOn: [] },
+      },
+    ] as never
+    claimJobs.claim(rowsOldNew, 801, 'macmini-1@u1', 'req-801', 'rev-801', { paths: ['src/old.ts'], devices: [], dependsOn: [] }, undefined, { repairBase: oldSha })
+    // New repair on newSha MUST succeed atomically despite active/dead reservation on oldSha.
+    const c802 = claimJobs.claim(rowsOldNew, 802, 'macmini-2@u2', 'req-802', 'rev-802', { paths: ['src/new.ts'], devices: [], dependsOn: [] }, undefined, { repairBase: sha })
+    assert.equal(c802.number, 802)
+    // Competing worker trying to claim a second repair on the SAME newSha MUST be atomically rejected.
+    assert.throws(
+      () =>
+        claimJobs.claim(rowsOldNew, 803, 'macmini-3@u3', 'req-803', 'rev-803', { paths: ['src/other.ts'], devices: [], dependsOn: [] }, undefined, { repairBase: sha }),
+      /Repair reservation already active/,
+    )
+  }
+
+  // 7. partitionRequiredMainChecks rejects third-party apps, cross-suite spoofs, pathless runs, and superseded older success runs.
+  {
+    const { partitionRequiredMainChecks } = await import('../delivery.ts')
+    const baseWf = [
+      // Latest run for platform.yml FAILED (id=6002), older run SUCCEEDED (id=6001) -> older run MUST NOT satisfy skipped!
+      { id: 6001, check_suite_id: 2001, path: '.github/workflows/platform.yml', event: 'push', head_branch: 'main', head_sha: sha, status: 'completed', conclusion: 'success' },
+      { id: 6002, check_suite_id: 2002, path: '.github/workflows/platform.yml', event: 'push', head_branch: 'main', head_sha: sha, status: 'completed', conclusion: 'failure' },
+      // Pathless run MUST NOT satisfy skipped.
+      { id: 6003, check_suite_id: 2003, path: '', event: 'push', head_branch: 'main', head_sha: sha, status: 'completed', conclusion: 'success' },
+      // Genuine succeeded push workflow run (id=6004, suite=2004).
+      { id: 6004, check_suite_id: 2004, path: '.github/workflows/ok.yml', event: 'push', head_branch: 'main', head_sha: sha, status: 'completed', conclusion: 'success' },
+    ]
+    const out = partitionRequiredMainChecks({
+      repo,
+      branch: 'main',
+      sha,
+      requiredChecks: ['CheckSuperseded', 'CheckPathless', 'CheckThirdParty', 'CheckCrossSuiteSpoof', 'CheckValidSkip'],
+      passed: [],
+      problems: [],
+      skippedChecks: [
+        { name: 'CheckSuperseded', app: 'github-actions', checkSuiteId: 2001, url: `https://github.com/${repo}/actions/runs/6001/job/1` },
+        { name: 'CheckPathless', app: 'github-actions', checkSuiteId: 2003, url: `https://github.com/${repo}/actions/runs/6003/job/2` },
+        { name: 'CheckThirdParty', app: 'third-party-app', checkSuiteId: 2004, detailsUrl: `https://github.com/${repo}/actions/runs/6004/job/3` },
+        { name: 'CheckCrossSuiteSpoof', app: 'github-actions', checkSuiteId: 9999, detailsUrl: `https://github.com/${repo}/actions/runs/6004/job/4` },
+        { name: 'CheckValidSkip', app: 'github-actions', checkSuiteId: 2004, url: `https://github.com/${repo}/actions/runs/6004/job/5` },
+      ],
+      workflowRuns: baseWf,
+    })
+    assert.deepEqual(out.legitimatelySkippedRequiredChecks, ['CheckValidSkip'])
+    assert.deepEqual(out.missingRequiredChecks, [
+      'CheckSuperseded',
+      'CheckPathless',
+      'CheckThirdParty',
+      'CheckCrossSuiteSpoof',
+    ])
+  }
+})

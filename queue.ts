@@ -490,9 +490,10 @@ export function reservations(db: DatabaseSync, repository: string) {
         if (owner.includes('@') && active.some((c) => c.owner === owner))
           throw Error('Finish the current assignment first.')
         // Atomic single-repair guarantee: at most one active failing-SHA repair reservation OR
-        // queued/batched repair candidate per repository (never blocked by historical blocked/landed rows).
+        // queued/batched repair candidate per failing SHA (never blocked by historical blocked/landed rows
+        // or stale dead reservations from an older failing SHA).
         if (options?.repairBase) {
-          const hasActiveRepairRes = active.some((c) => !c.candidate && Boolean(c.repairBase))
+          const hasActiveRepairRes = active.some((c) => !c.candidate && c.repairBase === options.repairBase)
           const hasCandidatesTable = Boolean(
             db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidates'").get(),
           )
@@ -501,9 +502,9 @@ export function reservations(db: DatabaseSync, repository: string) {
             Boolean(
               db
                 .prepare(
-                  "SELECT 1 FROM candidates WHERE repo=? AND json_extract(payload,'$.repair')=1 AND json_extract(payload,'$.state') IN ('queued','batched') LIMIT 1",
+                  "SELECT 1 FROM candidates WHERE repo=? AND json_extract(payload,'$.repair')=1 AND json_extract(payload,'$.repairBase')=? AND json_extract(payload,'$.state') IN ('queued','batched') LIMIT 1",
                 )
-                .get(repo),
+                .get(repo, options.repairBase),
             )
           if (hasActiveRepairRes || hasActiveRepairCand)
             throw Error('Repair reservation already active for this repository.')
