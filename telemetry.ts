@@ -101,6 +101,11 @@ export type CoordinationEventKind =
   | 'batch_superseded'
   | 'batch_bisected'
   | 'batch_landed'
+  | 'train_staged'
+  | 'train_landed'
+  | 'train_failed'
+  | 'train_superseded'
+  | 'github_pr_merged'
   | 'integration_hold'
   | 'check_auto_reaped'
   | 'candidate_auto_requeued'
@@ -657,10 +662,149 @@ export function summarizeTelemetry(
   }
   rankedFindings.sort((a, b) => b.score - a.score)
 
+  // Strictly separated rolling 60-minute throughput metrics:
+  // NEVER conflate GitHub merged PRs, train riders delivered, and direct non-PR landings into one number!
+  const cutoff60m = now - 3_600_000
+  const events60m: { kind: CoordinationEventKind; ts: number; payload: Record<string, unknown> }[] = []
+  for (const r of db
+    .prepare(
+      'SELECT kind, ts, payload FROM coordination_events WHERE repo=? AND ts >= ? AND ts <= ? ORDER BY id ASC',
+    )
+    .all(repo, cutoff60m, now)) {
+    try {
+      events60m.push({
+        kind: String(r.kind) as CoordinationEventKind,
+        ts: Number(r.ts),
+        payload: JSON.parse(String(r.payload)) as Record<string, unknown>,
+      })
+    } catch {
+      // Ignore malformed legacy row.
+    }
+  }
+
+  let directLandedBatches60m = 0
+  let directLandedCandidates60m = 0
+  const standaloneGithubMergedKeys60m = new Set<string>()
+  let trainBisected60m = 0
+  let trainSuperseded60m = 0
+  let trainFailed60m = 0
+  const trainStageToLand60m: number[] = []
+  const trainApproveToLand60m: number[] = []
+  const landedTrainsByPullOrId = new Map<string, { riderCount: number; trainPullNumber: number | null }>()
+
+  for (const ev of events60m) {
+    if (ev.kind === 'batch_landed') {
+      directLandedBatches60m++
+      directLandedCandidates60m += Number(ev.payload.size ?? 1)
+    } else if (ev.kind === 'github_pr_merged') {
+      const prNum = typeof ev.payload.number === 'number' ? ev.payload.number : null
+      standaloneGithubMergedKeys60m.add(prNum ? `pr:${prNum}` : `ts:${ev.ts}:${standaloneGithubMergedKeys60m.size}`)
+    } else if (ev.kind === 'train_landed') {
+      const pullNum = typeof ev.payload.trainPullNumber === 'number' ? ev.payload.trainPullNumber : null
+      const trainId = typeof ev.payload.trainId === 'number' ? ev.payload.trainId : null
+      const key = pullNum ? `pr:${pullNum}` : trainId ? `id:${trainId}` : `ts:${ev.ts}`
+      if (!landedTrainsByPullOrId.has(key)) {
+        landedTrainsByPullOrId.set(key, {
+          riderCount: Math.max(0, Number(ev.payload.riderCount ?? 0)),
+          trainPullNumber: pullNum,
+        })
+      }
+      if (typeof ev.payload.stageToLandMs === 'number' && ev.payload.stageToLandMs >= 0) {
+        trainStageToLand60m.push(ev.payload.stageToLandMs)
+      }
+      if (typeof ev.payload.approveToLandMs === 'number' && ev.payload.approveToLandMs >= 0) {
+        trainApproveToLand60m.push(ev.payload.approveToLandMs)
+      }
+    } else if (ev.kind === 'train_failed') {
+      trainFailed60m++
+      if (ev.payload.bisected === true) trainBisected60m++
+    } else if (ev.kind === 'train_superseded') {
+      trainSuperseded60m++
+    }
+  }
+
+  // Cross-check durable train_runs table so landed trains recorded before telemetry or across restarts
+  // are counted exactly once without double-counting events already seen in coordination_events.
+  const hasTrainRunsTable = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='train_runs'").get(),
+  )
+  if (hasTrainRunsTable) {
+    const trainRows = db
+      .prepare(
+        "SELECT id, payload, updated_at FROM train_runs WHERE repo=? AND state='landed' AND updated_at >= ? AND updated_at <= ?",
+      )
+      .all(repo, cutoff60m, now) as { id: number; payload: string; updated_at: number }[]
+    for (const row of trainRows) {
+      try {
+        const run = JSON.parse(String(row.payload)) as {
+          trainPullNumber?: number | null
+          riders?: unknown[]
+          landedRiders?: unknown[]
+          createdAt?: number
+          updatedAt?: number
+        }
+        const pullNum = typeof run.trainPullNumber === 'number' ? run.trainPullNumber : null
+        const key = pullNum ? `pr:${pullNum}` : `id:${Number(row.id)}`
+        if (!landedTrainsByPullOrId.has(key)) {
+          const riderCount = Array.isArray(run.landedRiders) && run.landedRiders.length
+            ? run.landedRiders.length
+            : Array.isArray(run.riders)
+              ? run.riders.length
+              : 0
+          landedTrainsByPullOrId.set(key, { riderCount, trainPullNumber: pullNum })
+          if (typeof run.createdAt === 'number' && Number(row.updated_at) >= run.createdAt) {
+            trainStageToLand60m.push(Number(row.updated_at) - run.createdAt)
+          }
+        }
+      } catch {
+        // Ignore malformed legacy row.
+      }
+    }
+  }
+
+  // Exclude any train PR number from standalone count so a train PR can never be double-counted.
+  for (const key of landedTrainsByPullOrId.keys()) {
+    if (key.startsWith('pr:')) standaloneGithubMergedKeys60m.delete(key)
+  }
+  const standaloneGithubMergedPulls60m = standaloneGithubMergedKeys60m.size
+
+  const githubMergedTrainPulls60m = landedTrainsByPullOrId.size
+  const trainRidersDelivered60m = [...landedTrainsByPullOrId.values()].reduce((s, r) => s + r.riderCount, 0)
+  const githubMergedPulls60m = githubMergedTrainPulls60m + standaloneGithubMergedPulls60m
+  const rolling60m = {
+    windowMinutes: 60 as const,
+    githubMergedPulls: githubMergedPulls60m,
+    githubMergedTrainPulls: githubMergedTrainPulls60m,
+    standaloneGithubMergedPulls: standaloneGithubMergedPulls60m,
+    trainRidersDelivered: trainRidersDelivered60m,
+    directLandedCandidates: directLandedCandidates60m,
+    directLandedBatches: directLandedBatches60m,
+    trainAvgBatchSize: githubMergedTrainPulls60m
+      ? Number((trainRidersDelivered60m / githubMergedTrainPulls60m).toFixed(2))
+      : 0,
+    trainFailed: trainFailed60m,
+    trainBisected: trainBisected60m,
+    trainSuperseded: trainSuperseded60m,
+    trainStageToLandMs: percentiles(trainStageToLand60m),
+    trainApproveToLandMs: percentiles(trainApproveToLand60m),
+    target50PrsPerHour: {
+      target: 50 as const,
+      metric: 'githubMergedPulls' as const,
+      observedGithubMergedPullsPerHour: githubMergedPulls60m,
+      gapGithubMergedPulls: Math.max(0, 50 - githubMergedPulls60m),
+      meetsTarget: githubMergedPulls60m >= 50,
+      observedTrainRidersPerHour: trainRidersDelivered60m,
+      directLandedCandidatesExcluded: directLandedCandidates60m,
+      directExcludedFromPrTarget: true as const,
+      ridersExcludedFromGithubMergeTarget: true as const,
+    },
+  }
+
   return {
     repo,
     windowHours: sinceHours,
     eventCount: events.length,
+    rolling60m,
     throughput: {
       submitted,
       stagedBatches,

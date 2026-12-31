@@ -3981,6 +3981,8 @@ test('structured blocked failure diagnostics preserve test/location/predecessor/
       listBranchNumbers: () => [],
       advance: () => {},
       assembleTrain: () => '9'.repeat(40),
+      verifyMergeTreeMatches: () => true,
+      anchorSpeculativeBase: (_tip: string, head: string) => head,
       pushNewBranch: () => {},
       deleteRemoteBranch: () => true,
       exclusive: async <T>(fn: () => Promise<T>) => fn(),

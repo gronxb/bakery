@@ -32,7 +32,9 @@ import {
 } from './train.ts'
 import {
   activeTrainRun,
+  activeTrainRuns,
   inspectLocalGhTrainWriter,
+  isOwnLandedTrainTip,
   landedRiderHeadSet,
   listLandedTrainRiders,
   localGhTrainWriter,
@@ -1240,6 +1242,14 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       effectivePolicy,
       trainSlots,
     )
+    const activeTrains = localConf ? activeTrainRuns(db, repo) : []
+    const activeTrain = activeTrains[0] ?? null
+    const allowOwnPendingTip = Boolean(
+      localConf &&
+        effectivePolicy.trainContinuousLanding === true &&
+        main.state === 'pending' &&
+        isOwnLandedTrainTip(db, repo, main.sha),
+    )
     const planned = planTrains(
       pulls,
       { branch, sha: main.sha, state: main.state },
@@ -1250,6 +1260,8 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         excludePullLabels: effectivePolicy.excludePullLabels,
         repairAudits: authority.repairAudits,
         landedRiderHeads: landedHeads,
+        maxTrainSize: effectivePolicy.trainMaxSize,
+        allowOwnPendingTip,
         trainApprovalMode: effectivePolicy.trainApprovalMode,
       },
     )
@@ -1263,7 +1275,6 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         // Best-effort authority wake event recording.
       }
     }
-    const activeTrain = localConf ? activeTrainRun(db, repo) : null
     const writerConfiguredHere =
       Boolean(fleetCfg) || process.env.BAKERY_WRITER_REPO?.toLowerCase() === repo
     const { readLocalWriterHeartbeat } = await import('./fleet.ts')
@@ -1304,6 +1315,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       ...planned,
       executor,
       ...(activeTrain ? { activeTrain } : {}),
+      ...(activeTrains.length > 1 ? { activeTrains } : {}),
       ...(openLandedProofs.length ? { landedTrainRiders: openLandedProofs } : {}),
       ...(authority.unverifiableActors.length ? { unverifiableActors: authority.unverifiableActors } : {}),
       ...(authority.truncatedPulls.length ? { truncatedAuthorityPulls: authority.truncatedPulls } : {}),
@@ -2148,14 +2160,19 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config)),
             pendingAdvanceCheck,
           })
-          const next =
-            trainResult.action === 'landed_train'
-              ? ('continue' as const)
-              : trainResult.action === 'staged_train' ||
-                  trainResult.action === 'waiting_train_ci' ||
-                  trainResult.action === 'held_train_concurrency'
-                ? ('wait' as const)
-                : ('idle' as const)
+          const trainPipelineDepth = Math.max(1, Math.min(12, fleetPolicy.trainPipelineDepth ?? 1))
+          const trainWantsContinue =
+            trainResult.action === 'landed_train' ||
+            (trainResult.action === 'failed_train' && trainResult.bisected === true) ||
+            (trainResult.action === 'staged_train' &&
+              (trainResult.pipelineActive ?? 1) < trainPipelineDepth)
+          const next = trainWantsContinue
+            ? ('continue' as const)
+            : trainResult.action === 'staged_train' ||
+                trainResult.action === 'waiting_train_ci' ||
+                trainResult.action === 'held_train_concurrency'
+              ? ('wait' as const)
+              : ('idle' as const)
           beatWriter(trainResult.action)
           return { next, train: trainResult }
         }
@@ -2346,9 +2363,15 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config)),
             pendingAdvanceCheck,
           })
+          const trainPipelineDepth = Math.max(1, Math.min(12, fleetPolicy.trainPipelineDepth ?? 1))
+          const trainWantsContinue =
+            trainResult.action === 'landed_train' ||
+            (trainResult.action === 'failed_train' && trainResult.bisected === true) ||
+            (trainResult.action === 'staged_train' &&
+              (trainResult.pipelineActive ?? 1) < trainPipelineDepth)
           const elevatedNext =
             directResult.next === 'idle'
-              ? trainResult.action === 'landed_train'
+              ? trainWantsContinue
                 ? ('continue' as const)
                 : trainResult.action === 'staged_train' ||
                     trainResult.action === 'waiting_train_ci' ||

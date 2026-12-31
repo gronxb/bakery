@@ -4,7 +4,8 @@ import { promisify } from 'node:util'
 import type { PullSummary } from './delivery.ts'
 import type { TrainPullWriter } from './installation.ts'
 import { isExcludedPull, isSafePolicyRegex, type RepoPolicy } from './repoPolicy.ts'
-import { recordObservedAuthorityEvents, recordWakeEvent } from './telemetry.ts'
+import { isDisjointLandedTrainChain } from './pullAuthority.ts'
+import { recordEvent, recordHold, recordObservedAuthorityEvents, recordWakeEvent } from './telemetry.ts'
 import {
   approval,
   planTrains,
@@ -302,6 +303,13 @@ export type TrainRun = {
   trainTitle?: string
   titleFormatVersion?: number
   recoveredFromWriterMetadataFailureOf?: number
+  parentTrainId?: number
+  parentHead?: string
+  speculative?: boolean
+  failedWhileFrontHead?: string
+  touchedFiles?: string[]
+  bisectGroupId?: number
+  bisectedInto?: number[]
   failingChecks?: string[]
   pushedByUs?: boolean
   repair: boolean
@@ -315,6 +323,16 @@ export type TrainRun = {
   updatedAt: number
 }
 
+type TrainBisectRow = {
+  id: number
+  repo: string
+  baseSha: string
+  sourceTrainId: number
+  riders: { number: number; head: string }[]
+  state: 'pending' | 'staged' | 'obsolete'
+  updatedAt: number
+}
+
 function ensureTrainTable(db: DatabaseSync) {
   db.exec(`CREATE TABLE IF NOT EXISTS train_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -323,18 +341,113 @@ function ensureTrainTable(db: DatabaseSync) {
     payload TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS idx_train_runs_repo_state ON train_runs(repo, state, id);`)
+  CREATE INDEX IF NOT EXISTS idx_train_runs_repo_state ON train_runs(repo, state, id);
+  CREATE TABLE IF NOT EXISTS train_bisects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    source_train_id INTEGER NOT NULL,
+    riders_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_train_bisects_repo_state ON train_bisects(repo, state, id);`)
+}
+
+export function activeTrainRuns(db: DatabaseSync, repository: string): TrainRun[] {
+  ensureTrainTable(db)
+  const rows = db
+    .prepare(
+      "SELECT id, payload FROM train_runs WHERE repo=? AND state IN ('staged','checking') ORDER BY id ASC",
+    )
+    .all(repository.toLowerCase()) as { id: number; payload: string }[]
+  return rows.map((row) => ({ ...(JSON.parse(row.payload) as TrainRun), id: Number(row.id) }))
 }
 
 export function activeTrainRun(db: DatabaseSync, repository: string): TrainRun | null {
+  return activeTrainRuns(db, repository)[0] ?? null
+}
+
+function getTrainRunById(db: DatabaseSync, id: number): TrainRun | null {
   ensureTrainTable(db)
-  const row = db
-    .prepare(
-      "SELECT id, payload FROM train_runs WHERE repo=? AND state IN ('staged','checking') ORDER BY id DESC LIMIT 1",
-    )
-    .get(repository.toLowerCase()) as { id: number; payload: string } | undefined
+  const row = db.prepare('SELECT id, payload FROM train_runs WHERE id=?').get(id) as
+    | { id: number; payload: string }
+    | undefined
   if (!row) return null
   return { ...(JSON.parse(row.payload) as TrainRun), id: Number(row.id) }
+}
+
+// Verify whether `tipSha` is the exact merge commit landed by one of Bakery's own recent normal (non-repair)
+// official trains. Strictly returns false for external commits and for repair trains (whose main CI must turn green).
+export function isOwnLandedTrainTip(db: DatabaseSync, repository: string, tipSha: string): boolean {
+  const target = tipSha.trim().toLowerCase()
+  if (!target) return false
+  ensureTrainTable(db)
+  const rows = db
+    .prepare("SELECT payload FROM train_runs WHERE repo=? AND state='landed' ORDER BY id DESC LIMIT 16")
+    .all(repository.toLowerCase()) as { payload: string }[]
+  for (const row of rows) {
+    try {
+      const run = JSON.parse(row.payload) as Partial<TrainRun>
+      if (run.repair) continue
+      if (run.mergeSha?.trim().toLowerCase() === target) return true
+    } catch {
+      // Ignore malformed row.
+    }
+  }
+  return false
+}
+
+function enqueueBisectSplit(
+  db: DatabaseSync,
+  repo: string,
+  baseSha: string,
+  sourceTrainId: number,
+  riders: readonly TrainRiderRecord[],
+): number[] {
+  ensureTrainTable(db)
+  const mid = Math.ceil(riders.length / 2)
+  const halves = [riders.slice(0, mid), riders.slice(mid)].filter((h) => h.length > 0)
+  const now = Date.now()
+  const ids: number[] = []
+  for (const half of halves) {
+    const slim = half.map((r) => ({ number: r.number, head: r.head }))
+    const res = db
+      .prepare(
+        "INSERT INTO train_bisects (repo, base_sha, source_train_id, riders_json, state, updated_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+      )
+      .run(repo, baseSha, sourceTrainId, JSON.stringify(slim), now)
+    ids.push(Number(res.lastInsertRowid))
+  }
+  return ids
+}
+
+function listPendingBisects(db: DatabaseSync, repo: string): TrainBisectRow[] {
+  ensureTrainTable(db)
+  const rows = db
+    .prepare("SELECT id, repo, base_sha, source_train_id, riders_json, state, updated_at FROM train_bisects WHERE repo=? AND state='pending' ORDER BY id ASC")
+    .all(repo) as {
+    id: number
+    repo: string
+    base_sha: string
+    source_train_id: number
+    riders_json: string
+    state: 'pending' | 'staged' | 'obsolete'
+    updated_at: number
+  }[]
+  return rows.map((r) => ({
+    id: Number(r.id),
+    repo: r.repo,
+    baseSha: r.base_sha,
+    sourceTrainId: Number(r.source_train_id),
+    riders: JSON.parse(r.riders_json) as { number: number; head: string }[],
+    state: r.state,
+    updatedAt: Number(r.updated_at),
+  }))
+}
+
+function markBisectState(db: DatabaseSync, id: number, state: 'staged' | 'obsolete') {
+  db.prepare('UPDATE train_bisects SET state=?, updated_at=? WHERE id=?').run(state, Date.now(), id)
 }
 
 // Durable exact-head landing proof for riders landed via official trains (especially squash merges,
@@ -383,7 +496,10 @@ export type TrainGit = {
   exclusive: <T>(run: () => Promise<T>) => Promise<T>
   tip: () => string
   listBranchNumbers?: (branchPrefix: string) => number[]
+  hasAncestor?: (ancestor: string, descendant: string) => boolean
   assembleTrain: (baseSha: string, riders: readonly { number: number; head: string }[], trainId: number) => string
+  verifyMergeTreeMatches?: (liveTip: string, trainHead: string) => boolean
+  anchorSpeculativeBase?: (liveTip: string, parentHead: string) => string
   pushNewBranch: (branch: string, head: string) => void
   deleteRemoteBranch: (branch: string, expectedHead: string) => boolean
 }
@@ -417,11 +533,11 @@ export type StepTrainDeps = {
 export type StepTrainResult =
   | { action: 'disabled'; reason: string }
   | { action: 'idle'; reason: string }
-  | { action: 'staged_train'; run: TrainRun }
-  | { action: 'waiting_train_ci'; run: TrainRun; pendingChecks: string[]; missingRequiredChecks: string[] }
-  | { action: 'held_train_concurrency'; run: TrainRun; reason: string }
+  | { action: 'staged_train'; run: TrainRun; pipelineActive?: number }
+  | { action: 'waiting_train_ci'; run: TrainRun; pendingChecks: string[]; missingRequiredChecks: string[]; pipelineActive?: number }
+  | { action: 'held_train_concurrency'; run: TrainRun; reason: string; pipelineActive?: number }
   | { action: 'landed_train'; run: TrainRun; mergeSha: string }
-  | { action: 'failed_train'; run: TrainRun; failingChecks: string[] }
+  | { action: 'failed_train'; run: TrainRun; failingChecks: string[]; bisected?: boolean }
   | { action: 'aborted_train'; run: TrainRun; reason: string }
 
 function updateTrainRun(db: DatabaseSync, run: TrainRun) {
@@ -463,14 +579,42 @@ function extractFailedCheckNames(run: TrainRun): string[] {
     .filter(Boolean)
 }
 
+function deferredSpeculativeRiderNumbers(
+  db: DatabaseSync,
+  repo: string,
+  frontHead: string,
+): Set<number> {
+  const deferred = new Set<number>()
+  const target = frontHead.trim().toLowerCase()
+  if (!target) return deferred
+  const rows = db
+    .prepare("SELECT payload FROM train_runs WHERE repo=? AND state='aborted' ORDER BY id DESC LIMIT 64")
+    .all(repo) as { payload: string }[]
+  for (const row of rows) {
+    try {
+      const run = JSON.parse(row.payload) as Partial<TrainRun>
+      if (run.failedWhileFrontHead?.trim().toLowerCase() === target && Array.isArray(run.riders)) {
+        for (const r of run.riders) {
+          if (typeof r.number === 'number') deferred.add(r.number)
+        }
+      }
+    } catch {
+      // Ignore malformed row.
+    }
+  }
+  return deferred
+}
+
 function findPriorFailedTrains(
   db: DatabaseSync,
   repo: string,
   baseSha: string,
   riders: readonly { number: number; head: string }[],
+  pulls?: readonly PullSummary[],
 ): { exact: TrainRun[]; subset: TrainRun[] } {
   const sig = riderSignature(riders)
   const riderKeys = new Set(riders.map((r) => `${r.number}:${r.head.toLowerCase()}`))
+  const pullByNum = new Map((pulls ?? []).map((p) => [p.number, p]))
   const rows = db
     .prepare("SELECT id, payload FROM train_runs WHERE repo=? AND state='failed' ORDER BY id DESC LIMIT 100")
     .all(repo) as { id: number; payload: string }[]
@@ -478,16 +622,65 @@ function findPriorFailedTrains(
   const subset: TrainRun[] = []
   for (const row of rows) {
     const run = { ...(JSON.parse(row.payload) as TrainRun), id: Number(row.id) }
-    if (run.baseSha.toLowerCase() !== baseSha.toLowerCase()) continue
-    if (riderSignature(run.riders) === sig) exact.push(run)
-    else if (
-      run.riders.length === 1 &&
-      riderKeys.has(`${run.riders[0].number}:${run.riders[0].head.toLowerCase()}`)
-    ) {
-      subset.push(run)
+    const sameBase = run.baseSha.toLowerCase() === baseSha.toLowerCase()
+    if (sameBase && riderSignature(run.riders) === sig) {
+      exact.push(run)
+      continue
+    }
+    if (run.riders.length === 1) {
+      const only = run.riders[0]
+      const key = `${only.number}:${only.head.toLowerCase()}`
+      if (!riderKeys.has(key)) continue
+      if (sameBase) {
+        subset.push(run)
+      } else {
+        const pr = pullByNum.get(only.number)
+        if (pr?.files?.length && isDisjointLandedTrainChain(db, repo, run.baseSha, baseSha, pr.files)) {
+          subset.push(run)
+        }
+      }
     }
   }
   return { exact, subset }
+}
+
+// Compute rider heads that already failed as a singleton official train at `liveTip` (or at an ancestor base
+// separated only by disjoint Bakery-landed normal trains), excluding legacy writer-metadata-only failures.
+function quarantinedSingletonRiderHeads(
+  db: DatabaseSync,
+  repo: string,
+  liveTip: string,
+  pulls: readonly PullSummary[],
+): Set<string> {
+  const quarantined = new Set<string>()
+  const pullByNum = new Map(pulls.map((p) => [p.number, p]))
+  const rows = db
+    .prepare("SELECT id, payload FROM train_runs WHERE repo=? AND state='failed' ORDER BY id DESC LIMIT 100")
+    .all(repo) as { id: number; payload: string }[]
+  for (const row of rows) {
+    const run = { ...(JSON.parse(row.payload) as TrainRun), id: Number(row.id) }
+    if (run.riders.length !== 1) continue
+    // Allow legacy non-conventional title recovery to be evaluated by findPriorFailedTrains rather than pre-quarantining.
+    const recordedFailed = extractFailedCheckNames(run)
+    const potentiallyLegacyMetadataOnly =
+      (run.titleFormatVersion ?? 1) < TRAIN_TITLE_FORMAT_VERSION &&
+      run.recoveredFromWriterMetadataFailureOf == null &&
+      recordedFailed.length > 0 &&
+      recordedFailed.every(isWriterMetadataCheckName) &&
+      !hasAnyRecoveryAttemptFor(db, repo, run.id)
+    if (potentiallyLegacyMetadataOnly) continue
+    const only = run.riders[0]
+    const pr = pullByNum.get(only.number)
+    if (!pr || pr.head.toLowerCase() !== only.head.toLowerCase()) continue
+    const sameBase = run.baseSha.toLowerCase() === liveTip.toLowerCase()
+    const acrossDisjoint =
+      !sameBase &&
+      Boolean(pr.files?.length && isDisjointLandedTrainChain(db, repo, run.baseSha, liveTip, pr.files))
+    if (sameBase || acrossDisjoint) {
+      quarantined.add(`${only.number}:${only.head.toLowerCase()}`)
+    }
+  }
+  return quarantined
 }
 
 function hasAnyRecoveryAttemptFor(db: DatabaseSync, repo: string, priorFailedId: number): boolean {
@@ -620,9 +813,40 @@ export async function stepTrain(
     const authority = deps.readAuthority
       ? await deps.readAuthority(overview.pulls)
       : await readTrainAuthority(get, root, overview.pulls, policy)
-    const active = activeTrainRun(db, repo)
+    const pipelineDepth = Math.max(1, Math.min(12, policy.trainPipelineDepth ?? 1))
+    const maxTrainSize = Math.max(1, Math.min(16, policy.trainMaxSize ?? 8))
+    const continuousLanding = policy.trainContinuousLanding === true
+    const bisectOnFailure = policy.trainBisectOnFailure !== false
+    const branchPrefix = policy.deferredCheckPolicy?.trainBranchPrefix ?? 'train/'
+    const activeList = activeTrainRuns(db, repo)
+    const active = activeList[0] ?? null
+    const downstream = activeList.slice(1)
 
-    async function abortAndCleanup(run: TrainRun, reason: string): Promise<StepTrainResult> {
+    function recordTrainTelemetry(
+      kind: 'train_staged' | 'train_landed' | 'train_failed' | 'train_superseded' | 'integration_hold',
+      payload: Record<string, unknown>,
+    ) {
+      try {
+        if (kind === 'integration_hold') {
+          recordHold(db, repo, {
+            batchId: payload.trainId != null ? `train:${payload.trainId}` : undefined,
+            head: typeof payload.head === 'string' ? payload.head : undefined,
+            reason: typeof payload.reason === 'string' ? payload.reason : 'target_ci_concurrency_queue',
+            state: 'train_hold',
+          })
+        } else {
+          recordEvent(db, repo, kind, payload)
+        }
+      } catch {
+        // Best-effort telemetry recording.
+      }
+    }
+
+    async function abortSingleRun(
+      run: TrainRun,
+      reason: string,
+      opts?: { superseded?: boolean },
+    ): Promise<void> {
       if (run.trainPullNumber) {
         try {
           await writer.closePull(run.trainPullNumber)
@@ -634,7 +858,451 @@ export async function stepTrain(
       run.state = 'aborted'
       run.reason = reason
       updateTrainRun(db, run)
+      if (opts?.superseded) {
+        recordTrainTelemetry('train_superseded', {
+          trainId: run.id,
+          trainNumber: run.trainNumber ?? run.id,
+          riderCount: run.riders.length,
+          reason,
+        })
+      }
+    }
+
+    async function abortDownstreamRuns(runs: readonly TrainRun[], reason: string): Promise<void> {
+      for (let i = runs.length - 1; i >= 0; i--) {
+        await abortSingleRun(runs[i], reason, { superseded: true })
+      }
+    }
+
+    async function abortAndCleanup(run: TrainRun, reason: string): Promise<StepTrainResult> {
+      await abortDownstreamRuns(downstream, `upstream_train_aborted:${reason}`)
+      await abortSingleRun(run, reason)
       return { action: 'aborted_train', run, reason }
+    }
+
+    function computeApproveToLandMs(run: TrainRun, landedAt: number): number | undefined {
+      const approvalTimes = run.riders
+        .map((r) => r.approvalAt)
+        .filter((t) => Number.isFinite(t) && t > 0 && t <= landedAt)
+      if (!approvalTimes.length) return undefined
+      const latestApproval = Math.max(...approvalTimes)
+      return Math.max(0, landedAt - latestApproval)
+    }
+
+    async function stageOneTrain(
+      currentActive: readonly TrainRun[],
+    ): Promise<{ staged: StepTrainResult } | { idleReason: string }> {
+      const trackedPullNumbers = new Set(
+        currentActive.map((r) => r.trainPullNumber).filter((n): n is number => typeof n === 'number'),
+      )
+      const foreignTrainPr = overview.pulls.find(
+        (p) => isOfficialTrainPull(p.source, branchPrefix, policy) && !trackedPullNumbers.has(p.number),
+      )
+      if (foreignTrainPr) {
+        return { idleReason: `existing_official_train_pull_open:#${foreignTrainPr.number}` }
+      }
+      if (currentActive.length >= pipelineDepth) {
+        return { idleReason: 'pipeline_depth_full' }
+      }
+      const isSpeculative = currentActive.length > 0
+      const liveTip = git.tip()
+      if (liveTip !== overview.main.sha) {
+        return { idleReason: 'Target branch tip moved during train staging; will retry on next tick.' }
+      }
+      const mainFailing = overview.main.state === 'failed' || overview.main.state === 'cancelled'
+      const allowOwnPendingTip =
+        continuousLanding && overview.main.state === 'pending' && isOwnLandedTrainTip(db, repo, liveTip)
+      if (isSpeculative) {
+        if (currentActive.some((r) => r.repair || r.bisectGroupId != null)) {
+          return { idleReason: 'no_speculative_stacking_behind_repair_or_bisect' }
+        }
+        if (mainFailing || (overview.main.state !== 'passed' && !allowOwnPendingTip)) {
+          return { idleReason: 'main_not_eligible_for_speculative_train' }
+        }
+      }
+
+      const alreadyLandedHeads = landedRiderHeadSet(db, repo)
+      const quarantinedHeads = quarantinedSingletonRiderHeads(db, repo, liveTip, overview.pulls)
+
+      // Check pending binary bisection halves FIRST when running at front on liveTip (never speculative).
+      // Preserve pending right halves when liveTip advanced strictly via disjoint Bakery-landed normal trains
+      // (e.g. the clean left half landing) so O(log N) fault isolation never drags innocent waiting PRs back in.
+      let selectedRiderNumbers: { number: number; head: string }[] | null = null
+      let bisectGroupId: number | undefined
+      const pendingBisects = listPendingBisects(db, repo)
+      if (pendingBisects.length > 0) {
+        if (isSpeculative) {
+          return { idleReason: 'bisect_pending_wait_for_front' }
+        }
+        for (const row of pendingBisects) {
+          const sameBase = row.baseSha.toLowerCase() === liveTip.toLowerCase()
+          if (overview.main.state !== 'passed' && !allowOwnPendingTip) {
+            return { idleReason: 'main_not_green' }
+          }
+          const validHalf: { number: number; head: string }[] = []
+          for (const entry of row.riders) {
+            const pr = overview.pulls.find((p) => p.number === entry.number)
+            if (
+              !pr ||
+              pr.head.toLowerCase() !== entry.head.toLowerCase() ||
+              pr.base.toLowerCase() !== liveTip.toLowerCase() ||
+              pr.target !== overview.branch ||
+              pr.draft ||
+              isExcludedPull(pr.labels, policy) ||
+              pr.mergeable !== 'MERGEABLE' ||
+              pr.review === 'CHANGES_REQUESTED' ||
+              pr.train?.fast !== 'passed' ||
+              pr.train?.previousFailure ||
+              !pr.files?.length ||
+              (!sameBase && !isDisjointLandedTrainChain(db, repo, row.baseSha, liveTip, pr.files)) ||
+              alreadyLandedHeads.has(`${pr.number}:${pr.head.toLowerCase()}`) ||
+              quarantinedHeads.has(`${pr.number}:${pr.head.toLowerCase()}`) ||
+              authority.truncatedPulls.includes(pr.number) ||
+              !approval(pr, authority.approvals)
+            ) {
+              continue
+            }
+            validHalf.push({ number: pr.number, head: pr.head })
+          }
+          if (!validHalf.length) {
+            markBisectState(db, row.id, 'obsolete')
+            continue
+          }
+          selectedRiderNumbers = validHalf
+          bisectGroupId = row.id
+          break
+        }
+      }
+
+      if (!selectedRiderNumbers) {
+        const inFlightNumbers = new Set(currentActive.flatMap((r) => r.riders.map((x) => x.number)))
+        if (isSpeculative && currentActive[0]?.trainHead) {
+          for (const n of deferredSpeculativeRiderNumbers(db, repo, currentActive[0].trainHead)) {
+            inFlightNumbers.add(n)
+          }
+        }
+        const upstreamFiles = new Set(
+          currentActive.flatMap((r) => (r.touchedFiles ?? []).map((f) => f.trim().toLowerCase())),
+        )
+        const planned = planTrains(
+          overview.pulls,
+          { branch: overview.branch, sha: overview.main.sha, state: overview.main.state },
+          authority.approvals,
+          [],
+          {
+            deviceRules: policy.deviceRules,
+            excludePullLabels: policy.excludePullLabels,
+            repairAudits: authority.repairAudits,
+            landedRiderHeads: alreadyLandedHeads,
+            quarantinedRiderHeads: quarantinedHeads,
+            excludeNumbers: inFlightNumbers,
+            ...(isSpeculative ? { excludeFiles: upstreamFiles, excludeAlone: true } : {}),
+            maxTrainSize,
+            allowOwnPendingTip,
+            trainApprovalMode: policy.trainApprovalMode,
+          },
+        )
+        try {
+          recordObservedAuthorityEvents(db, repo, {
+            approvals: planned.verifiedApprovals,
+            repairAudits: planned.verifiedRepairAudits,
+          })
+        } catch {
+          // Best-effort approval/repair-audit wake event recording.
+        }
+        if (!planned.trains.length) {
+          const landedNote = planned.out.find((o) => o.reason === 'already_landed_via_train')
+          const quarantinedNote = planned.out.find((o) => o.reason === 'prior_singleton_train_failure')
+          return {
+            idleReason: landedNote
+              ? `rider_head_already_landed_via_train:#${landedNote.number}`
+              : quarantinedNote
+                ? `train_combination_already_failed:singleton:#${quarantinedNote.number}`
+                : authority.unverifiableActors.length
+                  ? 'No eligible train; unverifiable actor authorization on ' + authority.unverifiableActors.join(', ')
+                  : 'No independently approved train ready.',
+          }
+        }
+        selectedRiderNumbers = planned.trains[0].map((e) => ({ number: e.number, head: e.head }))
+      }
+
+      const isRepair = !isSpeculative && mainFailing
+      const riders: TrainRiderRecord[] = []
+      const touchedFileSet = new Set<string>()
+      for (const entry of selectedRiderNumbers) {
+        const pr = overview.pulls.find((p) => p.number === entry.number)
+        if (!pr || !pr.author || pr.draft)
+          throw Error('Missing or draft rider PR #' + entry.number + ' during train staging.')
+        if (alreadyLandedHeads.has(`${pr.number}:${pr.head.toLowerCase()}`))
+          throw Error('Rider PR #' + entry.number + ' exact head already landed via prior train.')
+        const approved = approval(pr, authority.approvals)
+        if (!approved) throw Error('Missing verified independent approval for PR #' + entry.number + '.')
+        const audited = isRepair ? repairAudit(pr, authority.repairAudits) : null
+        if (isRepair && !audited)
+          throw Error('Missing verified independent repair audit for PR #' + entry.number + '.')
+        if (
+          isRepair &&
+          audited &&
+          (approved.source === 'bakery_independent_review' || audited.source === 'bakery_independent_review') &&
+          sameDualControlHostOrDevice(approved, audited)
+        ) {
+          throw Error('Repair auditor and independent approver must be on distinct hosts/devices for PR #' + entry.number + '.')
+        }
+        if (isRepair && (pr.train?.fast !== 'passed' || pr.train?.scope !== 'full'))
+          throw Error('Repair PR #' + entry.number + ' requires verified full CI on exact head.')
+        for (const f of pr.files ?? []) touchedFileSet.add(f)
+        riders.push({
+          number: pr.number,
+          head: pr.head,
+          base: pr.base,
+          target: pr.target,
+          author: pr.author,
+          approvalActor: approved.actor,
+          approvalAt: approved.at,
+          approvalSource: approved.source ?? 'github_label',
+          ...(audited ? { repairAuditor: audited.actor, repairAuditSource: audited.source ?? 'github_label' } : {}),
+        })
+      }
+
+      // Prevent infinite CI-burn / PR-spam retry loops: refuse to re-stage an identical failed (baseSha, riders)
+      // combination until either a rider pushes a new head or baseSha advances — EXCEPT a strictly bounded
+      // 1-time recovery when live GitHub evidence proves the sole prior failure was Bakery's own legacy
+      // non-conventional PR title (`train(<N>): ...`) with zero product/test check failures.
+      const priorFailedMatches = findPriorFailedTrains(db, repo, liveTip, riders, overview.pulls)
+      let recoveredFromWriterMetadataFailureOf: number | undefined
+      if (priorFailedMatches.subset.length > 0) {
+        const blocking = priorFailedMatches.subset[0]
+        if (bisectGroupId != null) markBisectState(db, bisectGroupId, 'obsolete')
+        return {
+          idleReason: `train_combination_already_failed:train#${blocking.trainNumber ?? blocking.id}:${riderSignature(riders)}`,
+        }
+      }
+      if (priorFailedMatches.exact.length > 0) {
+        const blockingRun =
+          priorFailedMatches.exact.length > 1
+            ? priorFailedMatches.exact[0]
+            : priorFailedMatches.exact.find(
+                (run) =>
+                  (run.titleFormatVersion ?? 1) >= TRAIN_TITLE_FORMAT_VERSION ||
+                  run.recoveredFromWriterMetadataFailureOf != null ||
+                  !extractFailedCheckNames(run).length ||
+                  !extractFailedCheckNames(run).every(isWriterMetadataCheckName),
+              )
+        if (blockingRun) {
+          if (bisectGroupId != null) markBisectState(db, bisectGroupId, 'obsolete')
+          return {
+            idleReason: `train_combination_already_failed:train#${blockingRun.trainNumber ?? blockingRun.id}:${riderSignature(riders)}`,
+          }
+        }
+        const candidatePrior = priorFailedMatches.exact[0]
+        const eligible = await verifyLegacyWriterMetadataRecovery(db, repo, candidatePrior, {
+          get,
+          root,
+          readHeadChecks,
+        })
+        if (!eligible) {
+          if (bisectGroupId != null) markBisectState(db, bisectGroupId, 'obsolete')
+          return {
+            idleReason: `train_combination_already_failed:train#${candidatePrior.trainNumber ?? candidatePrior.id}:${riderSignature(riders)}`,
+          }
+        }
+        recoveredFromWriterMetadataFailureOf = candidatePrior.id
+      }
+
+      if (bisectGroupId != null) markBisectState(db, bisectGroupId, 'staged')
+
+      // Skip all remotely occupied official train numbers (e.g. historical train branches on a fresh local DB).
+      const remoteNums = git.listBranchNumbers ? git.listBranchNumbers(branchPrefix) : []
+      const openPrMax = overview.pulls.reduce(
+        (max, p) => Math.max(max, parseBranchNumber(p.source, branchPrefix)),
+        0,
+      )
+      const remoteMax = remoteNums.length ? remoteNums[remoteNums.length - 1] : 0
+      const localMax = maxLocalTrainNumber(db, repo)
+      const nextTrainNumber = Math.max(localMax, remoteMax, openPrMax) + 1
+      const trainBranch = branchPrefix + nextTrainNumber
+      const title = formatOfficialTrainTitle(nextTrainNumber, overview.branch, riders, isRepair)
+      const parentRun = isSpeculative ? currentActive[currentActive.length - 1] : undefined
+      const assembleBase = parentRun ? parentRun.trainHead : liveTip
+      const touchedFiles = [...touchedFileSet].sort()
+
+      const now = Date.now()
+      const placeholder: TrainRun = {
+        id: 0,
+        trainNumber: nextTrainNumber,
+        repo,
+        baseSha: liveTip,
+        targetBranch: overview.branch,
+        trainBranch,
+        trainHead: '',
+        trainPullNumber: null,
+        trainPullUrl: '',
+        trainTitle: title,
+        titleFormatVersion: TRAIN_TITLE_FORMAT_VERSION,
+        ...(recoveredFromWriterMetadataFailureOf != null ? { recoveredFromWriterMetadataFailureOf } : {}),
+        ...(parentRun ? { parentTrainId: parentRun.id, parentHead: parentRun.trainHead, speculative: true } : {}),
+        ...(touchedFiles.length ? { touchedFiles } : {}),
+        ...(bisectGroupId != null ? { bisectGroupId } : {}),
+        pushedByUs: false,
+        repair: isRepair,
+        riders,
+        mergeMethod: policy.trainMergeMethod ?? 'merge',
+        state: 'staged',
+        createdAt: now,
+        updatedAt: now,
+      }
+      const inserted = db
+        .prepare('INSERT INTO train_runs (repo, state, payload, updated_at) VALUES (?, ?, ?, ?)')
+        .run(repo, 'staged', JSON.stringify(placeholder), now)
+      placeholder.id = Number(inserted.lastInsertRowid)
+      updateTrainRun(db, placeholder)
+
+      try {
+        validateOfficialBranch(trainBranch, policy)
+        let effectiveAssembleBase = assembleBase
+        if (parentRun) {
+          if (git.anchorSpeculativeBase) {
+            effectiveAssembleBase = git.anchorSpeculativeBase(liveTip, parentRun.trainHead)
+          } else if (git.hasAncestor && !git.hasAncestor(liveTip, parentRun.trainHead)) {
+            throw Error('speculative_base_anchor_required')
+          }
+        }
+        const trainHead = git.assembleTrain(effectiveAssembleBase, riders, nextTrainNumber)
+        placeholder.trainHead = trainHead
+        updateTrainRun(db, placeholder)
+        git.pushNewBranch(trainBranch, trainHead)
+        placeholder.pushedByUs = true
+        updateTrainRun(db, placeholder)
+
+        const bodyLines = [
+          parentRun
+            ? `Automated official Bakery single-writer speculative train #${nextTrainNumber} (stacked on train #${parentRun.trainNumber ?? parentRun.id} \`${parentRun.trainHead.slice(0, 7)}\`) targeting \`${overview.branch}\` (\`${liveTip.slice(0, 7)}\`).`
+            : `Automated official Bakery single-writer train #${nextTrainNumber} targeting \`${overview.branch}\` (\`${liveTip.slice(0, 7)}\`).`,
+          '',
+          '### Verified Riders',
+          ...riders.map((r) => {
+            const apprLabel =
+              r.approvalSource === 'bakery_independent_review'
+                ? `approved via Bakery independent review (\`${r.approvalActor.split('@', 1)[0]}\`)`
+                : `approved by \`@${r.approvalActor}\``
+            const auditLabel = r.repairAuditor
+              ? r.repairAuditSource === 'bakery_independent_review'
+                ? `, repair audited via Bakery independent audit (\`${r.repairAuditor.split('@', 1)[0]}\`)`
+                : `, repair audited by \`@${r.repairAuditor}\``
+              : ''
+            return `- PR #${r.number} (\`${r.head.slice(0, 7)}\`) — ${apprLabel}${auditLabel}`
+          }),
+        ]
+        const opened = await writer.createPull({
+          title,
+          body: bodyLines.join('\n'),
+          head: trainBranch,
+          base: overview.branch,
+        })
+        placeholder.trainPullNumber = opened.number
+        placeholder.trainPullUrl = opened.html_url
+        placeholder.state = 'checking'
+        updateTrainRun(db, placeholder)
+        recordTrainTelemetry('train_staged', {
+          trainId: placeholder.id,
+          trainNumber: nextTrainNumber,
+          trainPullNumber: opened.number,
+          riderCount: riders.length,
+          speculative: isSpeculative,
+          repair: isRepair,
+          ...(bisectGroupId != null ? { bisectGroupId } : {}),
+        })
+        return {
+          staged: {
+            action: 'staged_train',
+            run: placeholder,
+            pipelineActive: currentActive.length + 1,
+          },
+        }
+      } catch (error) {
+        // Only CAS-delete remote refs that WE created (`pushedByUs === true`), never pre-existing refs!
+        if (placeholder.pushedByUs && placeholder.trainHead)
+          git.deleteRemoteBranch(trainBranch, placeholder.trainHead)
+        placeholder.state = 'aborted'
+        placeholder.reason = error instanceof Error ? error.message : String(error)
+        updateTrainRun(db, placeholder)
+        return {
+          staged: { action: 'aborted_train', run: placeholder, reason: placeholder.reason },
+        }
+      }
+    }
+
+    async function pruneUnhealthyDownstream(frontHead: string): Promise<void> {
+      if (!downstream.length) return
+      const snapshots = await Promise.all(
+        downstream.map(async (d) => {
+          if (!d.trainPullNumber) return { pr: null, checks: null, prErr: false, checksErr: false }
+          const [prRes, checksRes] = await Promise.all([
+            get(root + '/pulls/' + d.trainPullNumber).then(
+              (pr) => ({ pr, err: false }),
+              () => ({ pr: null, err: true }),
+            ),
+            readHeadChecks(d.trainHead).then(
+              (checks) => ({ checks, err: false }),
+              () => ({ checks: null, err: true }),
+            ),
+          ])
+          return { pr: prRes.pr, checks: checksRes.checks, prErr: prRes.err, checksErr: checksRes.err }
+        }),
+      )
+      for (let i = 0; i < downstream.length; i++) {
+        const d = downstream[i]
+        const snap = snapshots[i]
+        if (!d.trainPullNumber) {
+          await abortDownstreamRuns(downstream.slice(i), 'downstream_missing_train_pull')
+          return
+        }
+        if (!snap.prErr) {
+          const dPr = snap.pr
+          if (!dPr || dPr.state !== 'open') {
+            await abortDownstreamRuns(downstream.slice(i), 'downstream_train_closed_externally')
+            return
+          }
+          if (
+            String(dPr.head?.sha ?? '') !== d.trainHead ||
+            String(dPr.head?.ref ?? '') !== d.trainBranch ||
+            String(dPr.base?.ref ?? '') !== d.targetBranch
+          ) {
+            await abortDownstreamRuns(downstream.slice(i), 'downstream_train_ref_moved')
+            return
+          }
+        }
+        for (const rider of d.riders) {
+          const livePr = overview.pulls.find((p) => p.number === rider.number)
+          if (
+            !livePr ||
+            livePr.head !== rider.head ||
+            (rider.target && livePr.target !== rider.target) ||
+            livePr.draft ||
+            isExcludedPull(livePr.labels, policy) ||
+            livePr.mergeable !== 'MERGEABLE' ||
+            livePr.review === 'CHANGES_REQUESTED' ||
+            authority.truncatedPulls.includes(rider.number) ||
+            !approval(livePr, authority.approvals)
+          ) {
+            await abortDownstreamRuns(downstream.slice(i), `downstream_rider_invalidated:#${rider.number}`)
+            return
+          }
+        }
+        if (!snap.checksErr && snap.checks) {
+          const dFailing = snap.checks.problems.filter(
+            (p) => !['pending', 'success', 'neutral', 'skipped'].includes(p.result.toLowerCase()),
+          )
+          if (dFailing.length) {
+            // Defer ONLY this failing downstream train's riders while `frontHead` remains in flight
+            // so clean siblings behind it are never blamed and never cause an infinite PR-spam re-stage loop.
+            await abortDownstreamRuns(downstream.slice(i + 1), 'upstream_speculative_train_aborted')
+            d.failedWhileFrontHead = frontHead
+            await abortSingleRun(d, 'downstream_train_failed_while_upstream_pending', { superseded: true })
+            return
+          }
+        }
+      }
     }
 
     if (active) {
@@ -655,6 +1323,19 @@ export async function stepTrain(
           active.landedRiders = recordLandedRiders(active, mergeSha, mergeMethod, now)
           active.reason = 'recovered_merged_train'
           updateTrainRun(db, active)
+          recordTrainTelemetry('train_landed', {
+            trainId: active.id,
+            trainNumber: active.trainNumber ?? active.id,
+            trainPullNumber: active.trainPullNumber,
+            riderCount: active.riders.length,
+            mergeMethod,
+            mergeSha,
+            stageToLandMs: Math.max(0, now - active.createdAt),
+            ...(computeApproveToLandMs(active, now) !== undefined
+              ? { approveToLandMs: computeApproveToLandMs(active, now) }
+              : {}),
+            recovered: true,
+          })
           try {
             recordWakeEvent(db, repo, 'batch_landed', {
               head: mergeSha.slice(0, 12),
@@ -672,23 +1353,48 @@ export async function stepTrain(
         return abortAndCleanup(active, 'train_pull_closed_externally')
       }
       const liveTip = git.tip()
-      if (liveTip !== active.baseSha || overview.main.sha !== active.baseSha) {
+      let promotedFromSpeculative = false
+      if (active.parentTrainId != null) {
+        // Speculative front train whose parent should have just landed: prove exact-tree equivalence
+        // (`tree(merge(liveTip, active.trainHead)) === tree(active.trainHead)`) before promoting!
+        const parent = getTrainRunById(db, active.parentTrainId)
+        if (!parent || parent.state !== 'landed' || !parent.mergeSha) {
+          return abortAndCleanup(active, 'speculative_parent_not_landed')
+        }
+        if (
+          liveTip.toLowerCase() !== parent.mergeSha.toLowerCase() ||
+          overview.main.sha.toLowerCase() !== parent.mergeSha.toLowerCase()
+        ) {
+          return abortAndCleanup(active, 'base_moved')
+        }
+        if (!git.verifyMergeTreeMatches || !git.verifyMergeTreeMatches(liveTip, active.trainHead)) {
+          return abortAndCleanup(active, 'speculative_tree_mismatch')
+        }
+        promotedFromSpeculative = true
+      } else if (liveTip !== active.baseSha || overview.main.sha !== active.baseSha) {
         return abortAndCleanup(active, 'base_moved')
       }
+
+      const allowOwnPendingTip =
+        continuousLanding && overview.main.state === 'pending' && isOwnLandedTrainTip(db, repo, liveTip)
       if (active.repair && overview.main.state !== 'failed' && overview.main.state !== 'cancelled') {
         return abortAndCleanup(active, 'main_no_longer_failing')
       }
-      if (!active.repair && overview.main.state !== 'passed') {
+      if (!active.repair && overview.main.state !== 'passed' && !allowOwnPendingTip) {
         return abortAndCleanup(active, 'main_not_green')
       }
       // Verify every rider still exists, is unchanged, non-draft, non-excluded, untargeted/unmoved, mergeable,
       // holds fresh independent authority, and (for repair trains) proves full CI on exact head.
       for (const rider of active.riders) {
+        const expectedBase =
+          promotedFromSpeculative && (!rider.target || rider.target === overview.branch)
+            ? liveTip
+            : rider.base
         const livePr = overview.pulls.find((p) => p.number === rider.number)
         if (
           !livePr ||
           livePr.head !== rider.head ||
-          livePr.base !== rider.base ||
+          livePr.base !== expectedBase ||
           (rider.target && livePr.target !== rider.target) ||
           livePr.draft ||
           isExcludedPull(livePr.labels, policy) ||
@@ -718,6 +1424,16 @@ export async function stepTrain(
           }
         }
       }
+      if (promotedFromSpeculative) {
+        active.baseSha = liveTip
+        active.speculative = false
+        delete active.parentTrainId
+        delete active.parentHead
+        for (const rider of active.riders) {
+          if (!rider.target || rider.target === overview.branch) rider.base = liveTip
+        }
+        updateTrainRun(db, active)
+      }
       if (
         String(liveTrainPr.head?.sha ?? '') !== active.trainHead ||
         String(liveTrainPr.head?.ref ?? '') !== active.trainBranch ||
@@ -735,6 +1451,7 @@ export async function stepTrain(
       )
       if (failingProblems.length) {
         const failingChecks = [...new Set(failingProblems.map((p) => p.name))]
+        await abortDownstreamRuns(downstream, 'upstream_train_failed')
         if (active.trainPullNumber) {
           try {
             await writer.closePull(active.trainPullNumber)
@@ -746,8 +1463,21 @@ export async function stepTrain(
         active.state = 'failed'
         active.failingChecks = failingChecks
         active.reason = 'train_checks_failed:' + failingChecks.join(',')
+        let bisected = false
+        const isMetadataOnly = failingChecks.length > 0 && failingChecks.every(isWriterMetadataCheckName)
+        if (active.riders.length > 1 && bisectOnFailure && !isMetadataOnly) {
+          active.bisectedInto = enqueueBisectSplit(db, repo, active.baseSha, active.id, active.riders)
+          bisected = true
+        }
         updateTrainRun(db, active)
-        return { action: 'failed_train', run: active, failingChecks }
+        recordTrainTelemetry('train_failed', {
+          trainId: active.id,
+          trainNumber: active.trainNumber ?? active.id,
+          riderCount: active.riders.length,
+          bisected,
+          failingChecks,
+        })
+        return { action: 'failed_train', run: active, failingChecks, ...(bisected ? { bisected: true } : {}) }
       }
 
       const passedNames = new Set((headChecks.passed ?? []).map((n) => n.toLowerCase()))
@@ -760,11 +1490,18 @@ export async function stepTrain(
         missingRequiredChecks.length > 0 ||
         liveTrainPr.mergeable === null
       ) {
+        await pruneUnhealthyDownstream(active.trainHead)
+        const refreshedActive = activeTrainRuns(db, repo)
+        if (refreshedActive.length < pipelineDepth && !active.repair) {
+          const nextStage = await stageOneTrain(refreshedActive)
+          if ('staged' in nextStage) return nextStage.staged
+        }
         return {
           action: 'waiting_train_ci',
           run: active,
           pendingChecks: [...new Set(pendingProblems.map((p) => p.name))],
           missingRequiredChecks,
+          pipelineActive: activeTrainRuns(db, repo).length,
         }
       }
       if (liveTrainPr.mergeable === false) {
@@ -774,10 +1511,23 @@ export async function stepTrain(
       if (pendingAdvanceCheck) {
         const queueCheck = await pendingAdvanceCheck(active.baseSha, { repair: active.repair })
         if (!queueCheck.safeToAdvance) {
+          const holdReason = queueCheck.reason ?? 'target_ci_concurrency_queue'
+          recordTrainTelemetry('integration_hold', {
+            reason: holdReason,
+            trainId: active.id,
+            trainNumber: active.trainNumber ?? active.id,
+          })
+          await pruneUnhealthyDownstream(active.trainHead)
+          const refreshedActive = activeTrainRuns(db, repo)
+          if (refreshedActive.length < pipelineDepth && !active.repair) {
+            const nextStage = await stageOneTrain(refreshedActive)
+            if ('staged' in nextStage) return nextStage.staged
+          }
           return {
             action: 'held_train_concurrency',
             run: active,
-            reason: queueCheck.reason ?? 'target_ci_concurrency_queue',
+            reason: holdReason,
+            pipelineActive: activeTrainRuns(db, repo).length,
           }
         }
       }
@@ -817,6 +1567,18 @@ export async function stepTrain(
       active.landedRiders = recordLandedRiders(active, merged.sha, mergeMethod, now)
       active.reason = 'landed_via_official_train'
       updateTrainRun(db, active)
+      recordTrainTelemetry('train_landed', {
+        trainId: active.id,
+        trainNumber: active.trainNumber ?? active.id,
+        trainPullNumber: active.trainPullNumber,
+        riderCount: active.riders.length,
+        mergeMethod,
+        mergeSha: merged.sha,
+        stageToLandMs: Math.max(0, now - active.createdAt),
+        ...(computeApproveToLandMs(active, now) !== undefined
+          ? { approveToLandMs: computeApproveToLandMs(active, now) }
+          : {}),
+      })
       try {
         recordWakeEvent(db, repo, 'batch_landed', {
           head: merged.sha.slice(0, 12),
@@ -831,220 +1593,9 @@ export async function stepTrain(
       return { action: 'landed_train', run: active, mergeSha: merged.sha }
     }
 
-    // Stage a new official train ONLY when no active local train AND no open official train PR exist on GitHub.
-    const branchPrefix = policy.deferredCheckPolicy?.trainBranchPrefix ?? 'train/'
-    const openTrainPr = overview.pulls.find((p) => isOfficialTrainPull(p.source, branchPrefix, policy))
-    if (openTrainPr) {
-      return {
-        action: 'idle',
-        reason: `existing_official_train_pull_open:#${openTrainPr.number}`,
-      }
-    }
-    const alreadyLandedHeads = landedRiderHeadSet(db, repo)
-    const planned = planTrains(
-      overview.pulls,
-      { branch: overview.branch, sha: overview.main.sha, state: overview.main.state },
-      authority.approvals,
-      [],
-      {
-        deviceRules: policy.deviceRules,
-        excludePullLabels: policy.excludePullLabels,
-        repairAudits: authority.repairAudits,
-        landedRiderHeads: alreadyLandedHeads,
-        trainApprovalMode: policy.trainApprovalMode,
-      },
-    )
-    try {
-      recordObservedAuthorityEvents(db, repo, {
-        approvals: planned.verifiedApprovals,
-        repairAudits: planned.verifiedRepairAudits,
-      })
-    } catch {
-      // Best-effort approval/repair-audit wake event recording.
-    }
-    if (!planned.trains.length) {
-      const landedNote = planned.out.find((o) => o.reason === 'already_landed_via_train')
-      return {
-        action: 'idle',
-        reason: landedNote
-          ? `rider_head_already_landed_via_train:#${landedNote.number}`
-          : authority.unverifiableActors.length
-            ? 'No eligible train; unverifiable actor authorization on ' + authority.unverifiableActors.join(', ')
-            : 'No independently approved train ready.',
-      }
-    }
-    const firstTrain = planned.trains[0]
-    const isRepair = overview.main.state === 'failed' || overview.main.state === 'cancelled'
-    const riders: TrainRiderRecord[] = []
-    for (const entry of firstTrain) {
-      const pr = overview.pulls.find((p) => p.number === entry.number)
-      if (!pr || !pr.author || pr.draft)
-        throw Error('Missing or draft rider PR #' + entry.number + ' during train staging.')
-      if (alreadyLandedHeads.has(`${pr.number}:${pr.head.toLowerCase()}`))
-        throw Error('Rider PR #' + entry.number + ' exact head already landed via prior train.')
-      const approved = approval(pr, authority.approvals)
-      if (!approved) throw Error('Missing verified independent approval for PR #' + entry.number + '.')
-      const audited = isRepair ? repairAudit(pr, authority.repairAudits) : null
-      if (isRepair && !audited)
-        throw Error('Missing verified independent repair audit for PR #' + entry.number + '.')
-      if (
-        isRepair &&
-        audited &&
-        (approved.source === 'bakery_independent_review' || audited.source === 'bakery_independent_review') &&
-        sameDualControlHostOrDevice(approved, audited)
-      ) {
-        throw Error('Repair auditor and independent approver must be on distinct hosts/devices for PR #' + entry.number + '.')
-      }
-      if (isRepair && (pr.train?.fast !== 'passed' || pr.train?.scope !== 'full'))
-        throw Error('Repair PR #' + entry.number + ' requires verified full CI on exact head.')
-      riders.push({
-        number: pr.number,
-        head: pr.head,
-        base: pr.base,
-        target: pr.target,
-        author: pr.author,
-        approvalActor: approved.actor,
-        approvalAt: approved.at,
-        approvalSource: approved.source ?? 'github_label',
-        ...(audited ? { repairAuditor: audited.actor, repairAuditSource: audited.source ?? 'github_label' } : {}),
-      })
-    }
-
-    const liveTip = git.tip()
-    if (liveTip !== overview.main.sha) {
-      return { action: 'idle', reason: 'Target branch tip moved during train staging; will retry on next tick.' }
-    }
-
-    // Prevent infinite CI-burn / PR-spam retry loops: refuse to re-stage an identical failed (baseSha, riders)
-    // combination until either a rider pushes a new head or baseSha advances — EXCEPT a strictly bounded
-    // 1-time recovery when live GitHub evidence proves the sole prior failure was Bakery's own legacy
-    // non-conventional PR title (`train(<N>): ...`) with zero product/test check failures.
-    const priorFailedMatches = findPriorFailedTrains(db, repo, liveTip, riders)
-    let recoveredFromWriterMetadataFailureOf: number | undefined
-    if (priorFailedMatches.subset.length > 0) {
-      const blocking = priorFailedMatches.subset[0]
-      return {
-        action: 'idle',
-        reason: `train_combination_already_failed:train#${blocking.trainNumber ?? blocking.id}:${riderSignature(riders)}`,
-      }
-    }
-    if (priorFailedMatches.exact.length > 0) {
-      const blockingRun =
-        priorFailedMatches.exact.length > 1
-          ? priorFailedMatches.exact[0]
-          : priorFailedMatches.exact.find(
-              (run) =>
-                (run.titleFormatVersion ?? 1) >= TRAIN_TITLE_FORMAT_VERSION ||
-                run.recoveredFromWriterMetadataFailureOf != null ||
-                !extractFailedCheckNames(run).length ||
-                !extractFailedCheckNames(run).every(isWriterMetadataCheckName),
-            )
-      if (blockingRun) {
-        return {
-          action: 'idle',
-          reason: `train_combination_already_failed:train#${blockingRun.trainNumber ?? blockingRun.id}:${riderSignature(riders)}`,
-        }
-      }
-      const candidatePrior = priorFailedMatches.exact[0]
-      const eligible = await verifyLegacyWriterMetadataRecovery(db, repo, candidatePrior, {
-        get,
-        root,
-        readHeadChecks,
-      })
-      if (!eligible) {
-        return {
-          action: 'idle',
-          reason: `train_combination_already_failed:train#${candidatePrior.trainNumber ?? candidatePrior.id}:${riderSignature(riders)}`,
-        }
-      }
-      recoveredFromWriterMetadataFailureOf = candidatePrior.id
-    }
-
-    // Skip all remotely occupied official train numbers (e.g. historical train branches on a fresh local DB).
-    const remoteNums = git.listBranchNumbers ? git.listBranchNumbers(branchPrefix) : []
-    const openPrMax = overview.pulls.reduce(
-      (max, p) => Math.max(max, parseBranchNumber(p.source, branchPrefix)),
-      0,
-    )
-    const remoteMax = remoteNums.length ? remoteNums[remoteNums.length - 1] : 0
-    const localMax = maxLocalTrainNumber(db, repo)
-    const nextTrainNumber = Math.max(localMax, remoteMax, openPrMax) + 1
-    const trainBranch = branchPrefix + nextTrainNumber
-    const title = formatOfficialTrainTitle(nextTrainNumber, overview.branch, riders, isRepair)
-
-    const now = Date.now()
-    const placeholder: TrainRun = {
-      id: 0,
-      trainNumber: nextTrainNumber,
-      repo,
-      baseSha: liveTip,
-      targetBranch: overview.branch,
-      trainBranch,
-      trainHead: '',
-      trainPullNumber: null,
-      trainPullUrl: '',
-      trainTitle: title,
-      titleFormatVersion: TRAIN_TITLE_FORMAT_VERSION,
-      ...(recoveredFromWriterMetadataFailureOf != null ? { recoveredFromWriterMetadataFailureOf } : {}),
-      pushedByUs: false,
-      repair: isRepair,
-      riders,
-      mergeMethod: policy.trainMergeMethod ?? 'merge',
-      state: 'staged',
-      createdAt: now,
-      updatedAt: now,
-    }
-    const inserted = db
-      .prepare('INSERT INTO train_runs (repo, state, payload, updated_at) VALUES (?, ?, ?, ?)')
-      .run(repo, 'staged', JSON.stringify(placeholder), now)
-    placeholder.id = Number(inserted.lastInsertRowid)
-    updateTrainRun(db, placeholder)
-
-    try {
-      validateOfficialBranch(trainBranch, policy)
-      const trainHead = git.assembleTrain(liveTip, riders, nextTrainNumber)
-      placeholder.trainHead = trainHead
-      updateTrainRun(db, placeholder)
-      git.pushNewBranch(trainBranch, trainHead)
-      placeholder.pushedByUs = true
-      updateTrainRun(db, placeholder)
-
-      const bodyLines = [
-        `Automated official Bakery single-writer train #${nextTrainNumber} targeting \`${overview.branch}\` (\`${liveTip.slice(0, 7)}\`).`,
-        '',
-        '### Verified Riders',
-        ...riders.map((r) => {
-          const apprLabel =
-            r.approvalSource === 'bakery_independent_review'
-              ? `approved via Bakery independent review (\`${r.approvalActor.split('@', 1)[0]}\`)`
-              : `approved by \`@${r.approvalActor}\``
-          const auditLabel = r.repairAuditor
-            ? r.repairAuditSource === 'bakery_independent_review'
-              ? `, repair audited via Bakery independent audit (\`${r.repairAuditor.split('@', 1)[0]}\`)`
-              : `, repair audited by \`@${r.repairAuditor}\``
-            : ''
-          return `- PR #${r.number} (\`${r.head.slice(0, 7)}\`) — ${apprLabel}${auditLabel}`
-        }),
-      ]
-      const opened = await writer.createPull({
-        title,
-        body: bodyLines.join('\n'),
-        head: trainBranch,
-        base: overview.branch,
-      })
-      placeholder.trainPullNumber = opened.number
-      placeholder.trainPullUrl = opened.html_url
-      placeholder.state = 'checking'
-      updateTrainRun(db, placeholder)
-      return { action: 'staged_train', run: placeholder }
-    } catch (error) {
-      // Only CAS-delete remote refs that WE created (`pushedByUs === true`), never pre-existing refs!
-      if (placeholder.pushedByUs && placeholder.trainHead)
-        git.deleteRemoteBranch(trainBranch, placeholder.trainHead)
-      placeholder.state = 'aborted'
-      placeholder.reason = error instanceof Error ? error.message : String(error)
-      updateTrainRun(db, placeholder)
-      return { action: 'aborted_train', run: placeholder, reason: placeholder.reason }
-    }
+    // No active trains: stage the first train (bisect half if pending, otherwise planned train).
+    const stagedResult = await stageOneTrain([])
+    if ('staged' in stagedResult) return stagedResult.staged
+    return { action: 'idle', reason: stagedResult.idleReason }
   })
 }

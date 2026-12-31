@@ -469,6 +469,46 @@ export function landingGit(
     return cur
   }
 
+  function verifyMergeTreeMatches(liveTip: string, trainHead: string): boolean {
+    sha.parse(liveTip)
+    sha.parse(trainHead)
+    try {
+      ensureLocalCommit(liveTip, 'fetch_target')
+      ensureLocalCommit(trainHead, 'fetch_candidate')
+      const mergedTree = sha.parse(git('merge-tree', '--write-tree', liveTip, trainHead).split('\n')[0].trim())
+      const expectedTree = sha.parse(git('rev-parse', `${trainHead}^{tree}`).trim())
+      return mergedTree === expectedTree
+    } catch {
+      return false
+    }
+  }
+
+  // When stacking a speculative train on top of a squash-promoted upstream train whose head does not
+  // descend from `liveTip`, create a single tree-preserving commit anchored on `liveTip` (after proving
+  // exact-tree equivalence via `verifyMergeTreeMatches`) so riders branched off `liveTip` merge cleanly
+  // against `merge-base = liveTip` without silently dropping reverts or file deletions.
+  function anchorSpeculativeBase(liveTip: string, parentHead: string): string {
+    const tipSha = sha.parse(liveTip)
+    const headSha = sha.parse(parentHead)
+    ensureLocalCommit(tipSha, 'fetch_target')
+    ensureLocalCommit(headSha, 'fetch_candidate')
+    if (hasAncestor(tipSha, headSha)) return headSha
+    if (!verifyMergeTreeMatches(tipSha, headSha)) {
+      throw new MergeConflictError('speculative_base_tree_mismatch')
+    }
+    const tree = sha.parse(git('rev-parse', `${headSha}^{tree}`).trim())
+    return sha.parse(
+      git(
+        'commit-tree',
+        tree,
+        '-p',
+        tipSha,
+        '-m',
+        `chore(train): anchor speculative base ${headSha.slice(0, 7)} onto ${tipSha.slice(0, 7)}`,
+      ),
+    )
+  }
+
   function listBranchNumbers(branchPrefix: string): number[] {
     const cleanPrefix = branchPrefix.trim()
     if (!/^[a-zA-Z0-9][a-zA-Z0-9/_-]{0,63}\/$/.test(cleanPrefix) || cleanPrefix.includes('..'))
@@ -564,6 +604,8 @@ export function landingGit(
     listBranchNumbers,
     advance,
     assembleTrain,
+    verifyMergeTreeMatches,
+    anchorSpeculativeBase,
     pushNewBranch,
     deleteRemoteBranch,
     exclusive,

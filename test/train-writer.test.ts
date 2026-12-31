@@ -4725,3 +4725,726 @@ test('conditional skipped required main checks pass ONLY when parent push workfl
     ])
   }
 })
+
+test('50 PR/h official train pipelining: real git exact-tree promotion, disjoint approval carry-over, O(log N) bisect isolation, separated rolling60m telemetry, and deterministic load proof', async (t) => {
+  const { execFileSync } = await import('node:child_process')
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { landingGit } = await import('../landing.ts')
+  const { reservations } = await import('../queue.ts')
+  const { activeTrainRuns, listLandedTrainRiders, stepTrain } = await import('../trainWriter.ts')
+  const { isDisjointLandedTrainChain, recordPullVerdict, readEffectiveTrainAuthority } = await import(
+    '../pullAuthority.ts'
+  )
+  const { recordEvent, summarizeTelemetry } = await import('../telemetry.ts')
+  const { evaluate50PrsPerHourEnvelope, simulateOfficialTrainThroughput } = await import('../trainSim.ts')
+
+  const repo = 'acme/widget'
+  const root = `/repos/${repo}`
+  const tmp = mkdtempSync(join(tmpdir(), 'bakery-train-50ph-'))
+  t.after(() => rmSync(tmp, { recursive: true, force: true }))
+
+  const bare = join(tmp, 'remote.git')
+  const work = join(tmp, 'work')
+  const mirror = join(tmp, 'mirror.git')
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  }
+  const runGit = (cwd: string, args: string[]) =>
+    execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim()
+
+  runGit(tmp, ['init', '--bare', '--initial-branch=main', bare])
+  runGit(tmp, ['init', '--bare', mirror])
+  runGit(tmp, ['clone', bare, work])
+  writeFileSync(join(work, 'README.md'), 'init\n')
+  runGit(work, ['add', 'README.md'])
+  runGit(work, ['commit', '-m', 'chore: init'])
+  runGit(work, ['push', '-u', 'origin', 'main'])
+  const m0 = runGit(work, ['rev-parse', 'HEAD'])
+
+  function makePrCommit(branch: string, file: string, content: string, baseRef = 'main'): string {
+    runGit(work, ['checkout', '-B', branch, baseRef])
+    writeFileSync(join(work, file), content)
+    runGit(work, ['add', file])
+    runGit(work, ['commit', '-m', `feat: ${branch}`])
+    const sha = runGit(work, ['rev-parse', 'HEAD'])
+    runGit(work, ['push', 'origin', `${sha}:refs/heads/${branch}`])
+    return sha
+  }
+
+  const h101 = makePrCommit('pr-101', 'a.ts', 'export const a = 1\n')
+  const h102 = makePrCommit('pr-102', 'b.ts', 'export const b = 2\n')
+  const h103 = makePrCommit('pr-103', 'c.ts', 'export const c = 3\n')
+  const h104 = makePrCommit('pr-104', 'd.ts', 'export const d = 4\n')
+  const h105Overlap = makePrCommit('pr-105', 'a.ts', 'export const a = 105\n')
+
+  const fleetConfig = {
+    repo,
+    remote: bare,
+    target: 'main',
+    directory: mirror,
+    gates: ['review'],
+    workers: {
+      'air-macbook-1': ['review'],
+      'win-sgkang-1': ['review'],
+    },
+  } as never
+  const realGit = landingGit(fleetConfig)
+
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const slots = [
+    { slot: 'macmini-1@u0', device: 'macmini', roles: ['build'], revoked: false },
+    { slot: 'air-macbook-1@u1', device: 'air-macbook', roles: ['review'], revoked: false },
+    { slot: 'win-sgkang-1@u2', device: 'win-sgkang', roles: ['review'], revoked: false },
+  ]
+  const testJobs = reservations(db, repo)
+  const recordImplementerProvenance = (issueNum: number, file: string) => {
+    const row = {
+      number: issueNum,
+      title: `feat: issue ${issueNum}`,
+      url: `https://github.com/${repo}/issues/${issueNum}`,
+      revision: `rev-${issueNum}`,
+      group: 'Todo',
+      workflow: 'ready',
+      stage: 'Todo',
+      labels: ['bakery:ready'],
+      assign: null,
+      owners: [],
+      children: 0,
+      scope: { paths: [file], devices: [], dependsOn: [] },
+    }
+    const c = testJobs.claim(
+      [row as never],
+      issueNum,
+      'macmini-1@u0',
+      `77777777-7777-4777-8777-777777770${issueNum}`,
+      `rev-${issueNum}`,
+      row.scope,
+    )
+    testJobs.finish(issueNum, c.fence, true)
+  }
+  const policy = {
+    repo,
+    trainPolicy: true,
+    trainExecution: true,
+    trainApprovalMode: 'independent_subagent' as const,
+    trainReviewerSlots: ['air-macbook-1', 'win-sgkang-1'],
+    trainMergeMethod: 'squash' as const,
+    trainMaxSize: 2,
+    trainPipelineDepth: 2,
+    trainContinuousLanding: true,
+    trainBisectOnFailure: true,
+    requiredPrChecks: ['CI gate'],
+  }
+
+  let currentMainSha = m0
+  let currentMainState: 'passed' | 'pending' | 'failed' = 'passed'
+  const committedAt = new Date(Date.now() - 120_000).toISOString()
+  const makePull = (num: number, head: string, file: string, baseSha: string) => ({
+    number: num,
+    title: `feat: pr ${num}`,
+    url: `https://github.com/${repo}/pull/${num}`,
+    author: 'alice',
+    draft: false,
+    head,
+    headAt: committedAt,
+    headPushedAt: committedAt,
+    base: baseSha,
+    target: 'main',
+    source: `pr-${num}`,
+    labels: [] as string[],
+    files: [file],
+    issues: [num],
+    review: 'REVIEW_REQUIRED',
+    mergeable: 'MERGEABLE',
+    train: { fast: 'passed', scope: 'fast', previousFailure: false },
+  })
+
+  const livePullsMap = new Map<number, ReturnType<typeof makePull>>([
+    [101, makePull(101, h101, 'a.ts', m0)],
+    [102, makePull(102, h102, 'b.ts', m0)],
+    [103, makePull(103, h103, 'c.ts', m0)],
+    [104, makePull(104, h104, 'd.ts', m0)],
+    [105, makePull(105, h105Overlap, 'a.ts', m0)],
+  ])
+
+  for (const pr of livePullsMap.values()) {
+    recordImplementerProvenance(pr.number, pr.files[0])
+    recordPullVerdict({
+      db,
+      repo,
+      authenticatedSlot: slots[1],
+      allSlots: slots,
+      policy,
+      main: { branch: 'main', sha: m0, state: 'passed' },
+      pr: pr as never,
+      args: {
+        requestId: `55555555-5555-4555-8555-555555550${pr.number}`,
+        number: pr.number,
+        kind: 'approve',
+        verdict: 'pass',
+        head: pr.head,
+        base: m0,
+        target: 'main',
+        summary: `Verified exact PR #${pr.number} diff and unit tests cleanly with zero regressions.`,
+        verifiedFiles: pr.files,
+        checksObserved: ['CI gate'],
+        stopped: true,
+      },
+    })
+  }
+
+  let nextPrNum = 500
+  const openTrainPrs = new Map<
+    number,
+    {
+      number: number
+      title: string
+      head: string
+      branch: string
+      base: string
+      state: 'open' | 'closed'
+      merged: boolean
+      merge_commit_sha?: string
+      mergeable: boolean
+    }
+  >()
+  const headCheckState = new Map<string, 'pending' | 'passed' | 'failed'>()
+
+  const fakeGet = async (path: string) => {
+    const mPr = path.match(/\/pulls\/(\d+)$/)
+    if (mPr) {
+      const n = Number(mPr[1])
+      const tp = openTrainPrs.get(n)
+      if (!tp) return null
+      return {
+        number: tp.number,
+        title: tp.title,
+        state: tp.state,
+        merged: tp.merged,
+        merge_commit_sha: tp.merge_commit_sha ?? '',
+        mergeable: tp.mergeable,
+        head: { sha: tp.head, ref: tp.branch },
+        base: { ref: tp.base },
+      }
+    }
+    if (path.includes('/timeline')) return []
+    return {}
+  }
+
+  const fakeWriter = {
+    async gitEnv() {
+      return {}
+    },
+    async createPull({ title, head, base }: { title: string; body: string; head: string; base: string }) {
+      const number = ++nextPrNum
+      const headSha = runGit(bare, ['rev-parse', `refs/heads/${head}`])
+      openTrainPrs.set(number, {
+        number,
+        title,
+        head: headSha,
+        branch: head,
+        base,
+        state: 'open',
+        merged: false,
+        mergeable: true,
+      })
+      headCheckState.set(headSha, 'pending')
+      return { number, html_url: `https://github.com/${repo}/pull/${number}` }
+    },
+    async closePull(number: number) {
+      const tp = openTrainPrs.get(number)
+      if (tp) tp.state = 'closed'
+    },
+    async mergePull(number: number, sha: string, mergeMethod: 'merge' | 'squash' | 'rebase', commitTitle?: string) {
+      const tp = openTrainPrs.get(number)
+      if (!tp || tp.state !== 'open' || tp.head !== sha) return { merged: false, sha: '' }
+      // Real git squash merge onto bare remote `main`!
+      runGit(work, ['fetch', 'origin', 'main', tp.branch])
+      runGit(work, ['checkout', '-B', 'main', 'origin/main'])
+      if (mergeMethod === 'squash') {
+        runGit(work, ['merge', '--squash', sha])
+        runGit(work, ['commit', '-m', commitTitle || tp.title])
+      } else {
+        runGit(work, ['merge', '--no-ff', sha, '-m', tp.title])
+      }
+      const mergeSha = runGit(work, ['rev-parse', 'HEAD'])
+      runGit(work, ['push', 'origin', 'main'])
+      tp.state = 'closed'
+      tp.merged = true
+      tp.merge_commit_sha = mergeSha
+      currentMainSha = mergeSha
+      currentMainState = 'pending'
+      // Simulate GitHub updating open PRs' live `baseRef.target.oid` to new `main`.
+      for (const p of livePullsMap.values()) p.base = mergeSha
+      return { merged: true, sha: mergeSha }
+    },
+  }
+
+  const runTrainStep = () =>
+    stepTrain(db, repo, {
+      get: fakeGet,
+      root,
+      policy,
+      git: realGit,
+      writer: fakeWriter,
+      readOverview: async () => ({
+        branch: 'main',
+        main: { sha: currentMainSha, state: currentMainState, problems: [] },
+        truncated: false,
+        pulls: [...livePullsMap.values()] as never,
+      }),
+      readHeadChecks: async (headSha) => {
+        const st = headCheckState.get(headSha) ?? 'pending'
+        if (st === 'passed') {
+          return { sha: headSha, state: 'passed', count: 1, passed: ['CI gate'], problems: [] }
+        }
+        if (st === 'failed') {
+          return {
+            sha: headSha,
+            state: 'failed',
+            count: 1,
+            passed: [],
+            problems: [{ kind: 'check', name: 'CI gate', result: 'failure', url: '', id: 1 }],
+          }
+        }
+        return {
+          sha: headSha,
+          state: 'pending',
+          count: 1,
+          passed: [],
+          problems: [{ kind: 'check', name: 'CI gate', result: 'pending', url: '', id: 1 }],
+        }
+      },
+      readAuthority: (pulls) => readEffectiveTrainAuthority(db, fakeGet, root, repo, pulls, policy, slots),
+    })
+
+  // Tick 1: stages Train 1 (#101, #102) on M0.
+  const t1 = await runTrainStep()
+  assert.equal(t1.action, 'staged_train')
+  assert.deepEqual(
+    t1.run.riders.map((r) => r.number),
+    [101, 102],
+  )
+  assert.deepEqual(t1.run.touchedFiles, ['a.ts', 'b.ts'])
+  assert.equal(Boolean(t1.run.speculative), false)
+
+  // Tick 2: while Train 1 CI is pending, stages speculative Train 2 (#103, #104) stacked on Train 1,
+  // automatically excluding overlapping #105 (touches `a.ts`).
+  const t2 = await runTrainStep()
+  assert.equal(t2.action, 'staged_train')
+  assert.equal(t2.run.speculative, true)
+  assert.equal(t2.run.parentTrainId, t1.run.id)
+  assert.deepEqual(
+    t2.run.riders.map((r) => r.number),
+    [103, 104],
+  )
+  assert.equal(activeTrainRuns(db, repo).length, 2)
+
+  // Both Train 1 and speculative Train 2 finish CI in parallel!
+  headCheckState.set(t1.run.trainHead, 'passed')
+  headCheckState.set(t2.run.trainHead, 'passed')
+
+  // Tick 3: Train 1 squash-merges onto M0 -> M1 (`currentMainState = 'pending'`).
+  const t3 = await runTrainStep()
+  assert.equal(t3.action, 'landed_train')
+  const m1 = t3.mergeSha
+  assert.notEqual(m1, m0)
+  // Real git exact-tree check proves `tree(merge(M1, T2)) === tree(T2)`!
+  assert.equal(realGit.verifyMergeTreeMatches(m1, t2.run.trainHead), true)
+  // Disjoint files (`c.ts`, `d.ts`) carry across M0 -> M1, while overlapping `a.ts` (#105) does NOT!
+  assert.equal(isDisjointLandedTrainChain(db, repo, m0, m1, ['c.ts']), true)
+  assert.equal(isDisjointLandedTrainChain(db, repo, m0, m1, ['a.ts']), false)
+
+  // Tick 4: EVEN WHILE main CI on M1 is still `pending`, Train 2 promotes via real exact-tree check
+  // + carried independent_subagent approvals and lands IMMEDIATELY onto M1 -> M2 with ZERO re-CI!
+  const t4 = await runTrainStep()
+  assert.equal(t4.action, 'landed_train')
+  assert.deepEqual(
+    t4.run.riders.map((r) => r.number),
+    [103, 104],
+  )
+  const m2 = t4.mergeSha
+  assert.notEqual(m2, m1)
+  assert.equal(listLandedTrainRiders(db, repo).length, 4)
+
+  // Verify external commit breaks disjoint chain (fail-closed!) and rejection survives base advance.
+  const externalCommit = 'f'.repeat(40)
+  assert.equal(isDisjointLandedTrainChain(db, repo, m0, externalCommit, ['c.ts']), false)
+
+  // 2. Verify O(log N) binary bisection on a 4-PR failing train + downstream speculative abort:
+  //    PR #203 is faulty; #201, #202, #204 (and speculative #205) are clean.
+  currentMainState = 'passed'
+  const h201 = makePrCommit('pr-201', 'f1.ts', 'export const f1 = 1\n', 'origin/main')
+  const h202 = makePrCommit('pr-202', 'f2.ts', 'export const f2 = 2\n', 'origin/main')
+  const h203Bad = makePrCommit('pr-203', 'f3.ts', 'export const f3 = "BAD"\n', 'origin/main')
+  const h204 = makePrCommit('pr-204', 'f4.ts', 'export const f4 = 4\n', 'origin/main')
+  const h205 = makePrCommit('pr-205', 'f5.ts', 'export const f5 = 5\n', 'origin/main')
+
+  livePullsMap.clear()
+  for (const [num, head, file] of [
+    [201, h201, 'f1.ts'],
+    [202, h202, 'f2.ts'],
+    [203, h203Bad, 'f3.ts'],
+    [204, h204, 'f4.ts'],
+    [205, h205, 'f5.ts'],
+  ] as const) {
+    const pr = makePull(num, head, file, currentMainSha)
+    livePullsMap.set(num, pr)
+    recordImplementerProvenance(num, file)
+    recordPullVerdict({
+      db,
+      repo,
+      authenticatedSlot: slots[2],
+      allSlots: slots,
+      policy,
+      main: { branch: 'main', sha: currentMainSha, state: 'passed' },
+      pr: pr as never,
+      args: {
+        requestId: `66666666-6666-4666-8666-666666660${num}`,
+        number: num,
+        kind: 'approve',
+        verdict: 'pass',
+        head,
+        base: currentMainSha,
+        target: 'main',
+        summary: `Verified exact PR #${num} diff and unit tests cleanly with zero regressions.`,
+        verifiedFiles: [file],
+        checksObserved: ['CI gate'],
+        stopped: true,
+      },
+    })
+  }
+  policy.trainMaxSize = 4
+  policy.trainPipelineDepth = 2
+
+  // Stage front 4-rider train [#201, #202, #203, #204], then speculative [#205] behind it.
+  const bStage1 = await runTrainStep()
+  assert.equal(bStage1.action, 'staged_train')
+  assert.deepEqual(
+    bStage1.run.riders.map((r) => r.number),
+    [201, 202, 203, 204],
+  )
+  const bStage2 = await runTrainStep()
+  assert.equal(bStage2.action, 'staged_train')
+  assert.equal(bStage2.run.speculative, true)
+  assert.deepEqual(
+    bStage2.run.riders.map((r) => r.number),
+    [205],
+  )
+
+  // Front train fails because #203 is faulty -> speculative #205 is aborted and front bisects!
+  headCheckState.set(bStage1.run.trainHead, 'failed')
+  const bFail = await runTrainStep()
+  assert.equal(bFail.action, 'failed_train')
+  assert.equal(bFail.bisected, true)
+  assert.equal(activeTrainRuns(db, repo).length, 0)
+
+  // Drive bisection loop to completion and record every staged rider set to verify strict O(log N) isolation:
+  // 1) After [201, 202] lands (advancing main), the pending right bisect half [203, 204] MUST survive
+  //    across the disjoint main advance and run strictly by itself — NEVER dragging waiting #205 into it!
+  // 2) No speculative train (#205) may stack behind an active bisect half.
+  const stagedBisectBatches: number[][] = []
+  const landedBisectNumbers = new Set<number>()
+  for (let iter = 0; iter < 30; iter++) {
+    for (const active of activeTrainRuns(db, repo)) {
+      const hasBad = active.riders.some((r) => r.number === 203)
+      headCheckState.set(active.trainHead, hasBad ? 'failed' : 'passed')
+    }
+    const res = await runTrainStep()
+    if (res.action === 'staged_train') {
+      stagedBisectBatches.push(res.run.riders.map((r) => r.number))
+    } else if (res.action === 'landed_train') {
+      for (const r of res.run.riders) landedBisectNumbers.add(r.number)
+    } else if (res.action === 'idle') {
+      break
+    }
+  }
+  assert.deepEqual(stagedBisectBatches[0], [201, 202], 'first bisect half must be [201, 202]')
+  assert.deepEqual(
+    stagedBisectBatches[1],
+    [203, 204],
+    'second bisect half [203, 204] must survive clean left-half landing without dragging waiting #205 in',
+  )
+  assert.equal(
+    stagedBisectBatches.some((b) => b.includes(203) && b.includes(205)),
+    false,
+    'waiting clean PR #205 must never be pulled into faulty #203 bisect half',
+  )
+  assert.deepEqual([...landedBisectNumbers].sort((a, b) => a - b), [201, 202, 204, 205])
+  assert.equal(landedBisectNumbers.has(203), false, 'faulty PR #203 MUST NEVER land')
+
+  // 2b. Blocker 1 regression: stacking speculative Train 3 on squash-promoted Train 2 when PR #303 (branched
+  //     off M1) REVERTS a file edited by Train 1 MUST preserve #303's revert (never silently drop via stale M0 base!).
+  currentMainState = 'passed'
+  runGit(work, ['checkout', '-B', 'main', 'origin/main'])
+  writeFileSync(join(work, 'shared.ts'), 'v0\n')
+  runGit(work, ['add', 'shared.ts'])
+  runGit(work, ['commit', '-m', 'chore: add shared v0'])
+  runGit(work, ['push', 'origin', 'main'])
+  const mBase300 = runGit(work, ['rev-parse', 'HEAD'])
+  currentMainSha = mBase300
+
+  const h301 = makePrCommit('pr-301', 'shared.ts', 'v1\n', 'origin/main')
+  const h302 = makePrCommit('pr-302', 'other.ts', 'other-v1\n', 'origin/main')
+  livePullsMap.clear()
+  policy.trainMaxSize = 1
+  policy.trainPipelineDepth = 3
+  for (const [num, head, file] of [
+    [301, h301, 'shared.ts'],
+    [302, h302, 'other.ts'],
+  ] as const) {
+    const pr = makePull(num, head, file, mBase300)
+    livePullsMap.set(num, pr)
+    recordImplementerProvenance(num, file)
+    recordPullVerdict({
+      db,
+      repo,
+      authenticatedSlot: slots[1],
+      allSlots: slots,
+      policy,
+      main: { branch: 'main', sha: mBase300, state: 'passed' },
+      pr: pr as never,
+      args: {
+        requestId: `88888888-8888-4888-8888-888888880${num}`,
+        number: num,
+        kind: 'approve',
+        verdict: 'pass',
+        head,
+        base: mBase300,
+        target: 'main',
+        summary: `Verified exact PR #${num} diff and unit tests cleanly with zero regressions.`,
+        verifiedFiles: [file],
+        checksObserved: ['CI gate'],
+        stopped: true,
+      },
+    })
+  }
+  const s301 = await runTrainStep()
+  assert.equal(s301.action, 'staged_train')
+  const s302 = await runTrainStep()
+  assert.equal(s302.action, 'staged_train')
+  assert.equal(s302.run.speculative, true)
+  // Train 1 passes and squash-merges -> M1 (shared.ts = "v1\n"); Train 2 stays pending!
+  headCheckState.set(s301.run.trainHead, 'passed')
+  const land301 = await runTrainStep()
+  assert.equal(land301.action, 'landed_train')
+  const mAfter301 = land301.mergeSha
+  assert.equal(runGit(bare, ['show', `${mAfter301}:shared.ts`]), 'v1')
+
+  // Now new PR #303 branches off M1 (mAfter301) and REVERTS shared.ts back to "v0\n"!
+  runGit(work, ['fetch', 'origin', 'main'])
+  const h303Revert = makePrCommit('pr-303', 'shared.ts', 'v0\n', mAfter301)
+  const pr303 = makePull(303, h303Revert, 'shared.ts', mAfter301)
+  livePullsMap.set(303, pr303)
+  recordImplementerProvenance(303, 'shared.ts')
+  recordPullVerdict({
+    db,
+    repo,
+    authenticatedSlot: slots[2],
+    allSlots: slots,
+    policy,
+    main: { branch: 'main', sha: mAfter301, state: 'pending' },
+    pr: pr303 as never,
+    args: {
+      requestId: '88888888-8888-4888-8888-888888880303',
+      number: 303,
+      kind: 'approve',
+      verdict: 'pass',
+      head: h303Revert,
+      base: mAfter301,
+      target: 'main',
+      summary: 'Verified exact PR #303 revert of shared.ts back to v0 with unit tests passing.',
+      verifiedFiles: ['shared.ts'],
+      checksObserved: ['CI gate'],
+      stopped: true,
+    },
+  })
+  // Next tick promotes Train 2 onto M1 (still waiting CI) and stages speculative Train 3 (#303)
+  // anchored on M1 via anchorSpeculativeBase(M1, T2)!
+  const s303 = await runTrainStep()
+  assert.equal(s303.action, 'staged_train')
+  assert.deepEqual(
+    s303.run.riders.map((r) => r.number),
+    [303],
+  )
+  assert.equal(runGit(bare, ['show', `${s303.run.trainHead}:shared.ts`]), 'v0', 'Train 3 must preserve #303 revert')
+
+  // Train 2 and Train 3 both pass CI and squash-merge in sequence -> M3 MUST have shared.ts === "v0"!
+  headCheckState.set(s302.run.trainHead, 'passed')
+  headCheckState.set(s303.run.trainHead, 'passed')
+  const land302 = await runTrainStep()
+  assert.equal(land302.action, 'landed_train')
+  const land303 = await runTrainStep()
+  assert.equal(land303.action, 'landed_train')
+  assert.equal(
+    runGit(bare, ['show', `${land303.mergeSha}:shared.ts`]),
+    'v0',
+    'Landed main after Train 3 MUST preserve #303 revert of Train 1 file (zero silent data loss)',
+  )
+  assert.equal(
+    runGit(bare, ['show', `${land303.mergeSha}:other.ts`]),
+    'other-v1',
+    'Landed main after Train 3 MUST also preserve Train 2 file',
+  )
+
+  // 2c. Blocker 2 regression: a failing downstream speculative train while upstream is still pending MUST
+  //     NOT cause an infinite PR-spam / CI-burn loop; clean siblings behind it re-stage cleanly instead!
+  currentMainState = 'passed'
+  const mBase400 = currentMainSha
+  const h401 = makePrCommit('pr-401', 'p401.ts', '1\n', 'origin/main')
+  const h402FailDown = makePrCommit('pr-402', 'p402.ts', '2\n', 'origin/main')
+  const h403Clean = makePrCommit('pr-403', 'p403.ts', '3\n', 'origin/main')
+  livePullsMap.clear()
+  policy.trainMaxSize = 1
+  policy.trainPipelineDepth = 3
+  for (const [num, head, file] of [
+    [401, h401, 'p401.ts'],
+    [402, h402FailDown, 'p402.ts'],
+    [403, h403Clean, 'p403.ts'],
+  ] as const) {
+    const pr = makePull(num, head, file, mBase400)
+    livePullsMap.set(num, pr)
+    recordImplementerProvenance(num, file)
+    recordPullVerdict({
+      db,
+      repo,
+      authenticatedSlot: slots[1],
+      allSlots: slots,
+      policy,
+      main: { branch: 'main', sha: mBase400, state: 'passed' },
+      pr: pr as never,
+      args: {
+        requestId: `99999999-9999-4999-8999-999999990${num}`,
+        number: num,
+        kind: 'approve',
+        verdict: 'pass',
+        head,
+        base: mBase400,
+        target: 'main',
+        summary: `Verified exact PR #${num} diff and unit tests cleanly with zero regressions.`,
+        verifiedFiles: [file],
+        checksObserved: ['CI gate'],
+        stopped: true,
+      },
+    })
+  }
+  const st401 = await runTrainStep()
+  assert.equal(st401.action, 'staged_train')
+  const st402 = await runTrainStep()
+  assert.equal(st402.action, 'staged_train')
+  const st403 = await runTrainStep()
+  assert.equal(st403.action, 'staged_train')
+  // Downstream #402 fails while front #401 is still pending!
+  headCheckState.set(st402.run.trainHead, 'failed')
+  // Next tick aborts #402 (deferred while #401 frontHead is pending) and #403, and re-stages ONLY clean #403!
+  const afterDownFail = await runTrainStep()
+  assert.equal(afterDownFail.action, 'staged_train')
+  assert.deepEqual(
+    afterDownFail.run.riders.map((r) => r.number),
+    [403],
+    'clean sibling #403 must bypass failing downstream #402 while front #401 is pending',
+  )
+  // Another tick while #401 is STILL pending MUST return waiting_train_ci (NEVER re-stage #402)!
+  const noSpamTick = await runTrainStep()
+  assert.equal(noSpamTick.action, 'waiting_train_ci')
+  assert.deepEqual(
+    activeTrainRuns(db, repo).flatMap((r) => r.riders.map((x) => x.number)),
+    [401, 403],
+    'failing downstream #402 must remain deferred while #401 is pending (zero PR-spam loop)',
+  )
+
+  // 3. Strictly separated rolling 60m telemetry (NEVER conflate direct landings with real PRs!).
+  const telDb = new DatabaseSync(':memory:')
+  t.after(() => telDb.close())
+  recordEvent(telDb, repo, 'batch_landed', { size: 5, batchId: 'b1', head: '1'.repeat(40) })
+  recordEvent(telDb, repo, 'github_pr_merged', { number: 901 })
+  recordEvent(telDb, repo, 'train_landed', {
+    trainId: 1,
+    trainNumber: 261,
+    trainPullNumber: 902,
+    riderCount: 4,
+    stageToLandMs: 120_000,
+    approveToLandMs: 180_000,
+  })
+  recordEvent(telDb, repo, 'train_failed', { trainId: 2, riderCount: 4, bisected: true })
+  recordEvent(telDb, repo, 'train_superseded', { trainId: 3, riderCount: 2, reason: 'upstream_train_failed' })
+
+  const metrics = summarizeTelemetry(telDb, repo, { sinceHours: 24 })
+  assert.equal(metrics.rolling60m.githubMergedTrainPulls, 1)
+  assert.equal(metrics.rolling60m.standaloneGithubMergedPulls, 1)
+  assert.equal(metrics.rolling60m.githubMergedPulls, 2)
+  assert.equal(metrics.rolling60m.trainRidersDelivered, 4)
+  assert.equal(metrics.rolling60m.directLandedCandidates, 5)
+  assert.equal(metrics.rolling60m.directLandedBatches, 1)
+  assert.equal(metrics.rolling60m.trainFailed, 1)
+  assert.equal(metrics.rolling60m.trainBisected, 1)
+  assert.equal(metrics.rolling60m.trainSuperseded, 1)
+  assert.equal(metrics.rolling60m.target50PrsPerHour.metric, 'githubMergedPulls')
+  assert.equal(metrics.rolling60m.target50PrsPerHour.observedGithubMergedPullsPerHour, 2)
+  assert.equal(metrics.rolling60m.target50PrsPerHour.gapGithubMergedPulls, 48)
+  assert.equal(metrics.rolling60m.target50PrsPerHour.meetsTarget, false)
+  assert.equal(metrics.rolling60m.target50PrsPerHour.observedTrainRidersPerHour, 4)
+  assert.equal(metrics.rolling60m.target50PrsPerHour.directLandedCandidatesExcluded, 5)
+  assert.equal(metrics.rolling60m.target50PrsPerHour.directExcludedFromPrTarget, true)
+  assert.equal(metrics.rolling60m.target50PrsPerHour.ridersExcludedFromGithubMergeTarget, true)
+
+  // 4. Deterministic 50 actual GitHub merged PRs/hour simulation proof + exact constraint quantification.
+  const envA = evaluate50PrsPerHourEnvelope(20261231)
+  const envB = evaluate50PrsPerHourEnvelope(20261231)
+  assert.deepEqual(envA, envB, 'simulation must be 100% deterministic for a fixed seed')
+  assert.equal(envA.achievable50GithubMergedPrsPerHour, true)
+  assert.equal(envA.achievable50TrainRidersPerHour, true)
+  for (const s of envA.scenarios) {
+    assert.equal(s.totals.faultyPrsMerged, 0, `${s.label} must merge 0 faulty PRs`)
+    assert.equal(s.throughputPerHour.directLandedCandidates, 0)
+    assert.equal(s.throughputPerHour.directExcludedFromPrTarget, true)
+    assert.equal(s.throughputPerHour.ridersExcludedFromGithubMergeTarget, true)
+    assert.equal(
+      s.meets50GithubMergedPrsPerHour,
+      s.throughputPerHour.githubMergedPulls >= 50 && s.totals.faultyPrsMerged === 0,
+      `${s.label} meets50GithubMergedPrsPerHour must judge strictly by githubMergedPulls`,
+    )
+  }
+  assert.equal(envA.scenarios[0].meets50GithubMergedPrsPerHour, false, 'serial baseline cannot sustain 50 GitHub merges/h')
+  assert.equal(envA.scenarios[1].meets50GithubMergedPrsPerHour, false, 'serial main CI concurrency queue blocks 50 GitHub merges/h')
+  // Scenario 3: bundled train (B=6, D=4) delivers >=50 riders/h but MUST report meets50GithubMergedPrsPerHour=false!
+  assert.equal(envA.scenarios[2].meets50TrainRidersPerHour, true, 'B=6 D=4 delivers >=50 riders/h')
+  assert.equal(envA.scenarios[2].meets50GithubMergedPrsPerHour, false, 'bundled B=6 D=4 produces <50 actual GitHub mergedAt PRs/h')
+  assert.ok(envA.scenarios[2].githubMergedGapTo50 > 0)
+  // Scenario 4: B=1 D=4 at 6m CI is depth-capped below 50 GitHub merges/h.
+  assert.equal(envA.scenarios[3].meets50GithubMergedPrsPerHour, false, 'B=1 D=4 at 6m CI is below 50 GitHub merges/h')
+  // Scenario 5: strict-base re-CI collapses B=1 D=8 well below 50 GitHub merges/h.
+  assert.equal(envA.scenarios[4].meets50GithubMergedPrsPerHour, false, 'strict-base re-CI blocks 50 GitHub merges/h')
+  // Scenario 6 & 7: single-PR pipelined exact-tree trains sustain >=50 actual GitHub mergedAt PRs/h!
+  assert.equal(envA.scenarios[5].meets50GithubMergedPrsPerHour, true, 'B=1 D=8 6m CI 2% defect sustains >= 50 actual GitHub merges/h')
+  assert.equal(envA.scenarios[6].meets50GithubMergedPrsPerHour, true, 'B=1 D=12 10m CI 1% defect sustains >= 50 actual GitHub merges/h')
+
+  // Verify direct simulator call respects exact separation invariant:
+  // B=6 D=4 delivers >=50 riders/h while strictly reporting meets50GithubMergedPrsPerHour=false.
+  const bundled = simulateOfficialTrainThroughput({
+    seed: 42,
+    durationHours: 3,
+    warmupHours: 1,
+    arrivalsPerHour: 120,
+    maxTrainSize: 6,
+    pipelineDepth: 4,
+    continuousLanding: true,
+    bisectOnFailure: true,
+    trainCiMeanSec: 360,
+    mainCiMeanSec: 360,
+    mainCiMode: 'per_sha_parallel',
+    strictBaseRequiresReCi: false,
+    defectRate: 0.02,
+  })
+  assert.equal(bundled.totals.faultyPrsMerged, 0)
+  assert.equal(bundled.meets50TrainRidersPerHour, true)
+  assert.equal(bundled.meets50GithubMergedPrsPerHour, false)
+  assert.ok(bundled.throughputPerHour.githubMergedPulls < 50)
+})

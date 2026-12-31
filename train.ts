@@ -598,6 +598,12 @@ export function planTrains(
     excludePullLabels?: readonly string[]
     repairAudits?: RepairAudit[]
     landedRiderHeads?: ReadonlySet<string>
+    quarantinedRiderHeads?: ReadonlySet<string>
+    excludeNumbers?: ReadonlySet<number>
+    excludeFiles?: ReadonlySet<string>
+    excludeAlone?: boolean
+    maxTrainSize?: number
+    allowOwnPendingTip?: boolean
     trainApprovalMode?: TrainApprovalMode
   },
 ) {
@@ -606,6 +612,12 @@ export function planTrains(
   const verifiedApprovals: { number: number; head: string; actor: string; at: number; source: AuthoritySource }[] = []
   const verifiedRepairAudits: { number: number; head: string; actor: string; at: number; source: AuthoritySource }[] = []
   const mainFailing = base.state === 'failed' || base.state === 'cancelled'
+  const baseGreenForNormal =
+    base.state === 'passed' || (base.state === 'pending' && options?.allowOwnPendingTip === true)
+  const maxTrainSize =
+    typeof options?.maxTrainSize === 'number' && Number.isSafeInteger(options.maxTrainSize)
+      ? Math.max(1, Math.min(16, options.maxTrainSize))
+      : 8
   const independentSubagentMode = options?.trainApprovalMode === 'independent_subagent'
   const pending = pulls.map(p => {
     const parents = p.target === base.branch ? [] : pulls.filter(q => q.source === p.target)
@@ -656,6 +668,17 @@ export function planTrains(
     })
     const alreadyLanded = Boolean(
       p.head && options?.landedRiderHeads?.has(`${p.number}:${p.head.toLowerCase()}`),
+    )
+    const quarantinedSingleton = Boolean(
+      p.head && options?.quarantinedRiderHeads?.has(`${p.number}:${p.head.toLowerCase()}`),
+    )
+    const inActiveTrain = Boolean(options?.excludeNumbers?.has(p.number))
+    const overlapsUpstreamTrain = Boolean(
+      options?.excludeFiles?.size &&
+        p.files?.some((f) => options.excludeFiles!.has(f.trim().toLowerCase())),
+    )
+    const aloneExcludedForSpeculative = Boolean(
+      options?.excludeAlone && (isRepair || p.labels.includes('queue: alone')),
     )
     const checksPassed = p.train?.fast === 'passed' && !p.train.previousFailure
     const fullCiPassed = checksPassed && p.train?.scope === 'full'
@@ -711,7 +734,11 @@ export function planTrains(
       })
     }
     const reason = excluded ? 'parked'
+      : inActiveTrain ? 'in_active_train'
       : alreadyLanded ? 'already_landed_via_train'
+      : quarantinedSingleton ? 'prior_singleton_train_failure'
+      : overlapsUpstreamTrain ? 'overlaps_upstream_train'
+      : aloneExcludedForSpeculative ? 'alone_waits_for_front'
       : p.draft ? 'draft'
       : p.train?.previousFailure ? 'verify_full_ci_after_train_failure'
       : dualControlConflict ? 'repair_auditor_must_be_distinct_from_approver'
@@ -722,7 +749,7 @@ export function planTrains(
       : !p.files?.length || !p.head || !p.base ? 'missing_evidence'
       : p.target === base.branch ? (p.base !== base.sha ? 'base_changed' : '')
       : parents.length !== 1 || parents[0].head !== p.base ? 'verify_parent' : ''
-    const blocked = reason || (base.state === 'passed'
+    const blocked = reason || (baseGreenForNormal
       ? (isRepair ? 'reconcile_repair' : '')
       : mainFailing && auditedRepair
         ? (fullCiPassed ? '' : 'repair_full_ci_required')
@@ -745,7 +772,7 @@ export function planTrains(
     for (const item of pending) {
       const {p, parent, device, alone} = item
       const reason = parent && !selected.has(parent) ? 'parent_first'
-        : riders.length >= 8 ? 'capacity'
+        : riders.length >= maxTrainSize ? 'capacity'
         : riders.length && (alone || riders[0].alone) ? 'alone'
         : p.files.some(f => files.has(f)) ? 'same_file'
         : device !== 'none' && riders.some(r => r.device !== 'none' &&

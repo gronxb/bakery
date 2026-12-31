@@ -797,6 +797,64 @@ export function recordPullVerdict(input: {
 // Re-verify stored Bakery independent reviewer & repair-auditor verdicts against LIVE GitHub PR state,
 // active non-revoked slot registry, current policy allowlists, and full implementer provenance.
 // Any PR head/base/target change, slot revocation, policy change, or later push automatically invalidates old verdicts.
+// Verify whether `toBase` was reached strictly from `fromBase` through an unbroken chain of
+// Bakery-landed official trains whose recorded touchedFiles are completely disjoint from `prFiles`.
+// Strictly fail-closed: any external commit, missing file list, or overlapping file returns false.
+export function isDisjointLandedTrainChain(
+  db: DatabaseSync,
+  repo: string,
+  fromBase: string,
+  toBase: string,
+  prFiles: readonly string[] | undefined,
+): boolean {
+  const start = fromBase.trim().toLowerCase()
+  const target = toBase.trim().toLowerCase()
+  if (!start || !target || start === target) return false
+  if (!prFiles?.length) return false
+  const hasTable = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='train_runs'").get(),
+  )
+  if (!hasTable) return false
+  const rows = db
+    .prepare("SELECT payload FROM train_runs WHERE repo=? AND state='landed' ORDER BY id DESC LIMIT 64")
+    .all(repo.toLowerCase()) as { payload: string }[]
+  const byMergeSha = new Map<string, { baseSha: string; touchedFiles: string[] }>()
+  for (const row of rows) {
+    try {
+      const run = JSON.parse(String(row.payload)) as {
+        baseSha?: string
+        mergeSha?: string
+        touchedFiles?: string[]
+        repair?: boolean
+      }
+      if (run.repair) continue
+      if (!run.baseSha || !run.mergeSha || !Array.isArray(run.touchedFiles) || !run.touchedFiles.length) continue
+      byMergeSha.set(run.mergeSha.toLowerCase(), {
+        baseSha: run.baseSha.toLowerCase(),
+        touchedFiles: run.touchedFiles.map((f) => f.trim().toLowerCase()).filter(Boolean),
+      })
+    } catch {
+      // Ignore malformed row.
+    }
+  }
+  const prFileSet = new Set(prFiles.map((f) => f.trim().toLowerCase()).filter(Boolean))
+  if (!prFileSet.size) return false
+  let cur = target
+  const visited = new Set<string>()
+  for (let depth = 0; depth < 32; depth++) {
+    if (cur === start) return true
+    if (visited.has(cur)) return false
+    visited.add(cur)
+    const link = byMergeSha.get(cur)
+    if (!link) return false
+    for (const f of link.touchedFiles) {
+      if (prFileSet.has(f)) return false
+    }
+    cur = link.baseSha
+  }
+  return false
+}
+
 export function evaluateBakeryPullAuthority(
   db: DatabaseSync | null,
   repository: string,
@@ -825,12 +883,20 @@ export function evaluateBakeryPullAuthority(
     const isRepairPr = isRepairPrLabels(pr.labels)
 
     for (const row of rows) {
-      // Exact head + base + target binding (any change invalidates immediately).
-      if (
-        row.head.toLowerCase() !== pr.head.toLowerCase() ||
-        row.base.toLowerCase() !== pr.base.toLowerCase() ||
-        row.target !== pr.target
-      ) {
+      // Exact head + target binding (any change invalidates immediately).
+      // Base requires exact match for repair_audit; ordinary `approve` (and matching `reject`) may carry
+      // across an unbroken chain of Bakery-landed disjoint official trains with zero file overlap.
+      if (row.head.toLowerCase() !== pr.head.toLowerCase() || row.target !== pr.target) {
+        continue
+      }
+      const exactBase = row.base.toLowerCase() === pr.base.toLowerCase()
+      const carriedAcrossDisjointTrain =
+        !exactBase &&
+        row.kind === 'approve' &&
+        !isRepairPr &&
+        isDisjointLandedTrainChain(db, repo, row.base, pr.base, pr.files)
+      // Always preserve authentic `reject` (`withdraw`) events on the exact (head, target) even after base moves.
+      if (!exactBase && !carriedAcrossDisjointTrain && row.verdict !== 'reject') {
         continue
       }
       // Reject any verdict recorded at or before the current head commit/push timestamp.
