@@ -2645,7 +2645,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         }
         const ownPendingTip =
           Boolean(config.continuousLanding) &&
-          queue.batches().some((b) => b.state === 'landed' && b.head === tip)
+          queue.batches().some((b) => b.state === 'landed' && !b.repair && b.head === tip)
         return {
           batchFilter: (b: { repair?: boolean }, unclaimed: readonly string[]) =>
             !b.repair && (ownPendingTip || unclaimed.length > 1),
@@ -4565,6 +4565,7 @@ export async function detectFailedPredecessorLanding(input: {
   candidatesList: readonly {
     id: string
     state: string
+    repair?: boolean
     landedSha?: string
     landedAt?: number
     claim: { number: number }
@@ -4594,18 +4595,37 @@ export async function detectFailedPredecessorLanding(input: {
   type PredEntry = {
     sha: string
     landedAt: number
+    repair: boolean
     candidateIds: string[]
     issues: Set<number>
   }
   const bySha = new Map<string, PredEntry>()
-  const addEntry = (shaRaw: string, landedAt: number, candidateId?: string, issueNum?: number) => {
+  let tipIsLandedRepair = false
+  let tipIsOwnNormalLanding = false
+  const addEntry = (
+    shaRaw: string,
+    landedAt: number,
+    isRepair: boolean,
+    isOwnLanding: boolean,
+    candidateId?: string,
+    issueNum?: number,
+  ) => {
     const shaLc = shaRaw.trim().toLowerCase()
-    if (!/^[a-f0-9]{40}$/.test(shaLc) || shaLc === tipLc || landedAt < cutoff) return
+    if (!/^[a-f0-9]{40}$/.test(shaLc)) return
+    if (shaLc === tipLc) {
+      if (isOwnLanding) {
+        if (isRepair) tipIsLandedRepair = true
+        else tipIsOwnNormalLanding = true
+      }
+      return
+    }
+    if (landedAt < cutoff) return
     let cur = bySha.get(shaLc)
     if (!cur) {
-      cur = { sha: shaLc, landedAt, candidateIds: [], issues: new Set() }
+      cur = { sha: shaLc, landedAt, repair: isRepair, candidateIds: [], issues: new Set() }
       bySha.set(shaLc, cur)
     }
+    if (isRepair) cur.repair = true
     if (landedAt > cur.landedAt) cur.landedAt = landedAt
     if (candidateId && !cur.candidateIds.includes(candidateId)) cur.candidateIds.push(candidateId)
     if (typeof issueNum === 'number' && issueNum > 0) cur.issues.add(issueNum)
@@ -4613,7 +4633,46 @@ export async function detectFailedPredecessorLanding(input: {
 
   for (const c of input.candidatesList) {
     if ((c.state === 'landed' || c.state === 'complete') && c.landedSha) {
-      addEntry(c.landedSha, c.landedAt ?? now, c.id, c.claim.number)
+      addEntry(c.landedSha, c.landedAt ?? now, Boolean(c.repair), true, c.id, c.claim.number)
+    }
+  }
+  const repoLc = input.repo.toLowerCase()
+  const hasCandidateBatchesTable = Boolean(
+    input.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_batches'").get(),
+  )
+  if (hasCandidateBatchesTable) {
+    const batchRows = input.db
+      .prepare('SELECT payload FROM candidate_batches WHERE lower(repo)=? ORDER BY rowid DESC LIMIT 32')
+      .all(repoLc) as { payload: string }[]
+    for (const r of batchRows) {
+      try {
+        const b = JSON.parse(String(r.payload)) as {
+          state?: string
+          head?: string
+          parent?: string
+          repair?: boolean
+          landedAt?: number
+          issues?: number[]
+          candidateIds?: string[]
+        }
+        if (b.state !== 'landed' || !b.head) continue
+        const landedAt = typeof b.landedAt === 'number' && Number.isFinite(b.landedAt) ? b.landedAt : now
+        const issues = Array.isArray(b.issues) ? b.issues : []
+        const cids = Array.isArray(b.candidateIds) ? b.candidateIds : []
+        if (!issues.length && !cids.length) {
+          addEntry(b.head, landedAt, Boolean(b.repair), true)
+        } else {
+          for (const issue of issues) addEntry(b.head, landedAt, Boolean(b.repair), true, undefined, issue)
+          for (const cid of cids) addEntry(b.head, landedAt, Boolean(b.repair), true, cid)
+        }
+        // Record each landed batch's immediate git parent as a predecessor checkpoint so a green external/PR
+        // repair sitting between an older failed SHA and a newer normal batch terminates the walk cleanly.
+        if (b.parent && (landedAt >= cutoff || b.head.trim().toLowerCase() === tipLc)) {
+          addEntry(b.parent, Math.max(cutoff, landedAt - 1), false, false)
+        }
+      } catch {
+        // Ignore malformed legacy row.
+      }
     }
   }
   const hasTrainRunsTable = Boolean(
@@ -4621,15 +4680,26 @@ export async function detectFailedPredecessorLanding(input: {
   )
   if (hasTrainRunsTable) {
     const rows = input.db
-      .prepare("SELECT payload, updated_at FROM train_runs WHERE repo=? AND state='landed' AND updated_at >= ? ORDER BY updated_at DESC LIMIT 16")
-      .all(input.repo.toLowerCase(), cutoff) as { payload: string; updated_at: number }[]
+      .prepare("SELECT payload, updated_at FROM train_runs WHERE lower(repo)=? AND state='landed' ORDER BY updated_at DESC LIMIT 16")
+      .all(repoLc) as { payload: string; updated_at: number }[]
     for (const r of rows) {
       try {
-        const run = JSON.parse(String(r.payload)) as { mergeSha?: string; riders?: { number: number }[] }
+        const run = JSON.parse(String(r.payload)) as {
+          mergeSha?: string
+          baseSha?: string
+          repair?: boolean
+          riders?: { number: number }[]
+        }
         if (run.mergeSha) {
+          const landedAt = Number(r.updated_at) || now
           const riders = Array.isArray(run.riders) ? run.riders : []
-          if (!riders.length) addEntry(run.mergeSha, Number(r.updated_at))
-          for (const rider of riders) addEntry(run.mergeSha, Number(r.updated_at), undefined, rider.number)
+          if (!riders.length) addEntry(run.mergeSha, landedAt, Boolean(run.repair), true)
+          for (const rider of riders) {
+            addEntry(run.mergeSha, landedAt, Boolean(run.repair), true, undefined, rider.number)
+          }
+          if (run.baseSha && (landedAt >= cutoff || run.mergeSha.trim().toLowerCase() === tipLc)) {
+            addEntry(run.baseSha, Math.max(cutoff, landedAt - 1), false, false)
+          }
         }
       } catch {
         // Ignore malformed legacy row.
@@ -4637,8 +4707,12 @@ export async function detectFailedPredecessorLanding(input: {
     }
   }
 
+  // Only walk predecessor SHAs when `tip` is an own normal landing (never for an already-landed repair SHA
+  // or an external/PR-merged commit). External/PR tips and landed repair tips already hold normal continuous
+  // landing via `!ownPendingLanding` until `tip`'s own main CI passes or fails directly.
+  if (tipIsLandedRepair || !tipIsOwnNormalLanding) return null
+
   const ordered = [...bySha.values()]
-    .sort((a, b) => b.landedAt - a.landedAt)
     .filter((entry) => {
       if (!input.gitHasAncestor) return true
       try {
@@ -4646,6 +4720,19 @@ export async function detectFailedPredecessorLanding(input: {
       } catch {
         return false
       }
+    })
+    .sort((a, b) => {
+      if (input.gitHasAncestor) {
+        try {
+          const aAfterB = input.gitHasAncestor(b.sha, a.sha)
+          const bAfterA = input.gitHasAncestor(a.sha, b.sha)
+          if (aAfterB && !bAfterA) return -1
+          if (bAfterA && !aAfterB) return 1
+        } catch {
+          // Fall back to timestamp order.
+        }
+      }
+      return b.landedAt - a.landedAt
     })
     .slice(0, maxPreds)
 
@@ -4674,6 +4761,11 @@ export async function detectFailedPredecessorLanding(input: {
     }
     if (checked.state === 'passed') {
       // Any failure older than a verified green SHA has already been repaired!
+      break
+    }
+    if (entry.repair && checked.state === 'pending') {
+      // An in-flight landed repair SHA between tip and older failures already addresses older failures;
+      // if this repair itself fails, it will be caught directly on the next check.
       break
     }
     if (checked.state === 'failed' || checked.state === 'cancelled') {

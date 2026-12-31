@@ -5996,6 +5996,7 @@ test('declarative consumer requiredTests enforcement, immediate predecessor-SHA 
         candidatesList: [
           { id: 'cand-1662', state: 'landed', landedSha: predSha, landedAt: Date.now() - 300_000, claim: { number: 1662 } },
           { id: 'cand-1677', state: 'landed', landedSha: greenRepairSha, landedAt: Date.now() - 60_000, claim: { number: 1677 } },
+          { id: 'cand-1678', state: 'landed', landedSha: afterGreenTipSha, landedAt: Date.now() - 10_000, claim: { number: 1678 } },
         ],
         gitHasAncestor: () => true,
         checkSha: async (s) => {
@@ -6107,4 +6108,192 @@ test('declarative consumer requiredTests enforcement, immediate predecessor-SHA 
   const wakesAfter2 = readWakeEvents(wakeDb, repo, { afterId: 0 }).events.filter((e) => e.kind === 'main_failed').length
   assert.equal(wakesAfter1, 1)
   assert.equal(wakesAfter2, 1, 'repeated identical predecessorFailure must not emit duplicate wake loop events')
+
+  // 4f. An already-landed repair SHA in `pending` state MUST NOT re-trigger predecessor_sha_failed from the
+  //     prior broken chain, AND normal continuousLanding MUST wait for the repair SHA's own main CI to pass!
+  const pendingRepairSha = '9'.repeat(40)
+  const landedRepairPending = await detectFailedPredecessorLanding({
+    db,
+    repo,
+    tipSha: pendingRepairSha,
+    candidatesList: [
+      { id: 'cand-1662', state: 'landed', landedSha: predSha, landedAt: Date.now() - 300_000, claim: { number: 1662 } },
+      { id: 'cand-1669', state: 'landed', landedSha: tipSha, landedAt: Date.now() - 180_000, claim: { number: 1669 } },
+      {
+        id: 'cand-1677',
+        state: 'landed',
+        repair: true,
+        landedSha: pendingRepairSha,
+        landedAt: Date.now() - 10_000,
+        claim: { number: 1677 },
+      },
+    ],
+    gitHasAncestor: () => true,
+    checkSha: async (s) =>
+      s === predSha || s === tipSha
+        ? { sha: s, state: 'failed', problems: [{ name: 'Linux 3/8', result: 'failure' }] }
+        : { sha: s, state: 'pending', problems: [] },
+  })
+  assert.equal(
+    landedRepairPending,
+    null,
+    'already-landed pending repair SHA must not re-block on prior failed chain or trigger duplicate repairs',
+  )
+  // Verify normal continuousLanding holds cleanly on target_ci (pending) when tip is a landed repair batch!
+  const repHoldDb = new DatabaseSync(':memory:')
+  t.after(() => repHoldDb.close())
+  const repHoldJobs = reservations(repHoldDb, repo)
+  const repHoldQueue = makeCandidates(repHoldDb, repo, { gates: ['review'] })
+  const cLandedRep = repHoldJobs.claim(
+    [repairTicket as never],
+    1677,
+    'macmini-2@u3',
+    '88888888-8888-4888-8888-888888881677',
+    'rev-1677',
+    repairTicket.scope,
+    undefined,
+    { repairBase: tipSha, delivery: 'direct' },
+  )
+  const landedRepId = repHoldQueue.submit(cLandedRep, pendingRepairSha, tipSha, {
+    core: true,
+    repair: true,
+    repairBase: tipSha,
+  })
+  const landedRepBatch = repHoldQueue.stageBatch({
+    candidateIds: [landedRepId],
+    parent: tipSha,
+    head: pendingRepairSha,
+    commits: { [landedRepId]: pendingRepairSha },
+    core: true,
+    repair: true,
+    repairBase: tipSha,
+  })
+  const revRepTake = repHoldQueue.take('air-macbook-1@u2', '88888888-8888-4888-8888-888888881678', ['review'])
+  assert.ok(revRepTake)
+  repHoldQueue.report('air-macbook-1@u2', revRepTake.fence, landedRepBatch.head, 'pass', 1, 'ok')
+  repHoldQueue.beginBatch(landedRepBatch.id, tipSha)
+  repHoldQueue.landBatch(landedRepBatch.id, pendingRepairSha)
+  assert.equal(repHoldQueue.status().lastLandedHead, undefined, 'landed repair batch must not set ownPendingLanding head')
+
+  const cAfterRep = repHoldJobs.claim(
+    [normalTicket as never],
+    1680,
+    'macmini-1@u1',
+    '88888888-8888-4888-8888-888888881680',
+    'rev-1680',
+    normalTicket.scope,
+  )
+  const afterRepId = repHoldQueue.submit(cAfterRep, '5'.repeat(40), pendingRepairSha)
+  const afterRepBatch = repHoldQueue.stageBatch({
+    candidateIds: [afterRepId],
+    parent: pendingRepairSha,
+    head: '5'.repeat(40),
+    commits: { [afterRepId]: '5'.repeat(40) },
+    core: false,
+  })
+  const revAfterTake = repHoldQueue.take('air-macbook-1@u2', '88888888-8888-4888-8888-888888881681', ['review'])
+  assert.ok(revAfterTake)
+  repHoldQueue.report('air-macbook-1@u2', revAfterTake.fence, afterRepBatch.head, 'pass', 1, 'ok')
+  let afterRepAdvanced = 0
+  const afterRepRes = await runIntegrate(
+    repHoldQueue,
+    {
+      ...mockIntGit,
+      tip: () => pendingRepairSha,
+      tipAsync: async () => pendingRepairSha,
+      advance: () => {
+        afterRepAdvanced++
+      },
+    } as never,
+    async () => {},
+    {
+      continuousLanding: true,
+      targetChecks: async () => ({ sha: pendingRepairSha, state: 'pending' }),
+      predecessorFailureCheck: async () => landedRepairPending,
+    },
+  )
+  assert.equal(afterRepAdvanced, 0, 'normal batch must wait for pending landed repair SHA main CI to pass')
+  assert.equal(afterRepRes.next, 'wait')
+  assert.equal((afterRepRes as { reason?: string }).reason, 'target_ci')
+
+  // 4g. External / PR-merged repair SHA in `pending` state (NOT in local candidates or train_runs) MUST NOT
+  //     re-trigger predecessor_sha_failed from the older broken chain!
+  const externalPrRepairSha = 'a'.repeat(40)
+  let extCheckCalls = 0
+  const externalPendingRepair = await detectFailedPredecessorLanding({
+    db,
+    repo,
+    tipSha: externalPrRepairSha,
+    candidatesList: [
+      { id: 'cand-1662', state: 'landed', landedSha: predSha, landedAt: Date.now() - 300_000, claim: { number: 1662 } },
+      { id: 'cand-1669', state: 'landed', landedSha: tipSha, landedAt: Date.now() - 180_000, claim: { number: 1669 } },
+    ],
+    gitHasAncestor: () => true,
+    checkSha: async (s) => {
+      extCheckCalls++
+      return { sha: s, state: 'failed', problems: [{ name: 'Linux 3/8', result: 'failure' }] }
+    },
+  })
+  assert.equal(
+    externalPendingRepair,
+    null,
+    'pending external/PR-merged repair SHA must not re-block on prior failed chain',
+  )
+  assert.equal(extCheckCalls, 0, 'external/PR tip must short-circuit without checking stale historical SHAs')
+
+  // 4h. Normal batch N1 landed on top of a GREEN external/PR-merged repair R1 MUST check R1 (batch.parent)
+  //     first, stop on green R1, and NEVER skip over R1 to falsely re-blame older failed predSha!
+  const normalAfterExtRepairSha = 'b'.repeat(40)
+  const batchCheckDb = new DatabaseSync(':memory:')
+  t.after(() => batchCheckDb.close())
+  batchCheckDb.exec('CREATE TABLE candidate_batches(repo TEXT, id TEXT, payload TEXT, PRIMARY KEY(repo,id))')
+  batchCheckDb
+    .prepare('INSERT INTO candidate_batches(repo, id, payload) VALUES(?, ?, ?)')
+    .run(
+      repo,
+      'batch-n1',
+      JSON.stringify({
+        id: 'batch-n1',
+        state: 'landed',
+        head: normalAfterExtRepairSha,
+        parent: externalPrRepairSha,
+        repair: false,
+        landedAt: Date.now() - 10_000,
+        issues: [1682],
+        candidateIds: ['cand-1682'],
+      }),
+    )
+  const checkedOrder: string[] = []
+  const normalAfterGreenExternal = await detectFailedPredecessorLanding({
+    db: batchCheckDb,
+    repo,
+    tipSha: normalAfterExtRepairSha,
+    candidatesList: [
+      { id: 'cand-1662', state: 'landed', landedSha: predSha, landedAt: Date.now() - 300_000, claim: { number: 1662 } },
+      {
+        id: 'cand-1682',
+        state: 'landed',
+        landedSha: normalAfterExtRepairSha,
+        landedAt: Date.now() - 10_000,
+        claim: { number: 1682 },
+      },
+    ],
+    gitHasAncestor: (anc, desc) => {
+      const order = [predSha, externalPrRepairSha, normalAfterExtRepairSha]
+      const ai = order.indexOf(anc)
+      const di = order.indexOf(desc)
+      return ai !== -1 && di !== -1 && ai <= di
+    },
+    checkSha: async (s) => {
+      checkedOrder.push(s)
+      if (s === externalPrRepairSha) return { sha: s, state: 'passed', problems: [] }
+      return { sha: s, state: 'failed', problems: [{ name: 'Linux 3/8', result: 'failure' }] }
+    },
+  })
+  assert.equal(
+    normalAfterGreenExternal,
+    null,
+    'normal batch landed after a green external/PR repair must terminate on green parent R1',
+  )
+  assert.deepEqual(checkedOrder, [externalPrRepairSha], 'must check immediate parent R1 first and stop immediately')
 })

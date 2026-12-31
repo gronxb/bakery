@@ -880,7 +880,7 @@ async function cycle(
       batch.parent === tip &&
       result.sha === tip &&
       result.state === 'pending' &&
-      queue.batches().some((b) => b.state === 'landed' && b.head === tip)
+      queue.batches().some((b) => b.state === 'landed' && !b.repair && b.head === tip)
     ) {
       return checkPendingAdvance()
     }

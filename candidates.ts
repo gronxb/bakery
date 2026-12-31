@@ -822,7 +822,9 @@ export function candidates(
     const landedBatches = allBatches
       .filter((b) => b.state === 'landed')
       .sort((a, b) => (a.landedAt ?? 0) - (b.landedAt ?? 0))
-    const lastLandedHead = landedBatches.length ? landedBatches[landedBatches.length - 1].head : undefined
+    const latestLanded = landedBatches.length ? landedBatches[landedBatches.length - 1] : undefined
+    // Never treat a landed repair batch as eligible for normal continuous landing until its own main CI passes.
+    const lastLandedHead = latestLanded && !latestLanded.repair ? latestLanded.head : undefined
     const activeCandidates = list().filter((c) => c.state !== 'withdrawn' && c.state !== 'complete')
     const staleChecks = records
       .filter((r) => {
