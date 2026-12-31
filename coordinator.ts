@@ -2409,6 +2409,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             ? ('continue' as const)
             : trainResult.action === 'staged_train' ||
                 trainResult.action === 'waiting_train_ci' ||
+                trainResult.action === 'waiting_rider_propagation' ||
                 trainResult.action === 'held_train_concurrency'
               ? ('wait' as const)
               : ('idle' as const)
@@ -2714,6 +2715,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
                 ? ('continue' as const)
                 : trainResult.action === 'staged_train' ||
                     trainResult.action === 'waiting_train_ci' ||
+                    trainResult.action === 'waiting_rider_propagation' ||
                     trainResult.action === 'held_train_concurrency'
                   ? ('wait' as const)
                   : directResult.next

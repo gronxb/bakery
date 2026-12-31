@@ -329,6 +329,9 @@ export type TrainRun = {
   parentHead?: string
   speculative?: boolean
   failedWhileFrontHead?: string
+  transientRiderWaitSince?: number
+  transientRiderWaitReason?: string
+  transientRiderWaitBaseSha?: string
   touchedFiles?: string[]
   bisectGroupId?: number
   bisectedInto?: number[]
@@ -672,6 +675,75 @@ export type TrainChecksResult = {
   problems: { kind: string; name: string; result: string; url: string; id: number }[]
 }
 
+// Bounded grace window for verifiable transient GitHub propagation delays right after a train merge
+// (e.g. PR `mergeable: "UNKNOWN"` async recomputation or GraphQL base/main read-replica lag).
+// Never relaxes merge guards: confirmed conflicts/head/draft/approval/CI failures abort immediately,
+// mergePull never executes while waiting, and exceeding the window aborts fail-closed across restarts.
+export const RIDER_TRANSIENT_PROPAGATION_GRACE_MS = 90_000
+
+type RiderStatusCheck =
+  | { status: 'ok' }
+  | { status: 'definitive'; reason: string }
+  | { status: 'transient'; subreason: 'mergeable_unknown' | 'base_propagation_lag'; riderNumber: number }
+
+function classifyTrainRiderStatus(input: {
+  rider: TrainRiderRecord
+  livePr: PullSummary | undefined
+  expectedBase: string
+  checkBase: boolean
+  allowedLagBases?: readonly string[]
+  isRepair: boolean
+  policy: RepoPolicy
+  authority: TrainAuthorityResult
+}): RiderStatusCheck {
+  const { rider, livePr, expectedBase, checkBase, allowedLagBases, isRepair, policy, authority } = input
+  if (!livePr) return { status: 'definitive', reason: `rider_invalidated:#${rider.number}:pr_missing_or_closed` }
+  if (livePr.head !== rider.head)
+    return { status: 'definitive', reason: `rider_invalidated:#${rider.number}:head_changed` }
+  if (rider.target && livePr.target !== rider.target)
+    return { status: 'definitive', reason: `rider_invalidated:#${rider.number}:target_changed` }
+  if (livePr.draft) return { status: 'definitive', reason: `rider_invalidated:#${rider.number}:draft` }
+  if (isExcludedPull(livePr.labels, policy))
+    return { status: 'definitive', reason: `rider_invalidated:#${rider.number}:excluded_label` }
+  if (livePr.review === 'CHANGES_REQUESTED')
+    return { status: 'definitive', reason: `rider_invalidated:#${rider.number}:changes_requested` }
+  if (authority.truncatedPulls.includes(rider.number))
+    return { status: 'definitive', reason: `rider_invalidated:#${rider.number}:authority_truncated` }
+  if (livePr.mergeable === 'CONFLICTING')
+    return { status: 'definitive', reason: `rider_invalidated:#${rider.number}:mergeable_conflicting` }
+  if (livePr.mergeable && livePr.mergeable !== 'MERGEABLE' && livePr.mergeable !== 'UNKNOWN')
+    return { status: 'definitive', reason: `rider_invalidated:#${rider.number}:mergeable_invalid` }
+  const liveBaseLower = livePr.base.toLowerCase()
+  const baseMatchesExpected = liveBaseLower === expectedBase.toLowerCase()
+  const baseLag =
+    checkBase &&
+    !baseMatchesExpected &&
+    Boolean(allowedLagBases?.some((b) => b.toLowerCase() === liveBaseLower))
+  if (checkBase && !baseMatchesExpected && !baseLag)
+    return { status: 'definitive', reason: `rider_invalidated:#${rider.number}:base_mismatch` }
+
+  const approved = approval(livePr, authority.approvals)
+  if (!approved) return { status: 'definitive', reason: `approval_withdrawn_or_stale:#${rider.number}` }
+  if (isRepair) {
+    const audited = repairAudit(livePr, authority.repairAudits)
+    if (!audited) return { status: 'definitive', reason: `repair_audit_invalidated:#${rider.number}` }
+    if (
+      (approved.source === 'bakery_independent_review' || audited.source === 'bakery_independent_review') &&
+      sameDualControlHostOrDevice(approved, audited)
+    ) {
+      return { status: 'definitive', reason: `repair_dual_control_invalidated:#${rider.number}` }
+    }
+    if (livePr.train?.fast !== 'passed' || livePr.train?.scope !== 'full') {
+      return { status: 'definitive', reason: `repair_full_ci_invalidated:#${rider.number}` }
+    }
+  }
+
+  if (baseLag) return { status: 'transient', subreason: 'base_propagation_lag', riderNumber: rider.number }
+  if (!livePr.mergeable || livePr.mergeable === 'UNKNOWN')
+    return { status: 'transient', subreason: 'mergeable_unknown', riderNumber: rider.number }
+  return { status: 'ok' }
+}
+
 export type StepTrainDeps = {
   get: (path: string) => Promise<any>
   root: string
@@ -690,6 +762,8 @@ export type StepTrainDeps = {
   predecessorFailureCheck?: (tip: string) => Promise<PredecessorShaFailure | null>
   suppressNewNormalTrainStaging?: boolean
   maxNewNormalTrains?: number
+  riderPropagationGraceMs?: number
+  now?: () => number
 }
 
 export type StepTrainResult =
@@ -698,6 +772,15 @@ export type StepTrainResult =
   | { action: 'yielded_to_direct_queue'; reason: string }
   | { action: 'staged_train'; run: TrainRun; pipelineActive?: number }
   | { action: 'waiting_train_ci'; run: TrainRun; pendingChecks: string[]; missingRequiredChecks: string[]; pipelineActive?: number }
+  | {
+      action: 'waiting_rider_propagation'
+      run: TrainRun
+      reason: string
+      riders: number[]
+      waitedMs: number
+      graceMs: number
+      pipelineActive?: number
+    }
   | { action: 'held_train_concurrency'; run: TrainRun; reason: string; pipelineActive?: number }
   | { action: 'landed_train'; run: TrainRun; mergeSha: string }
   | { action: 'failed_train'; run: TrainRun; failingChecks: string[]; bisected?: boolean }
@@ -1417,7 +1500,13 @@ export async function stepTrain(
       }
     }
 
-    async function pruneUnhealthyDownstream(frontHead: string): Promise<void> {
+    const riderGraceMs = Math.max(
+      0,
+      Math.min(300_000, deps.riderPropagationGraceMs ?? RIDER_TRANSIENT_PROPAGATION_GRACE_MS),
+    )
+    const nowFn = deps.now ?? Date.now
+
+    async function pruneUnhealthyDownstream(frontHead: string, currentLiveTip: string): Promise<void> {
       if (!downstream.length) return
       const snapshots = await Promise.all(
         downstream.map(async (d) => {
@@ -1457,22 +1546,60 @@ export async function stepTrain(
             return
           }
         }
+        let dTransient: { subreason: 'mergeable_unknown' | 'base_propagation_lag'; riderNumber: number } | null = null
         for (const rider of d.riders) {
           const livePr = overview.pulls.find((p) => p.number === rider.number)
-          if (
-            !livePr ||
-            livePr.head !== rider.head ||
-            (rider.target && livePr.target !== rider.target) ||
-            livePr.draft ||
-            isExcludedPull(livePr.labels, policy) ||
-            livePr.mergeable !== 'MERGEABLE' ||
-            livePr.review === 'CHANGES_REQUESTED' ||
-            authority.truncatedPulls.includes(rider.number) ||
-            !approval(livePr, authority.approvals)
-          ) {
-            await abortDownstreamRuns(downstream.slice(i), `downstream_rider_invalidated:#${rider.number}`)
+          const status = classifyTrainRiderStatus({
+            rider,
+            livePr,
+            expectedBase: rider.base,
+            checkBase: false,
+            allowedLagBases: [],
+            isRepair: d.repair,
+            policy,
+            authority,
+          })
+          if (status.status === 'definitive') {
+            await abortDownstreamRuns(downstream.slice(i), `downstream_${status.reason}`)
             return
           }
+          if (status.status === 'transient' && !dTransient) {
+            dTransient = { subreason: status.subreason, riderNumber: status.riderNumber }
+          }
+        }
+        if (dTransient) {
+          const checkNow = nowFn()
+          const sameWaitTip =
+            d.transientRiderWaitSince !== undefined &&
+            d.transientRiderWaitBaseSha?.toLowerCase() === currentLiveTip.toLowerCase()
+          const waitSince = sameWaitTip ? d.transientRiderWaitSince! : checkNow
+          const waitedMs = Math.max(0, checkNow - waitSince)
+          if (waitedMs >= riderGraceMs) {
+            await abortDownstreamRuns(
+              downstream.slice(i),
+              `downstream_rider_invalidated:#${dTransient.riderNumber}:${dTransient.subreason}_timeout`,
+            )
+            return
+          }
+          if (
+            d.transientRiderWaitSince !== waitSince ||
+            d.transientRiderWaitReason !== dTransient.subreason ||
+            d.transientRiderWaitBaseSha !== currentLiveTip
+          ) {
+            d.transientRiderWaitSince = waitSince
+            d.transientRiderWaitReason = dTransient.subreason
+            d.transientRiderWaitBaseSha = currentLiveTip
+            updateTrainRun(db, d)
+          }
+        } else if (
+          d.transientRiderWaitSince !== undefined ||
+          d.transientRiderWaitReason !== undefined ||
+          d.transientRiderWaitBaseSha !== undefined
+        ) {
+          delete d.transientRiderWaitSince
+          delete d.transientRiderWaitReason
+          delete d.transientRiderWaitBaseSha
+          updateTrainRun(db, d)
         }
         if (!snap.checksErr && snap.checks) {
           const dFailing = snap.checks.problems.filter(
@@ -1537,8 +1664,17 @@ export async function stepTrain(
         }
         return abortAndCleanup(active, 'train_pull_closed_externally')
       }
+      if (
+        String(liveTrainPr.head?.sha ?? '') !== active.trainHead ||
+        String(liveTrainPr.head?.ref ?? '') !== active.trainBranch ||
+        String(liveTrainPr.base?.ref ?? '') !== active.targetBranch
+      ) {
+        return abortAndCleanup(active, 'train_ref_moved_externally')
+      }
       const liveTip = git.tip()
       let promotedFromSpeculative = false
+      let promotedParentBaseSha: string | undefined
+      let overviewMainPropagationLag = false
       if (active.parentTrainId != null) {
         // Speculative front train whose parent should have just landed: prove exact-tree equivalence
         // (`tree(merge(liveTip, active.trainHead)) === tree(active.trainHead)`) before promoting!
@@ -1546,16 +1682,22 @@ export async function stepTrain(
         if (!parent || parent.state !== 'landed' || !parent.mergeSha) {
           return abortAndCleanup(active, 'speculative_parent_not_landed')
         }
-        if (
-          liveTip.toLowerCase() !== parent.mergeSha.toLowerCase() ||
-          overview.main.sha.toLowerCase() !== parent.mergeSha.toLowerCase()
-        ) {
+        if (liveTip.toLowerCase() !== parent.mergeSha.toLowerCase()) {
           return abortAndCleanup(active, 'base_moved')
+        }
+        if (overview.main.sha.toLowerCase() !== parent.mergeSha.toLowerCase()) {
+          if (overview.main.sha.toLowerCase() === parent.baseSha.toLowerCase()) {
+            // Verifiable GraphQL read-replica lag showing exact pre-merge parent.baseSha while git tip is parent.mergeSha.
+            overviewMainPropagationLag = true
+          } else {
+            return abortAndCleanup(active, 'base_moved')
+          }
         }
         if (!git.verifyMergeTreeMatches || !git.verifyMergeTreeMatches(liveTip, active.trainHead)) {
           return abortAndCleanup(active, 'speculative_tree_mismatch')
         }
         promotedFromSpeculative = true
+        promotedParentBaseSha = parent.baseSha
       } else if (liveTip !== active.baseSha || overview.main.sha !== active.baseSha) {
         return abortAndCleanup(active, 'base_moved')
       }
@@ -1565,49 +1707,92 @@ export async function stepTrain(
       if (active.repair && overview.main.state !== 'failed' && overview.main.state !== 'cancelled') {
         return abortAndCleanup(active, 'main_no_longer_failing')
       }
-      if (!active.repair && overview.main.state !== 'passed' && !allowOwnPendingTip) {
+      if (
+        !active.repair &&
+        overview.main.state !== 'passed' &&
+        !allowOwnPendingTip &&
+        !(overviewMainPropagationLag && overview.main.state !== 'failed' && overview.main.state !== 'cancelled')
+      ) {
         return abortAndCleanup(active, 'main_not_green')
       }
       // Verify every rider still exists, is unchanged, non-draft, non-excluded, untargeted/unmoved, mergeable,
       // holds fresh independent authority, and (for repair trains) proves full CI on exact head.
+      // Scan ALL riders for definitive hazards BEFORE returning a bounded transient propagation wait.
+      const transientRiders: { subreason: 'mergeable_unknown' | 'base_propagation_lag'; riderNumber: number }[] = []
       for (const rider of active.riders) {
         const expectedBase =
           promotedFromSpeculative && (!rider.target || rider.target === overview.branch)
             ? liveTip
             : rider.base
         const livePr = overview.pulls.find((p) => p.number === rider.number)
+        const allowedLagBases =
+          promotedFromSpeculative && (!rider.target || rider.target === overview.branch)
+            ? [rider.base, ...(promotedParentBaseSha ? [promotedParentBaseSha] : [])]
+            : []
+        const riderStatus = classifyTrainRiderStatus({
+          rider,
+          livePr,
+          expectedBase,
+          checkBase: true,
+          allowedLagBases,
+          isRepair: active.repair,
+          policy,
+          authority,
+        })
+        if (riderStatus.status === 'definitive') {
+          return abortAndCleanup(active, riderStatus.reason)
+        }
+        if (riderStatus.status === 'transient') {
+          transientRiders.push({ subreason: riderStatus.subreason, riderNumber: riderStatus.riderNumber })
+        }
+      }
+      if (overviewMainPropagationLag || transientRiders.length) {
+        const checkNow = nowFn()
+        const sameWaitTip =
+          active.transientRiderWaitSince !== undefined &&
+          active.transientRiderWaitBaseSha?.toLowerCase() === liveTip.toLowerCase()
+        const waitSince = sameWaitTip ? active.transientRiderWaitSince! : checkNow
+        const waitedMs = Math.max(0, checkNow - waitSince)
+        const primaryRider = transientRiders[0]
+        const waitReason = primaryRider
+          ? `${primaryRider.subreason}:#${primaryRider.riderNumber}`
+          : 'main_overview_propagation_lag'
+        if (waitedMs >= riderGraceMs) {
+          const timeoutReason = primaryRider
+            ? `rider_invalidated:#${primaryRider.riderNumber}:${primaryRider.subreason}_timeout`
+            : 'main_overview_propagation_timeout'
+          return abortAndCleanup(active, timeoutReason)
+        }
         if (
-          !livePr ||
-          livePr.head !== rider.head ||
-          livePr.base !== expectedBase ||
-          (rider.target && livePr.target !== rider.target) ||
-          livePr.draft ||
-          isExcludedPull(livePr.labels, policy) ||
-          livePr.mergeable !== 'MERGEABLE' ||
-          livePr.review === 'CHANGES_REQUESTED' ||
-          authority.truncatedPulls.includes(rider.number)
+          active.transientRiderWaitSince !== waitSince ||
+          active.transientRiderWaitReason !== waitReason ||
+          active.transientRiderWaitBaseSha !== liveTip
         ) {
-          return abortAndCleanup(active, `rider_invalidated:#${rider.number}`)
+          active.transientRiderWaitSince = waitSince
+          active.transientRiderWaitReason = waitReason
+          active.transientRiderWaitBaseSha = liveTip
+          updateTrainRun(db, active)
         }
-        const approved = approval(livePr, authority.approvals)
-        if (!approved) {
-          return abortAndCleanup(active, `approval_withdrawn_or_stale:#${rider.number}`)
+        await pruneUnhealthyDownstream(active.trainHead, liveTip)
+        return {
+          action: 'waiting_rider_propagation',
+          run: active,
+          reason: waitReason,
+          riders: transientRiders.map((r) => r.riderNumber),
+          waitedMs,
+          graceMs: riderGraceMs,
+          pipelineActive: activeTrainRuns(db, repo).length,
         }
-        if (active.repair) {
-          const audited = repairAudit(livePr, authority.repairAudits)
-          if (!audited) {
-            return abortAndCleanup(active, `repair_audit_invalidated:#${rider.number}`)
-          }
-          if (
-            (approved.source === 'bakery_independent_review' || audited.source === 'bakery_independent_review') &&
-            sameDualControlHostOrDevice(approved, audited)
-          ) {
-            return abortAndCleanup(active, `repair_dual_control_invalidated:#${rider.number}`)
-          }
-          if (livePr.train?.fast !== 'passed' || livePr.train?.scope !== 'full') {
-            return abortAndCleanup(active, `repair_full_ci_invalidated:#${rider.number}`)
-          }
-        }
+      }
+      if (
+        active.transientRiderWaitSince !== undefined ||
+        active.transientRiderWaitReason !== undefined ||
+        active.transientRiderWaitBaseSha !== undefined
+      ) {
+        delete active.transientRiderWaitSince
+        delete active.transientRiderWaitReason
+        delete active.transientRiderWaitBaseSha
+        if (!promotedFromSpeculative) updateTrainRun(db, active)
       }
       if (promotedFromSpeculative) {
         active.baseSha = liveTip
@@ -1618,13 +1803,6 @@ export async function stepTrain(
           if (!rider.target || rider.target === overview.branch) rider.base = liveTip
         }
         updateTrainRun(db, active)
-      }
-      if (
-        String(liveTrainPr.head?.sha ?? '') !== active.trainHead ||
-        String(liveTrainPr.head?.ref ?? '') !== active.trainBranch ||
-        String(liveTrainPr.base?.ref ?? '') !== active.targetBranch
-      ) {
-        return abortAndCleanup(active, 'train_ref_moved_externally')
       }
 
       const headChecks = await readHeadChecks(active.trainHead)
@@ -1675,7 +1853,7 @@ export async function stepTrain(
         missingRequiredChecks.length > 0 ||
         liveTrainPr.mergeable === null
       ) {
-        await pruneUnhealthyDownstream(active.trainHead)
+        await pruneUnhealthyDownstream(active.trainHead, liveTip)
         const refreshedActive = activeTrainRuns(db, repo)
         if (refreshedActive.length < pipelineDepth && !active.repair) {
           const nextStage = await stageOneTrain(refreshedActive)
@@ -1719,7 +1897,7 @@ export async function stepTrain(
             trainId: active.id,
             trainNumber: active.trainNumber ?? active.id,
           })
-          await pruneUnhealthyDownstream(active.trainHead)
+          await pruneUnhealthyDownstream(active.trainHead, liveTip)
           const refreshedActive = activeTrainRuns(db, repo)
           if (refreshedActive.length < pipelineDepth && !active.repair) {
             const nextStage = await stageOneTrain(refreshedActive)

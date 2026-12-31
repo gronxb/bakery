@@ -10449,3 +10449,536 @@ test('Option A+B (#1696~#1698 3-train burst vs direct #1654): eliminates doomed 
   assert.equal(repairRes.action, 'staged_train', 'repair train MUST NEVER yield to direct queue even when suppressNewNormalTrainStaging=true')
   assert.equal(repairRes.run.repair, true)
 })
+
+test('speculative child train promotion waits bounded grace window on transient GitHub propagation (UNKNOWN mergeable / base lag) without discarding CI, while immediately aborting confirmed hazards and timing out fail-closed across restarts', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { activeTrainRuns, stepTrain } = await import('../trainWriter.ts')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { tmpdir } = await import('node:os')
+
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-train-prop-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'coordination.sqlite')
+
+  const repo = 'acme/widget'
+  const base0 = 'f013075700000000000000000000000000000001'
+  const mergedParentSha = '3663801a00000000000000000000000000000002'
+  const foreignSha = '9999999900000000000000000000000000000099'
+  const rider1609Head = '015f2ef800000000000000000000000000001609'
+  const rider1610Head = '015f2ef800000000000000000000000000001610'
+  const train271Head = '3348390c00000000000000000000000000000271'
+  const train272Head = '4448390c00000000000000000000000000000272'
+  const train271MergeSha = '5558390c00000000000000000000000000000271'
+
+  const policy: RepoPolicy = {
+    branch: 'main',
+    trainPolicy: true,
+    trainExecution: true,
+    trainMergeMethod: 'squash',
+    trainMaxSize: 1,
+    trainPipelineDepth: 3,
+    trainContinuousLanding: true,
+    trainAuthorizedActors: ['reviewer-a'],
+    requiredPrChecks: ['CI gate'],
+  }
+
+  const seedPipeline = (targetDb: InstanceType<typeof DatabaseSync>, opts?: { multiRider?: boolean }) => {
+    activeTrainRuns(targetDb, repo)
+    const now0 = 1_800_000_000_000
+    // Parent train/270 already landed via squash (base0 -> mergedParentSha).
+    targetDb.prepare('INSERT INTO train_runs(repo, state, payload, updated_at) VALUES(?,?,?,?)').run(
+      repo,
+      'landed',
+      JSON.stringify({
+        id: 1,
+        trainNumber: 270,
+        repo,
+        baseSha: base0,
+        targetBranch: 'main',
+        trainBranch: 'train/270',
+        trainHead: '1111111100000000000000000000000000000270',
+        trainPullNumber: 1700,
+        trainPullUrl: `https://github.com/${repo}/pull/1700`,
+        repair: false,
+        riders: [{ number: 1608, head: '1608'.padEnd(40, '0'), base: base0, target: 'main' }],
+        state: 'landed',
+        mergeSha: mergedParentSha,
+        mergeMethod: 'squash',
+        createdAt: now0 - 600_000,
+        updatedAt: now0 - 1_000,
+      }),
+      now0 - 1_000,
+    )
+    const childRiders = opts?.multiRider
+      ? [
+          { number: 1609, head: rider1609Head, base: base0, target: 'main' },
+          { number: 1610, head: rider1610Head, base: base0, target: 'main' },
+        ]
+      : [{ number: 1609, head: rider1609Head, base: base0, target: 'main' }]
+    targetDb.prepare('INSERT INTO train_runs(repo, state, payload, updated_at) VALUES(?,?,?,?)').run(
+      repo,
+      'checking',
+      JSON.stringify({
+        id: 2,
+        trainNumber: 271,
+        repo,
+        baseSha: base0,
+        targetBranch: 'main',
+        trainBranch: 'train/271',
+        trainHead: train271Head,
+        trainPullNumber: 1701,
+        trainPullUrl: `https://github.com/${repo}/pull/1701`,
+        parentTrainId: 1,
+        parentHead: '1111111100000000000000000000000000000270',
+        speculative: true,
+        pushedByUs: true,
+        repair: false,
+        riders: childRiders,
+        state: 'checking',
+        createdAt: now0 - 522_000,
+        updatedAt: now0 - 5_000,
+      }),
+      now0 - 5_000,
+    )
+    if (!opts?.multiRider) {
+      targetDb.prepare('INSERT INTO train_runs(repo, state, payload, updated_at) VALUES(?,?,?,?)').run(
+        repo,
+        'checking',
+        JSON.stringify({
+          id: 3,
+          trainNumber: 272,
+          repo,
+          baseSha: base0,
+          targetBranch: 'main',
+          trainBranch: 'train/272',
+          trainHead: train272Head,
+          trainPullNumber: 1702,
+          trainPullUrl: `https://github.com/${repo}/pull/1702`,
+          parentTrainId: 2,
+          parentHead: train271Head,
+          speculative: true,
+          pushedByUs: true,
+          repair: false,
+          riders: [{ number: 1610, head: rider1610Head, base: base0, target: 'main' }],
+          state: 'checking',
+          createdAt: now0 - 300_000,
+          updatedAt: now0 - 5_000,
+        }),
+        now0 - 5_000,
+      )
+    }
+    return now0
+  }
+
+  const makePull = (
+    number: number,
+    head: string,
+    base: string,
+    overrides?: Partial<{ mergeable: string | undefined; draft: boolean; review: string; labels: string[] }>,
+  ) => ({
+    number,
+    title: `feat: PR #${number}`,
+    url: `https://github.com/${repo}/pull/${number}`,
+    author: 'dev-1',
+    draft: overrides?.draft ?? false,
+    head,
+    base,
+    target: 'main',
+    source: `feat/pr-${number}`,
+    labels: overrides?.labels ?? ['queue: approved'],
+    review: overrides?.review ?? 'APPROVED',
+    ci: 'SUCCESS',
+    ...(overrides && 'mergeable' in overrides
+      ? overrides.mergeable !== undefined
+        ? { mergeable: overrides.mergeable }
+        : {}
+      : { mergeable: 'MERGEABLE' }),
+    issues: [],
+    files: [`src/pr-${number}.ts`],
+    train: { fast: 'passed' as const, scope: 'full' as const, previousFailure: false },
+  })
+
+  // === Scenario 1: Post-squash promotion survives GraphQL main/base lag + UNKNOWN mergeable across restart, then lands #1701 with 0 duplicate PRs ===
+  const db1 = new DatabaseSync(dbPath)
+  const t0 = seedPipeline(db1)
+  let clock = t0
+  let closedPulls: number[] = []
+  let deletedBranches: string[] = []
+  let createdPulls = 0
+  let mergedPulls: { number: number; sha: string }[] = []
+  let liveTip = mergedParentSha
+  let overviewMainSha = base0 // Tick 1: GraphQL read-replica lag still shows parent.baseSha!
+  let pr1609Base = base0 // Tick 1: PR base still lags at rider.base!
+  let pr1609Mergeable: string | undefined = 'UNKNOWN'
+  let pr1610Mergeable: string | undefined = 'UNKNOWN'
+
+  const makeDeps = (targetDb: InstanceType<typeof DatabaseSync>, opts?: { treeMatches?: boolean; withdrawApprovalFor?: number[]; graceMs?: number }) => ({
+    get: async (path: string) => {
+      if (path.endsWith('/pulls/1701')) {
+        return { state: 'open', title: 'feat(train): #1609', head: { sha: train271Head, ref: 'train/271' }, base: { ref: 'main' } }
+      }
+      if (path.endsWith('/pulls/1702')) {
+        return { state: 'open', title: 'feat(train): #1610', head: { sha: train272Head, ref: 'train/272' }, base: { ref: 'main' } }
+      }
+      return null
+    },
+    root: `repos/${repo}`,
+    policy,
+    git: {
+      exclusive: async <T>(fn: () => Promise<T>) => fn(),
+      tip: () => liveTip,
+      assembleTrain: () => '8'.repeat(40),
+      verifyMergeTreeMatches: () => opts?.treeMatches ?? true,
+      pushNewBranch: () => {},
+      deleteRemoteBranch: (branch: string) => {
+        deletedBranches.push(branch)
+        return true
+      },
+    },
+    writer: {
+      gitEnv: async () => ({}),
+      createPull: async () => {
+        createdPulls++
+        return { number: 1999, html_url: `https://github.com/${repo}/pull/1999` }
+      },
+      closePull: async (n: number) => {
+        closedPulls.push(n)
+      },
+      mergePull: async (n: number, sha: string) => {
+        mergedPulls.push({ number: n, sha })
+        liveTip = train271MergeSha
+        return { merged: true, sha: train271MergeSha }
+      },
+    },
+    readOverview: async () => ({
+      branch: 'main',
+      main: { sha: overviewMainSha, state: 'pending', problems: [] },
+      truncated: false,
+      pulls: [
+        makePull(1609, rider1609Head, pr1609Base, { mergeable: pr1609Mergeable }) as never,
+        makePull(1610, rider1610Head, pr1609Base, { mergeable: pr1610Mergeable }) as never,
+      ],
+    }),
+    readHeadChecks: async (headSha: string) => ({
+      sha: headSha,
+      state: 'passed',
+      count: 1,
+      passed: ['CI gate'],
+      problems: [],
+    }),
+    readAuthority: async (pulls: readonly { number: number; head: string }[]) => ({
+      approvals: pulls
+        .filter((p) => !(opts?.withdrawApprovalFor ?? []).includes(p.number))
+        .map((p) => ({
+          number: p.number,
+          head: p.head,
+          at: t0 - 10_000,
+          actor: 'reviewer-a',
+          authorized: true,
+          action: 'approve' as const,
+          source: 'github_label' as const,
+        })),
+      repairAudits: [],
+      truncatedPulls: [],
+      unverifiableActors: [],
+    }),
+    riderPropagationGraceMs: opts?.graceMs ?? 30_000,
+    now: () => clock,
+  })
+
+  // Tick 1 (t0): GraphQL main/base lag + UNKNOWN mergeable on #1609 & #1610 -> waits cleanly (NO abort, NO merge!).
+  const r1 = await stepTrain(db1, repo, makeDeps(db1))
+  assert.equal(r1.action, 'waiting_rider_propagation')
+  assert.equal(closedPulls.length, 0, 'train/271 and train/272 MUST NOT be closed during transient propagation')
+  assert.equal(mergedPulls.length, 0, 'mergePull MUST NEVER run during transient propagation wait')
+  assert.equal(activeTrainRuns(db1, repo).length, 2, 'both train/271 and downstream train/272 remain alive')
+  assert.equal(activeTrainRuns(db1, repo)[0].transientRiderWaitSince, t0)
+  assert.equal(activeTrainRuns(db1, repo)[1].transientRiderWaitSince, t0)
+  db1.close()
+
+  // Simulate process restart + Tick 2 (t0 + 4s): main & base caught up, #1609 still UNKNOWN -> continues bounded wait with persisted timer!
+  clock = t0 + 4_000
+  overviewMainSha = mergedParentSha
+  pr1609Base = mergedParentSha
+  const db2 = new DatabaseSync(dbPath)
+  t.after(() => db2.close())
+  const r2 = await stepTrain(db2, repo, makeDeps(db2))
+  assert.equal(r2.action, 'waiting_rider_propagation')
+  if (r2.action === 'waiting_rider_propagation') {
+    assert.equal(r2.waitedMs, 4_000, 'grace timer persists across process restart')
+    assert.equal(r2.reason, 'mergeable_unknown:#1609')
+  }
+  assert.equal(mergedPulls.length, 0)
+  assert.equal(closedPulls.length, 0)
+
+  // Tick 3 (t0 + 9s): GitHub finishes computing MERGEABLE -> train/271 promotes and lands cleanly without recreating #1702!
+  clock = t0 + 9_000
+  pr1609Mergeable = 'MERGEABLE'
+  pr1610Mergeable = 'MERGEABLE'
+  const r3 = await stepTrain(db2, repo, makeDeps(db2))
+  assert.equal(r3.action, 'landed_train')
+  assert.equal(mergedPulls.length, 1)
+  assert.equal(mergedPulls[0].number, 1701)
+  assert.equal(mergedPulls[0].sha, train271Head)
+  assert.equal(createdPulls, 0, 'zero duplicate train PRs created')
+  assert.equal(closedPulls.length, 0, 'zero wasted train aborts')
+  const remaining = activeTrainRuns(db2, repo)
+  assert.equal(remaining.length, 1, 'downstream train/272 stays alive as next front train')
+  assert.equal(remaining[0].trainNumber, 272)
+
+  // === Scenario 2: Grace timeout fails closed across restarts (NEVER waits forever, NEVER merges) ===
+  const dbTimeout = new DatabaseSync(':memory:')
+  t.after(() => dbTimeout.close())
+  const tTo = seedPipeline(dbTimeout)
+  clock = tTo
+  liveTip = mergedParentSha
+  overviewMainSha = mergedParentSha
+  pr1609Base = mergedParentSha
+  pr1609Mergeable = 'UNKNOWN'
+  pr1610Mergeable = 'MERGEABLE'
+  closedPulls = []
+  mergedPulls = []
+  const to1 = await stepTrain(dbTimeout, repo, makeDeps(dbTimeout, { graceMs: 15_000 }))
+  assert.equal(to1.action, 'waiting_rider_propagation')
+  clock = tTo + 15_001
+  const to2 = await stepTrain(dbTimeout, repo, makeDeps(dbTimeout, { graceMs: 15_000 }))
+  assert.equal(to2.action, 'aborted_train')
+  if (to2.action === 'aborted_train') {
+    assert.equal(to2.reason, 'rider_invalidated:#1609:mergeable_unknown_timeout')
+  }
+  assert.equal(mergedPulls.length, 0)
+  assert.ok(closedPulls.includes(1701))
+
+  // === Scenario 3: Confirmed hazards abort IMMEDIATELY with exact sub-reasons (never wait or get masked!) ===
+  // 3a. CONFLICTING -> immediate abort with mergeable_conflicting
+  const dbConflict = new DatabaseSync(':memory:')
+  t.after(() => dbConflict.close())
+  clock = seedPipeline(dbConflict)
+  pr1609Mergeable = 'CONFLICTING'
+  const cRes = await stepTrain(dbConflict, repo, makeDeps(dbConflict))
+  assert.equal(cRes.action, 'aborted_train')
+  if (cRes.action === 'aborted_train') assert.equal(cRes.reason, 'rider_invalidated:#1609:mergeable_conflicting')
+
+  // 3b. Foreign base SHA (not rider.base / not liveTip) -> immediate abort with base_mismatch
+  const dbForeign = new DatabaseSync(':memory:')
+  t.after(() => dbForeign.close())
+  clock = seedPipeline(dbForeign)
+  pr1609Mergeable = 'UNKNOWN'
+  pr1609Base = foreignSha
+  const fRes = await stepTrain(dbForeign, repo, makeDeps(dbForeign))
+  assert.equal(fRes.action, 'aborted_train')
+  if (fRes.action === 'aborted_train') assert.equal(fRes.reason, 'rider_invalidated:#1609:base_mismatch')
+
+  // 3c. Approval withdrawn while mergeable=UNKNOWN -> immediate abort with approval_withdrawn_or_stale
+  const dbUnapproved = new DatabaseSync(':memory:')
+  t.after(() => dbUnapproved.close())
+  clock = seedPipeline(dbUnapproved)
+  pr1609Base = mergedParentSha
+  pr1609Mergeable = 'UNKNOWN'
+  const uRes = await stepTrain(dbUnapproved, repo, makeDeps(dbUnapproved, { withdrawApprovalFor: [1609] }))
+  assert.equal(uRes.action, 'aborted_train')
+  if (uRes.action === 'aborted_train') assert.equal(uRes.reason, 'approval_withdrawn_or_stale:#1609')
+
+  // 3d. Tree mismatch while mergeable=UNKNOWN -> immediate speculative_tree_mismatch
+  const dbTree = new DatabaseSync(':memory:')
+  t.after(() => dbTree.close())
+  clock = seedPipeline(dbTree)
+  pr1609Mergeable = 'UNKNOWN'
+  const tmRes = await stepTrain(dbTree, repo, makeDeps(dbTree, { treeMatches: false }))
+  assert.equal(tmRes.action, 'aborted_train')
+  if (tmRes.action === 'aborted_train') assert.equal(tmRes.reason, 'speculative_tree_mismatch')
+
+  // 3e. Multi-rider train: rider #1609 UNKNOWN + rider #1610 CONFLICTING -> immediate abort (never masked!)
+  const dbMulti = new DatabaseSync(':memory:')
+  t.after(() => dbMulti.close())
+  clock = seedPipeline(dbMulti, { multiRider: true })
+  pr1609Mergeable = 'UNKNOWN'
+  pr1610Mergeable = 'CONFLICTING'
+  const mRes = await stepTrain(dbMulti, repo, makeDeps(dbMulti))
+  assert.equal(mRes.action, 'aborted_train')
+  if (mRes.action === 'aborted_train') assert.equal(mRes.reason, 'rider_invalidated:#1610:mergeable_conflicting')
+
+  // 3f. Downstream CONFLICTING aborts downstream immediately while front train stays untouched!
+  const dbDown = new DatabaseSync(':memory:')
+  t.after(() => dbDown.close())
+  clock = seedPipeline(dbDown)
+  pr1609Mergeable = 'UNKNOWN'
+  pr1610Mergeable = 'CONFLICTING'
+  closedPulls = []
+  const dRes = await stepTrain(dbDown, repo, makeDeps(dbDown))
+  assert.equal(dRes.action, 'waiting_rider_propagation', 'front train/271 waits on its own transient UNKNOWN')
+  assert.deepEqual(closedPulls, [1702], 'downstream train/272 with CONFLICTING rider #1610 is aborted immediately')
+  const abortedDown = dbDown.prepare('SELECT payload FROM train_runs WHERE id=3').get() as { payload: string }
+  assert.equal(JSON.parse(abortedDown.payload).reason, 'downstream_rider_invalidated:#1610:mergeable_conflicting')
+
+  // === Scenario 4: Depth-3 handoff (train/270 -> train/271 -> train/272) regression for Blockers 1 & 2 ===
+  // train/272 starts downstream with transientRiderWaitSince=t0 on M1; train/271 lands M1->M2 at t0+25s (graceMs=30s).
+  // train/272 then promotes onto M2 while GraphQL lags at M1 (parent.baseSha !== rider.base=B0!) and mergeable=UNKNOWN.
+  // It MUST get a fresh grace window keyed to M2 (surviving past t0+35s) AND accept parent.baseSha=M1 as valid lag,
+  // then land cleanly once M2 + MERGEABLE propagate!
+  const dbDepth3 = new DatabaseSync(':memory:')
+  t.after(() => dbDepth3.close())
+  const tD3 = seedPipeline(dbDepth3)
+  const train272MergeSha = '6668390c00000000000000000000000000000272'
+  clock = tD3
+  liveTip = mergedParentSha // M1
+  overviewMainSha = mergedParentSha
+  pr1609Base = mergedParentSha
+  pr1609Mergeable = 'UNKNOWN'
+  pr1610Mergeable = 'UNKNOWN'
+  closedPulls = []
+  mergedPulls = []
+  const d3Deps = (graceMs = 30_000) => {
+    const base = makeDeps(dbDepth3, { graceMs })
+    return {
+      ...base,
+      writer: {
+        ...base.writer,
+        mergePull: async (n: number, sha: string) => {
+          mergedPulls.push({ number: n, sha })
+          const mSha = n === 1701 ? train271MergeSha : train272MergeSha
+          liveTip = mSha
+          return { merged: true, sha: mSha }
+        },
+      },
+    }
+  }
+  // Tick 1 (tD3): train/271 waits on M1, downstream train/272 records transientRiderWaitSince=tD3 on M1.
+  const d3t1 = await stepTrain(dbDepth3, repo, d3Deps(30_000))
+  assert.equal(d3t1.action, 'waiting_rider_propagation')
+  assert.equal(activeTrainRuns(dbDepth3, repo)[1].transientRiderWaitSince, tD3)
+  assert.equal(activeTrainRuns(dbDepth3, repo)[1].transientRiderWaitBaseSha, mergedParentSha)
+
+  // Tick 2 (tD3 + 25s): train/271 clears & lands M1 -> M2 (without pruning downstream!).
+  clock = tD3 + 25_000
+  pr1609Mergeable = 'MERGEABLE'
+  pr1610Mergeable = 'MERGEABLE'
+  const d3t2 = await stepTrain(dbDepth3, repo, d3Deps(30_000))
+  assert.equal(d3t2.action, 'landed_train')
+  assert.equal(liveTip, train271MergeSha) // M2!
+
+  // Tick 3 (tD3 + 26s): train/272 becomes front for M2 while GraphQL still serves M1 (parent.baseSha !== B0) + UNKNOWN!
+  // Blocker 1: M1 MUST be recognized as parent.baseSha lag (NOT base_mismatch)!
+  // Blocker 2: waitSince MUST reset to tD3+26s for new liveTip M2 (NOT reuse stale tD3 from M1)!
+  clock = tD3 + 26_000
+  overviewMainSha = mergedParentSha // M1 lag!
+  pr1609Base = mergedParentSha // PR #1610 base lags at M1 (!== rider.base=B0)!
+  pr1610Mergeable = 'UNKNOWN'
+  const d3t3 = await stepTrain(dbDepth3, repo, d3Deps(30_000))
+  assert.equal(d3t3.action, 'waiting_rider_propagation', 'depth-3 child accepts parent.baseSha M1 lag and resets grace for M2')
+  if (d3t3.action === 'waiting_rider_propagation') {
+    assert.equal(d3t3.waitedMs, 0, 'fresh grace window begins on new liveTip M2')
+  }
+  assert.equal(activeTrainRuns(dbDepth3, repo)[0].transientRiderWaitBaseSha, train271MergeSha)
+
+  // Tick 4 (tD3 + 35s > tD3 + 30s, but only 9s into M2 window!): still waits cleanly (proving stale M1 timer did NOT poison M2)!
+  clock = tD3 + 35_000
+  const d3t4 = await stepTrain(dbDepth3, repo, d3Deps(30_000))
+  assert.equal(d3t4.action, 'waiting_rider_propagation')
+  if (d3t4.action === 'waiting_rider_propagation') {
+    assert.equal(d3t4.waitedMs, 9_000)
+  }
+
+  // Tick 5 (tD3 + 37s): GraphQL catches up to M2 + MERGEABLE -> train/272 lands cleanly!
+  clock = tD3 + 37_000
+  overviewMainSha = train271MergeSha
+  pr1609Base = train271MergeSha
+  pr1610Mergeable = 'MERGEABLE'
+  const d3t5 = await stepTrain(dbDepth3, repo, d3Deps(30_000))
+  assert.equal(d3t5.action, 'landed_train')
+  assert.equal(mergedPulls.length, 2)
+  assert.equal(mergedPulls[1].number, 1702)
+  assert.equal(closedPulls.length, 0)
+
+  // === Scenario 5: Non-speculative base_mismatch, third-SHA base_moved, and downstream UNKNOWN timeout ===
+  // 5a. Non-speculative front train (parentTrainId == null) with livePr.base !== rider.base -> immediate base_mismatch!
+  const dbNonSpec = new DatabaseSync(':memory:')
+  t.after(() => dbNonSpec.close())
+  activeTrainRuns(dbNonSpec, repo)
+  clock = tD3
+  liveTip = base0
+  overviewMainSha = base0
+  pr1609Base = foreignSha
+  pr1609Mergeable = 'MERGEABLE'
+  dbNonSpec.prepare('INSERT INTO train_runs(repo, state, payload, updated_at) VALUES(?,?,?,?)').run(
+    repo,
+    'checking',
+    JSON.stringify({
+      id: 20,
+      trainNumber: 271,
+      repo,
+      baseSha: base0,
+      targetBranch: 'main',
+      trainBranch: 'train/271',
+      trainHead: train271Head,
+      trainPullNumber: 1701,
+      trainPullUrl: `https://github.com/${repo}/pull/1701`,
+      pushedByUs: true,
+      repair: false,
+      riders: [{ number: 1609, head: rider1609Head, base: base0, target: 'main' }],
+      state: 'checking',
+      createdAt: tD3 - 10_000,
+      updatedAt: tD3 - 5_000,
+    }),
+    tD3 - 5_000,
+  )
+  const nsDeps = {
+    ...makeDeps(dbNonSpec),
+    readOverview: async () => ({
+      branch: 'main',
+      main: { sha: base0, state: 'passed', problems: [] },
+      truncated: false,
+      pulls: [makePull(1609, rider1609Head, foreignSha, { mergeable: 'MERGEABLE' }) as never],
+    }),
+  }
+  const nsRes = await stepTrain(dbNonSpec, repo, nsDeps)
+  assert.equal(nsRes.action, 'aborted_train')
+  if (nsRes.action === 'aborted_train') assert.equal(nsRes.reason, 'rider_invalidated:#1609:base_mismatch')
+
+  // 5b. Speculative train with third-SHA overview.main.sha (neither parent.mergeSha nor parent.baseSha) -> immediate base_moved!
+  const dbThird = new DatabaseSync(':memory:')
+  t.after(() => dbThird.close())
+  clock = seedPipeline(dbThird)
+  liveTip = mergedParentSha
+  overviewMainSha = foreignSha
+  pr1609Base = mergedParentSha
+  pr1609Mergeable = 'UNKNOWN'
+  const thirdRes = await stepTrain(dbThird, repo, makeDeps(dbThird))
+  assert.equal(thirdRes.action, 'aborted_train')
+  if (thirdRes.action === 'aborted_train') assert.equal(thirdRes.reason, 'base_moved')
+
+  // 5c. Downstream UNKNOWN exceeding graceMs -> fails closed with downstream_rider_invalidated:#1610:mergeable_unknown_timeout!
+  const dbDownTo = new DatabaseSync(':memory:')
+  t.after(() => dbDownTo.close())
+  const tDt = seedPipeline(dbDownTo)
+  clock = tDt
+  liveTip = mergedParentSha
+  overviewMainSha = mergedParentSha
+  pr1609Base = mergedParentSha
+  pr1609Mergeable = 'MERGEABLE'
+  pr1610Mergeable = 'UNKNOWN'
+  closedPulls = []
+  const downDeps = {
+    ...makeDeps(dbDownTo, { graceMs: 15_000 }),
+    readHeadChecks: async (headSha: string) => ({
+      sha: headSha,
+      state: 'pending',
+      count: 1,
+      passed: [],
+      problems: [{ kind: 'check_run', name: 'CI gate', result: 'pending', url: '', id: 1 }],
+    }),
+  }
+  const dt1 = await stepTrain(dbDownTo, repo, downDeps)
+  assert.equal(dt1.action, 'waiting_train_ci')
+  assert.equal(closedPulls.length, 0, 'downstream train/272 waits during grace window')
+  clock = tDt + 15_001
+  const dt2 = await stepTrain(dbDownTo, repo, downDeps)
+  assert.equal(dt2.action, 'waiting_train_ci')
+  assert.deepEqual(closedPulls, [1702], 'downstream train/272 aborts fail-closed once UNKNOWN exceeds grace window')
+  const abortedDownTo = dbDownTo.prepare('SELECT payload FROM train_runs WHERE id=3').get() as { payload: string }
+  assert.equal(
+    JSON.parse(abortedDownTo.payload).reason,
+    'downstream_rider_invalidated:#1610:mergeable_unknown_timeout',
+  )
+})
