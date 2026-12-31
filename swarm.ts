@@ -1,6 +1,11 @@
-import { isDirectFleet, type Dashboard } from './coordinator.ts'
-import { effectiveRepairMode, isProtectedPullBranch, repoPolicy } from './repoPolicy.ts'
-import { buildPullToolPreflight, type PullToolPreflight, type ScopeCompanionWarning } from './triage.ts'
+import type { Dashboard } from './coordinator.ts'
+import { effectiveRepairMode, isProtectedPullBranch, type SwarmPolicySnapshot } from './policyCore.ts'
+import {
+  buildPullToolPreflight,
+  isDirectFleet,
+  type PullToolPreflight,
+  type ScopeCompanionWarning,
+} from './triage.ts'
 
 import type { Ticket } from './src/issues.ts'
 
@@ -109,7 +114,7 @@ export function frame(
   board: Dashboard,
   limit: number,
   reservationOnly = false,
-  options?: { canEditPull?: boolean },
+  options?: { canEditPull?: boolean; policy?: SwarmPolicySnapshot },
 ) {
   const common = {
     repo: board.repo,
@@ -195,7 +200,8 @@ export function frame(
       done: 'Identify the blocking check, owner and next action. No reruns.',
     })
   }
-  const policy = repoPolicy(board.repo)
+  const policy: SwarmPolicySnapshot =
+    options?.policy ?? ('swarmPolicy' in board && board.swarmPolicy ? board.swarmPolicy : {})
   if (!board.truncated)
     for (const handoff of board.team?.work ?? []) {
       if (handoff.next !== 'Verify changes') continue

@@ -1,6 +1,25 @@
+import { isSafePolicyRegex } from './policyCore.ts'
 import type { ConsumerVerificationRule, ScopeCompanionRule, ToolCacheRule } from './repoPolicy.ts'
-import { isSafePolicyRegex } from './repoPolicy.ts'
 import type { Ticket } from './src/issues.ts'
+
+export function isDirectFleet(
+  direct?: {
+    continuousLanding?: boolean
+    slots: readonly unknown[]
+    batches: readonly unknown[]
+    candidates: readonly unknown[]
+    staleChecks: readonly unknown[]
+  } | null,
+) {
+  return Boolean(
+    direct &&
+      (direct.continuousLanding ||
+        direct.slots.length ||
+        direct.batches.length ||
+        direct.candidates.length ||
+        direct.staleChecks.length),
+  )
+}
 
 export type PullToolPreflight = {
   targetHead: string

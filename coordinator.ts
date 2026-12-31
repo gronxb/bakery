@@ -5,6 +5,7 @@ import { advance, boundRead, completeDelivery } from './lifecycle.ts'
 import {
   buildPullToolPreflight,
   checkScopeCompanions,
+  isDirectFleet,
   issueTrack,
   requiredConsumersFor,
   verificationSlices,
@@ -4487,16 +4488,7 @@ export type DirectSnapshot = ReturnType<ReturnType<typeof createCandidates>['sta
   pushQueue?: MainPushQueueStatus
 }
 
-export function isDirectFleet(direct?: DirectSnapshot | null) {
-  return Boolean(
-    direct &&
-      (direct.continuousLanding ||
-        direct.slots.length ||
-        direct.batches.length ||
-        direct.candidates.length ||
-        direct.staleChecks.length),
-  )
-}
+export { isDirectFleet }
 
 export type Dashboard =
   | ReturnType<typeof dashboard>
@@ -6970,12 +6962,24 @@ export function dashboard(
       : undefined)
   const activeTrain = options?.activeTrain ?? null
 
+  const swarmPolicy = {
+    ...(policyForRepo.branch ? { branch: policyForRepo.branch } : {}),
+    ...(policyForRepo.repairMode ? { repairMode: policyForRepo.repairMode } : {}),
+    ...(policyForRepo.directRepairAfterSha ? { directRepairAfterSha: policyForRepo.directRepairAfterSha } : {}),
+    ...(policyForRepo.trainBranchPattern ? { trainBranchPattern: policyForRepo.trainBranchPattern } : {}),
+    ...(policyForRepo.deferredCheckPolicy?.trainBranchPrefix
+      ? { deferredCheckPolicy: { trainBranchPrefix: policyForRepo.deferredCheckPolicy.trainBranchPrefix } }
+      : {}),
+    ...(policyForRepo.toolCacheRules?.length ? { toolCacheRules: policyForRepo.toolCacheRules } : {}),
+  }
+
   return {
     progress,
     approvals,
     ...(inheritedFailureWaitlist.length ? { inheritedFailureWaitlist } : {}),
     ...(trainExecutor ? { trainExecutor } : {}),
     ...(activeTrain ? { activeTrain } : {}),
+    swarmPolicy,
     repo,
     authority,
     next: resolvedNext,

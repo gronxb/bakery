@@ -2,25 +2,28 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { dataDir } from './paths.ts'
+import {
+  effectiveRepairMode,
+  isProtectedPullBranch,
+  isSafePolicyRegex,
+  type RepairAfterShaLineage,
+  type RepairMode,
+  type SwarmPolicySnapshot,
+} from './policyCore.ts'
+
+export {
+  effectiveRepairMode,
+  isProtectedPullBranch,
+  isSafePolicyRegex,
+  type RepairAfterShaLineage,
+  type RepairMode,
+  type SwarmPolicySnapshot,
+}
 
 export const DEFAULT_GATES = ['review', 'linux', 'macos', 'windows'] as const
 
 const repoSlugRe = /^[a-z0-9][a-z0-9._-]*\/(?![.]{1,2}$)[a-z0-9._-]+$/i
 const safeRoleRe = /^[a-z][a-z0-9_-]{0,31}$/
-
-export function isSafePolicyRegex(pattern: string): boolean {
-  if (!pattern || pattern.length > 512) return false
-  // Reject backreferences and obvious nested-quantifier ReDoS patterns before compiling.
-  if (/\\(?:[1-9]|k<)/.test(pattern)) return false
-  if (/\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/.test(pattern)) return false
-  if (/\((?:[^()\\]|\\.)*\{\d+,\d*\}(?:[^()\\]|\\.)*\)[+*{]/.test(pattern)) return false
-  try {
-    new RegExp(pattern)
-    return true
-  } catch {
-    return false
-  }
-}
 
 const regexPatternSchema = (max: number) =>
   z.string().min(1).max(max).refine(isSafePolicyRegex, 'Invalid or unsafe regular expression in repository policy')
@@ -207,8 +210,6 @@ export const repoPolicySchema = z.object({
   ...repoPolicyFields,
 })
 export type RepoPolicy = z.infer<typeof repoPolicySchema>
-export type RepairMode = 'pull_request' | 'direct'
-export type RepairAfterShaLineage = 'descendant' | 'same' | 'ancestor' | 'diverged' | 'unknown'
 
 const sha40Re = /^[a-f0-9]{40}$/i
 
@@ -268,36 +269,6 @@ export function classifyCompareLineage(
     return 'diverged'
   }
   return 'unknown'
-}
-
-export function effectiveRepairMode(
-  policy: Pick<RepoPolicy, 'repairMode' | 'directRepairAfterSha'>,
-  directLanding: boolean,
-  options?: {
-    failingSha?: string
-    hasOpenRepairPull?: boolean
-    directRepairAfterShaLineage?: RepairAfterShaLineage
-  },
-): RepairMode {
-  // Always preserve an already-open repair PR's independent review/audit/approval flow without duplicating via direct repair.
-  if (options?.hasOpenRepairPull) return 'pull_request'
-  const baseMode: RepairMode = policy.repairMode ?? (directLanding ? 'direct' : 'pull_request')
-  // Future-only transition guard (fail-closed): whenever the resolved base mode is 'direct' and
-  // `directRepairAfterSha` is configured, stay on PR repair unless `failingSha` is verified to be a
-  // strict descendant of `directRepairAfterSha` (`directRepairAfterShaLineage === 'descendant'` AND
-  // `failingSha !== directRepairAfterSha`). Same SHA, rollback to an older ancestor ('ancestor'),
-  // rewritten/unrelated history ('diverged'), or missing/unverifiable lineage ('unknown' / omitted)
-  // all stay fail-closed on 'pull_request'.
-  if (
-    baseMode === 'direct' &&
-    policy.directRepairAfterSha &&
-    (!options?.failingSha ||
-      options.failingSha.toLowerCase() === policy.directRepairAfterSha.toLowerCase() ||
-      options.directRepairAfterShaLineage !== 'descendant')
-  ) {
-    return 'pull_request'
-  }
-  return baseMode
 }
 
 export const checkFields =
@@ -631,29 +602,6 @@ export function isExcludedPull(labels: readonly string[], policy?: RepoPolicy | 
     ...(policy?.excludePullLabels ?? []).map((l) => l.trim().toLowerCase()),
   ])
   return labels.some((l) => excluded.has(l.trim().toLowerCase()))
-}
-
-export function isProtectedPullBranch(
-  headRef: string | null | undefined,
-  defaultBranch: string,
-  policy?: RepoPolicy | null,
-): boolean {
-  const ref = headRef?.trim() ?? ''
-  if (!ref) return true
-  if (ref === defaultBranch) return true
-  if (policy?.branch && ref === policy.branch) return true
-  const trainPrefix = policy?.deferredCheckPolicy?.trainBranchPrefix ?? 'train/'
-  if (ref.startsWith(trainPrefix)) return true
-  if (ref.startsWith('bakery/check/')) return true
-  if (policy?.trainBranchPattern) {
-    if (!isSafePolicyRegex(policy.trainBranchPattern)) return true
-    try {
-      if (new RegExp(policy.trainBranchPattern).test(ref)) return true
-    } catch {
-      return true
-    }
-  }
-  return false
 }
 
 export function trainAction(
