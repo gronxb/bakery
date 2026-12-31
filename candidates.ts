@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import {
   mergeLeaseProgress,
+  pathMatches,
   reservations,
   type Claim,
   type LeaseProgress,
@@ -125,6 +126,16 @@ export type Candidate = {
   landedAt?: number
 }
 
+export type BisectReproHint = {
+  gate: Gate
+  failedBatchId: string
+  failedBatchHead: string
+  test?: string
+  location?: string
+  matchedFiles: string[]
+  matchedIssues: number[]
+}
+
 export type Batch = {
   id: string
   candidateIds: string[]
@@ -139,6 +150,7 @@ export type Batch = {
   head: string
   commits: Record<string, string>
   bisectOf?: string
+  reproHint?: BisectReproHint
   state: 'checking' | 'publishing' | 'landed' | 'bisected' | 'superseded'
   blockReason?: string
   blockDiagnostic?: BlockDiagnostic
@@ -152,6 +164,7 @@ export type BisectGroup = {
   parentBatchId: string
   parent?: string
   candidateIds: string[]
+  reproHint?: BisectReproHint
 }
 
 export type Receipt = {
@@ -182,6 +195,33 @@ export type ReworkRecord = {
 const failureClassSet = new Set<FailureClass>(['defect', 'environment', 'upstream', 'undetermined'])
 const sha40Re = /^[a-f0-9]{40}$/
 const controlCharRe = /[\x00-\x1f\x7f]/
+
+export function normalizeComparablePath(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null
+  const clean = trimmed
+    .replaceAll('\\', '/')
+    .replace(/^(?:\.\/|\/)+/, '')
+    .replace(/\/+$/, '')
+  if (!clean || clean === '.' || clean.includes('*') || clean.includes('?')) return null
+  const segments = clean.split('/')
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) return null
+  return clean.normalize().toLowerCase()
+}
+
+export function normalizeFailureLocationFile(location: string | undefined): string | null {
+  if (typeof location !== 'string') return null
+  const trimmed = location.trim()
+  if (!trimmed || /\s/.test(trimmed) || /[\x00-\x1f\x7f]/.test(trimmed)) return null
+  const stripped = trimmed
+    .replaceAll('\\', '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/(?::\d+(?:[:,-]\d+)*|#L\d+(?:-L\d+)?)$/i, '')
+    .replace(/\/+$/, '')
+  if (!stripped || stripped.startsWith('/')) return null
+  return normalizeComparablePath(stripped)
+}
 
 export function hasNonDefectBlockDiagnostic(item: {
   blockDiagnostic?: BlockDiagnostic
@@ -841,6 +881,15 @@ export function candidates(
       gates: configuredGates,
       batches: activeBatches.map((b) => {
         const consumerReq = requiredConsumersFor(effectiveBatchPaths(b), consumerRules)
+        const missing = missingFor(b, records)
+        const reproGatePending = Boolean(
+          b.reproHint &&
+            configuredGates.includes(b.reproHint.gate) &&
+            missing.includes(b.reproHint.gate),
+        )
+        const heldGatesForRepro = reproGatePending
+          ? missing.filter((g) => g !== b.reproHint!.gate)
+          : []
         return {
           id: b.id,
           candidateIds: b.candidateIds,
@@ -856,8 +905,10 @@ export function candidates(
           ...(b.blockDiagnostic ? { blockDiagnostic: b.blockDiagnostic } : {}),
           ...(b.blockDiagnostics?.length ? { blockDiagnostics: b.blockDiagnostics } : {}),
           ...(b.bisectOf ? { bisectOf: b.bisectOf } : {}),
+          ...(b.reproHint ? { reproHint: b.reproHint } : {}),
+          ...(heldGatesForRepro.length ? { heldGatesForRepro } : {}),
           ...(consumerReq.consumers.length ? { requiredConsumers: consumerReq.consumers } : {}),
-          missing: missingFor(b, records),
+          missing,
           checks: records
             .filter((r) => r.id === b.id && r.head === b.head && r.outcome !== 'released')
             .map(({ fence, request, ...r }) => ({ ...r, reconcile: r.outcome === 'active' && r.expires <= Date.now() })),
@@ -912,11 +963,36 @@ export function candidates(
     const heldBatchIds = context?.heldBatchIds
     const heldReasonsSet = new Set<string>()
     let heldBatchesCount = 0
+    const isReproHeldGate = (b: Batch, g: Gate, bMissing: readonly Gate[]) =>
+      Boolean(
+        b.reproHint &&
+          configuredGates.includes(b.reproHint.gate) &&
+          bMissing.includes(b.reproHint.gate) &&
+          g !== b.reproHint.gate,
+      )
+    const missingByBatchId = new Map<string, Gate[]>()
     for (const b of activeBatches) {
-      if (heldBatchIds?.has(b.id)) {
+      const bMissing = missingFor(b, records)
+      missingByBatchId.set(b.id, bMissing)
+      const mainHeld = Boolean(heldBatchIds?.has(b.id))
+      const reproHeldWaiting =
+        Boolean(
+          b.reproHint &&
+            configuredGates.includes(b.reproHint.gate) &&
+            bMissing.includes(b.reproHint.gate),
+        ) &&
+        bMissing.some(
+          (g) =>
+            g !== b.reproHint!.gate &&
+            !records.some((r) => r.id === b.id && r.head === b.head && r.gate === g && r.outcome === 'active'),
+        )
+      if (mainHeld || reproHeldWaiting) {
         heldBatchesCount++
-        const reason = context?.batchHoldReasons?.get(b.id)
-        if (reason) heldReasonsSet.add(reason)
+        if (mainHeld) {
+          const reason = context?.batchHoldReasons?.get(b.id)
+          if (reason) heldReasonsSet.add(reason)
+        }
+        if (reproHeldWaiting) heldReasonsSet.add('bisect_repro_pending')
       }
     }
 
@@ -926,10 +1002,14 @@ export function candidates(
       configuredGates.map((g) => {
         const waitingBatches = activeBatches.filter(
           (b) =>
-            missingFor(b, records).includes(g) &&
+            (missingByBatchId.get(b.id) ?? missingFor(b, records)).includes(g) &&
             !records.some((r) => r.id === b.id && r.head === b.head && r.gate === g && r.outcome === 'active'),
         )
-        const heldWaiting = heldBatchIds ? waitingBatches.filter((b) => heldBatchIds.has(b.id)).length : 0
+        const heldWaiting = waitingBatches.filter(
+          (b) =>
+            Boolean(heldBatchIds?.has(b.id)) ||
+            isReproHeldGate(b, g, missingByBatchId.get(b.id) ?? missingFor(b, records)),
+        ).length
         const runnableWaiting = waitingBatches.length - heldWaiting
         if (heldWaiting > 0) {
           heldByGate[g] = heldWaiting
@@ -1176,6 +1256,7 @@ export function candidates(
     repairBase?: string
     bisectOf?: string
     bisectGroupId?: string
+    reproHint?: BisectReproHint
   }) {
     return atomic(() => {
       if (!input.candidateIds.length) throw Error('Empty batch.')
@@ -1187,6 +1268,12 @@ export function candidates(
         if (!c || c.state !== 'queued') throw Error('Candidate changed before staging.')
         return c
       })
+      const validReproHint =
+        input.reproHint &&
+        configuredGates.includes(input.reproHint.gate) &&
+        items.some((c) => input.reproHint!.matchedIssues.includes(c.claim.number))
+          ? input.reproHint
+          : undefined
       const batch: Batch = {
         id: randomUUID(),
         candidateIds: [...input.candidateIds],
@@ -1203,6 +1290,7 @@ export function candidates(
         head: input.head,
         commits: { ...input.commits },
         ...(input.bisectOf ? { bisectOf: input.bisectOf } : {}),
+        ...(validReproHint ? { reproHint: validReproHint } : {}),
         state: 'checking',
         createdAt: Date.now(),
       }
@@ -1265,20 +1353,31 @@ export function candidates(
 
       // Repair batches jump ahead of normal work so failing main heals immediately;
       // otherwise use finish-first ordering (fewest missing gates, then front of chain).
+      // For a bisected suspect batch carrying a fail-fast reproHint, hold expensive sibling gates
+      // until the failing reproHint.gate runs on the new SHA (clean siblings run all gates in parallel,
+      // and passing reproHint.gate immediately unlocks all remaining gates with zero SHA pass reuse).
       const ranked = activeBatches
         .map((b, index) => {
           const missing = missingFor(b, records)
-          const unclaimed = missing.filter(
+          const unclaimedAll = missing.filter(
             (g) => !records.some((r) => r.id === b.id && r.head === b.head && r.gate === g && r.outcome === 'active'),
           )
-          return { b, index, missing, unclaimed }
+          const reproGatePending = Boolean(
+            b.reproHint &&
+              configuredGates.includes(b.reproHint.gate) &&
+              missing.includes(b.reproHint.gate),
+          )
+          const unclaimed = reproGatePending
+            ? unclaimedAll.filter((g) => g === b.reproHint!.gate)
+            : unclaimedAll
+          return { b, index, missing, unclaimedAll, unclaimed }
         })
         .filter(
           (x) =>
             !authoredBy(x.b, agent) &&
             x.unclaimed.length > 0 &&
             (!options?.targetHead || x.b.head === options.targetHead) &&
-            (!batchFilter || batchFilter(x.b, x.unclaimed)),
+            (!batchFilter || batchFilter(x.b, x.unclaimedAll)),
         )
         .sort(
           (a, b) =>
@@ -1292,12 +1391,12 @@ export function candidates(
       // before Pass 2 ever falls back to review (preventing OS slots from burning on review when
       // a speculative batch still needs their OS gate).
       const pick = (preferOsOnly: boolean) => {
-        for (const { b, unclaimed } of ranked) {
+        for (const { b, unclaimedAll, unclaimed } of ranked) {
           const gate = unclaimed.find(
             (g) =>
               allowed.includes(g) &&
               (preferOsOnly ? g !== 'review' : true) &&
-              (!gateFilter || gateFilter(b, g, unclaimed)),
+              (!gateFilter || gateFilter(b, g, unclaimedAll)),
           )
           if (gate) return { b, gate }
         }
@@ -1645,12 +1744,103 @@ export function candidates(
       const mid = Math.floor(b.candidateIds.length / 2)
       const left = b.candidateIds.slice(0, mid)
       const right = b.candidateIds.slice(mid)
+      const deriveHalfReproHint = (targetIds: readonly string[], otherIds: readonly string[]): BisectReproHint | undefined => {
+        if (hasNonDefectBlockDiagnostic(b)) return undefined
+        const diags = b.blockDiagnostics?.length
+          ? b.blockDiagnostics
+          : b.blockDiagnostic
+            ? [b.blockDiagnostic]
+            : []
+        if (diags.some((d) => Boolean(d.failure.predecessorSha))) return undefined
+        const defectDiags = diags.filter(
+          (d) =>
+            d.failure.class === 'defect' &&
+            configuredGates.includes(d.gate) &&
+            normalizeFailureLocationFile(d.failure.location) !== null,
+        )
+        if (!defectDiags.length) return undefined
+        const targetCands = targetIds.map((id) => allCandidates.get(id)).filter((c): c is Candidate => Boolean(c))
+        const otherCands = otherIds.map((id) => allCandidates.get(id)).filter((c): c is Candidate => Boolean(c))
+        if (targetCands.length !== targetIds.length || otherCands.length !== otherIds.length) return undefined
+        if (!targetCands.length || !otherCands.length) return undefined
+
+        // Fail closed if any candidate in the sibling half lacks a clean, comparable footprint.
+        const otherFootprint: string[] = []
+        for (const oc of otherCands) {
+          const raw = [...(oc.files ?? []), ...(oc.claim.scope?.paths ?? [])]
+          if (!raw.length) return undefined
+          for (const p of raw) {
+            const norm = normalizeComparablePath(p)
+            if (!norm) return undefined
+            otherFootprint.push(norm)
+          }
+        }
+
+        const targetFileMap = new Map<string, Set<number>>()
+        for (const tc of targetCands) {
+          for (const f of tc.files ?? []) {
+            const norm = normalizeFailureLocationFile(f)
+            if (!norm) continue
+            let issuesSet = targetFileMap.get(norm)
+            if (!issuesSet) {
+              issuesSet = new Set()
+              targetFileMap.set(norm, issuesSet)
+            }
+            issuesSet.add(tc.claim.number)
+          }
+        }
+        if (!targetFileMap.size) return undefined
+
+        const matched: { diag: BlockDiagnostic; file: string; issues: number[] }[] = []
+        for (const d of defectDiags) {
+          const file = normalizeFailureLocationFile(d.failure.location)
+          if (!file || !targetFileMap.has(file)) continue
+          if (otherFootprint.some((op) => pathMatches(file, op))) continue
+          matched.push({ diag: d, file, issues: [...targetFileMap.get(file)!].sort((a, x) => a - x) })
+        }
+        if (!matched.length) return undefined
+
+        // Prefer the fastest verification gate ('review') when multiple gates observed a defect in this half,
+        // otherwise use deterministic configured-gate order.
+        matched.sort(
+          (a, x) =>
+            Number(x.diag.gate === 'review') - Number(a.diag.gate === 'review') ||
+            configuredGates.indexOf(a.diag.gate) - configuredGates.indexOf(x.diag.gate),
+        )
+        const chosen = matched[0]
+        const sameGateMatches = matched.filter((m) => m.diag.gate === chosen.diag.gate)
+        const matchedFiles = [...new Set(sameGateMatches.map((m) => m.file))].sort()
+        const matchedIssues = [...new Set(sameGateMatches.flatMap((m) => m.issues))].sort((a, x) => a - x)
+        return {
+          gate: chosen.diag.gate,
+          failedBatchId: b.id,
+          failedBatchHead: b.head,
+          ...(chosen.diag.failure.test ? { test: chosen.diag.failure.test } : {}),
+          ...(chosen.diag.failure.location ? { location: chosen.diag.failure.location } : {}),
+          matchedFiles,
+          matchedIssues,
+        }
+      }
+      const leftHint = deriveHalfReproHint(left, right)
+      const rightHint = deriveHalfReproHint(right, left)
       for (const cid of b.candidateIds) {
         const c = allCandidates.get(cid)
         if (c && c.state === 'batched') saveCandidate({ ...c, state: 'queued', batchId: undefined })
       }
-      for (const groupIds of [left, right]) {
-        const group: BisectGroup = { id: randomUUID(), parentBatchId: b.id, parent: b.parent, candidateIds: groupIds }
+      const groups: { candidateIds: string[]; reproHint?: BisectReproHint }[] = [
+        { candidateIds: left, ...(leftHint ? { reproHint: leftHint } : {}) },
+        { candidateIds: right, ...(rightHint ? { reproHint: rightHint } : {}) },
+      ]
+      // Stage innocent (non-suspect) bisect half first when pipeline capacity is tight.
+      groups.sort((a, x) => Number(Boolean(a.reproHint)) - Number(Boolean(x.reproHint)))
+      for (const entry of groups) {
+        const group: BisectGroup = {
+          id: randomUUID(),
+          parentBatchId: b.id,
+          parent: b.parent,
+          candidateIds: entry.candidateIds,
+          ...(entry.reproHint ? { reproHint: entry.reproHint } : {}),
+        }
         db.prepare('INSERT INTO candidate_bisects VALUES(?,?,?)').run(repo, group.id, JSON.stringify(group))
       }
       recordEvent(db, repo, 'batch_bisected', {
@@ -2369,11 +2559,28 @@ export function takeCandidate(
       options,
     )
     if (!check) {
+      let reason: string | undefined
+      if (options?.targetHead) {
+        const targetBatch = queue
+          .status()
+          .batches.find((b) => b.state === 'checking' && !b.blockReason && b.head === options.targetHead)
+        const targetHint = targetBatch?.reproHint
+        const allowedGates = allowed.filter((g): g is Gate => g !== 'build')
+        const blockedByRepro = Boolean(
+          targetHint &&
+            targetBatch?.heldGatesForRepro?.length &&
+            allowedGates.some((g) => targetBatch.heldGatesForRepro!.includes(g)) &&
+            (!allowedGates.includes(targetHint.gate) ||
+              targetBatch.checks.some((c) => c.gate === targetHint.gate && c.outcome === 'active')),
+        )
+        reason =
+          blockedByRepro && targetHint
+            ? `Held for fail-fast bisect repro on gate "${targetHint.gate}" for ${options.targetHead.slice(0, 7)}.`
+            : `No unclaimed verification gate for ${options.targetHead.slice(0, 7)}.`
+      }
       return {
         next: 'wait' as const,
-        ...(options?.targetHead
-          ? { reason: `No unclaimed verification gate for ${options.targetHead.slice(0, 7)}.` }
-          : {}),
+        ...(reason ? { reason } : {}),
       }
     }
     const batch = queue.batches().find((b) => b.id === check.id)
@@ -2399,6 +2606,9 @@ export function takeCandidate(
               ref: 'refs/heads/bakery/check/' + batch.head,
               scope: { paths: batch.paths, devices: [] as string[], dependsOn: [] as number[] },
               commits: batch.commits,
+              ...(batch.reproHint && check.gate === batch.reproHint.gate
+                ? { bisectReproHint: batch.reproHint }
+                : {}),
               ...(consumerReq?.consumers.length
                 ? {
                     requiredConsumers: consumerReq.consumers,

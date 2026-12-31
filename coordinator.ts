@@ -6377,9 +6377,12 @@ export function dashboard(
       ? direct.batches
           .filter((b) => b.state === 'checking' && !b.blockReason && chainedBatches.has(b.id))
           .flatMap((b) => {
-            const unclaimed = b.missing.filter((g) => !b.checks.some((c) => c.gate === g && c.outcome === 'active'))
+            const unclaimedAll = b.missing.filter((g) => !b.checks.some((c) => c.gate === g && c.outcome === 'active'))
+            if (!unclaimedAll.length) return []
+            const hold = batchHoldReason(b, unclaimedAll)
+            const reproHeld = new Set(b.heldGatesForRepro ?? [])
+            const unclaimed = reproHeld.size ? unclaimedAll.filter((g) => !reproHeld.has(g)) : unclaimedAll
             if (!unclaimed.length) return []
-            const hold = batchHoldReason(b, unclaimed)
             // When isolating a broken predecessor-SHA descendant chain, keep independent `review` gates
             // running on existing batches while holding non-review platform checks on the broken chain!
             if (hold === 'predecessor_sha_failed' && !b.repair) {
@@ -7581,6 +7584,9 @@ export function dashboard(
           issues: b.issues,
           missing: b.missing,
           ...(b.repair ? { repair: true as const, repairBase: b.repairBase } : {}),
+          ...(b.bisectOf ? { bisectOf: b.bisectOf } : {}),
+          ...(b.reproHint ? { reproHint: b.reproHint } : {}),
+          ...(b.heldGatesForRepro?.length ? { heldGatesForRepro: b.heldGatesForRepro } : {}),
           ...(b.blockReason ? { blockReason: b.blockReason } : {}),
           ...(b.blockDiagnostic ? { blockDiagnostic: b.blockDiagnostic } : {}),
           ...(b.blockDiagnostics?.length ? { blockDiagnostics: b.blockDiagnostics } : {}),

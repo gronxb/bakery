@@ -8274,3 +8274,682 @@ test('activeMainWait isolates sole in-progress blocking job/step on main and thr
     assert.equal(nonTrainSupply.checksFailed, 1, 'non-train repo recognizes UPPERCASE FAILURE')
   }
 })
+
+test('bisect fail-fast reproHint gates suspect child without delaying clean sibling or reusing SHA passes, and single surviving linear bisect chain unblocks queued staging', async (t) => {
+  const { candidates: makeCandidates, takeCandidate } = await import('../candidates.ts')
+  const { integrate: runIntegrate } = await import('../landing.ts')
+  const { reservations } = await import('../queue.ts')
+
+  const repo = 'acme/widget'
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const jobs = reservations(db, repo)
+  const queue = makeCandidates(db, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+
+  const tip = '1'.repeat(40)
+  const headCombo = '2'.repeat(40)
+  const head1686 = '3'.repeat(40)
+  const head1684 = '4'.repeat(40)
+  const head1685 = '5'.repeat(40)
+
+  const makeTicket = (number: number, paths: string[]) => ({
+    repo,
+    number,
+    url: `https://github.com/${repo}/issues/${number}`,
+    title: `Issue #${number}`,
+    revision: `rev-${number}`,
+    stage: 'Todo',
+    githubStatus: 'Todo',
+    stateReason: null,
+    workflow: 'ready' as const,
+    assign: null,
+    scope: { paths, devices: [], dependsOn: [] },
+    group: 'Open' as const,
+    labels: ['bakery:ready'],
+    priority: 'P1',
+    owners: [],
+    parent: null,
+    children: 0,
+  })
+
+  const t1686 = makeTicket(1686, ['packages/signals/once.ts'])
+  const t1684 = makeTicket(1684, ['packages/docs/guide.md'])
+  const t1685 = makeTicket(1685, ['packages/ui/button.ts'])
+
+  const c1686 = jobs.claim([t1686 as never], 1686, 'host-a-1@u1', '66666666-1111-4111-8111-111111111686', 'rev-1686', t1686.scope)
+  const id1686 = queue.submit(c1686, head1686, tip, { core: false, files: ['packages/signals/once.ts'] })
+  const c1684 = jobs.claim([t1684 as never], 1684, 'host-a-2@u2', '66666666-1111-4111-8111-111111111684', 'rev-1684', t1684.scope)
+  const id1684 = queue.submit(c1684, head1684, tip, { core: false, files: ['packages/docs/guide.md'] })
+  const c1685 = jobs.claim([t1685 as never], 1685, 'host-a-3@u3', '66666666-1111-4111-8111-111111111685', 'rev-1685', t1685.scope)
+  const id1685 = queue.submit(c1685, head1685, tip, { core: false, files: ['packages/ui/button.ts'] })
+
+  // Stage combo batch [#1686, #1684] at tip.
+  const bCombo = queue.stageBatch({
+    candidateIds: [id1686, id1684],
+    parent: tip,
+    head: headCombo,
+    commits: { [id1686]: head1686, [id1684]: headCombo },
+    core: false,
+  })
+  // review blocks combo batch citing ONLY #1686's exact file packages/signals/once.ts:42!
+  const comboRev = queue.take('host-b-1@u4', '66666666-2222-4222-8222-222222221686', ['review'])!
+  queue.report('host-b-1@u4', comboRev.fence, bCombo.head, 'blocked', 1, 'once signal re-emitted', {
+    failure: { class: 'defect', test: 'once signal re-emit', location: 'packages/signals/once.ts:42' },
+  })
+
+  // Cycle 1: bisect combo -> stages BOTH #1684 (clean, no reproHint) and #1686 (suspect, reproHint=review) on tip.
+  // While the parallel fork (2 active children on tip) exists, queued #1685 MUST NOT be staged!
+  let stackSeq = 0
+  const stackByIssue = new Map<number, string>([
+    [1684, '4'.repeat(39) + 'a'],
+    [1686, '3'.repeat(39) + 'b'],
+    [1685, '5'.repeat(39) + 'c'],
+  ])
+  const mockGit = {
+    tip: () => tip,
+    tipAsync: async () => tip,
+    anchorTip: () => {},
+    anchorTipIfNewerAsync: async () => {},
+    cleanupStaleTmpPacks: () => [],
+    fetchCommit: () => {},
+    ensureLocalCommit: () => {},
+    ensureLocalCommitAsync: async () => {},
+    hasAncestor: () => true,
+    isAncestor: () => {},
+    isAncestorAsync: async () => {},
+    inspect: () => [],
+    inspectAsync: async () => [],
+    stack: (cand: { claim: { number: number } }) => stackByIssue.get(cand.claim.number) ?? String(++stackSeq).padStart(40, '9'),
+    stage: () => {},
+    prune: () => true,
+    listCheckRefs: () => [],
+    listBranchNumbers: () => [],
+    advance: () => {},
+    assembleTrain: () => '9'.repeat(40),
+    verifyMergeTreeMatches: () => true,
+    anchorSpeculativeBase: (_t: string, h: string) => h,
+    pushNewBranch: () => {},
+    deleteRemoteBranch: () => true,
+    exclusive: async <T>(fn: () => Promise<T>) => fn(),
+  }
+
+  await runIntegrate(queue, mockGit as never, async () => {}, {
+    pipelineDepth: 3,
+    maxBatchSize: 3,
+    maxAutoRework: 2,
+    targetChecks: async () => ({ sha: tip, state: 'pending' }),
+  })
+  const b1684 = queue.batches().find((b) => b.state === 'checking' && b.issues.includes(1684))!
+  const b1686 = queue.batches().find((b) => b.state === 'checking' && b.issues.includes(1686))!
+  assert.ok(b1684 && b1686, 'both bisect halves staged on tip')
+  assert.equal(b1684.reproHint, undefined, 'clean sibling #1684 gets no reproHint')
+  assert.equal(b1686.reproHint?.gate, 'review', 'suspect #1686 gets review reproHint')
+  assert.equal(b1686.reproHint?.test, 'once signal re-emit')
+  assert.deepEqual(b1686.reproHint?.matchedIssues, [1686])
+  assert.equal(queue.list().find((c) => c.id === id1685)?.state, 'queued', '#1685 stays queued during branching bisect fork')
+
+  // Status clearly reports heldGatesForRepro on suspect #1686.
+  const stFork = queue.status()
+  const st1686 = stFork.batches.find((b) => b.id === b1686.id)!
+  assert.deepEqual(st1686.heldGatesForRepro, ['linux', 'macos', 'windows'])
+
+  // Expensive OS gate (macos) targeting suspect #1686 MUST wait while review reproHint is pending!
+  const blockedOsTake = takeCandidate(queue, 'host-d-1@u5', '66666666-3333-4333-8333-333333331686', ['macos'], undefined, undefined, {
+    targetHead: b1686.head,
+  })
+  assert.equal(blockedOsTake.next, 'wait', 'expensive OS gate must not start on suspect #1686 before review repro runs')
+
+  // Meanwhile clean sibling #1684 runs all 3 OS/review gates in parallel immediately (3/4 pass, macos pending)!
+  const cleanLin = takeCandidate(queue, 'host-b-2@u6', '66666666-3333-4333-8333-333333331684', ['linux'])
+  assert.equal(cleanLin.next, 'verify')
+  if (cleanLin.next === 'verify') {
+    assert.equal(cleanLin.candidate?.head, b1684.head)
+    assert.equal('bisectReproHint' in (cleanLin.candidate ?? {}), false)
+    queue.report('host-b-2@u6', cleanLin.check.fence, b1684.head, 'pass', 10, 'linux ok')
+  }
+  const cleanWin = takeCandidate(queue, 'host-c-1@u7', '66666666-3333-4333-8333-333333331685', ['windows'])
+  assert.equal(cleanWin.next, 'verify')
+  if (cleanWin.next === 'verify') {
+    assert.equal(cleanWin.candidate?.head, b1684.head)
+    queue.report('host-c-1@u7', cleanWin.check.fence, b1684.head, 'pass', 10, 'windows ok')
+  }
+  const cleanRev = takeCandidate(queue, 'host-c-2@u8', '66666666-3333-4333-8333-333333331687', ['review'], undefined, undefined, {
+    targetHead: b1684.head,
+  })
+  assert.equal(cleanRev.next, 'verify')
+  if (cleanRev.next === 'verify') queue.report('host-c-2@u8', cleanRev.check.fence, b1684.head, 'pass', 4, 'review ok')
+
+  // Suspect #1686 receives review + bisectReproHint -> reproduces the exact defect immediately with ZERO OS gates run!
+  const suspectRev = takeCandidate(queue, 'host-b-3@u9', '66666666-3333-4333-8333-333333331688', ['review'], undefined, undefined, {
+    targetHead: b1686.head,
+  })
+  assert.equal(suspectRev.next, 'verify')
+  assert.equal(suspectRev.next === 'verify' && suspectRev.candidate?.bisectReproHint?.test, 'once signal re-emit')
+  assert.equal(suspectRev.next === 'verify' && suspectRev.candidate?.bisectReproHint?.location, 'packages/signals/once.ts:42')
+  if (suspectRev.next === 'verify') {
+    queue.report('host-b-3@u9', suspectRev.check.fence, b1686.head, 'blocked', 1, 'reproduced once signal bug on #1686 alone', {
+      failure: { class: 'defect', test: 'once signal re-emit', location: 'packages/signals/once.ts:42' },
+    })
+  }
+  assert.equal(
+    queue.receipts().some((r) => r.id === b1686.id && r.gate !== 'review'),
+    false,
+    'zero expensive OS checks were ever wasted on faulty #1686',
+  )
+
+  // Cycle 2: #1686 is isolated & auto-requeued (withdrawn), pendingBisects=0, single healthy survivor #1684 (3/4 pass)
+  // forms a non-branching linear chain on tip -> queued #1685 MUST now stage immediately behind #1684!
+  await runIntegrate(queue, mockGit as never, async () => {}, {
+    pipelineDepth: 3,
+    maxBatchSize: 3,
+    maxAutoRework: 2,
+    targetChecks: async () => ({ sha: tip, state: 'pending' }),
+  })
+  assert.equal(queue.list().find((c) => c.id === id1686)?.state, 'withdrawn', '#1686 isolated & auto-reworked')
+  const b1685 = queue.batches().find((b) => b.state === 'checking' && b.issues.includes(1685))
+  assert.ok(b1685, 'queued #1685 stages immediately behind single healthy surviving bisect batch #1684')
+  assert.equal(b1685.parent, b1684.head, '#1685 stacks cleanly onto surviving #1684')
+
+  // Part 2: Prove zero SHA pass reuse AND unconfirmed-suspect linear guard:
+  // In a fresh DB, when suspect #1686 is the ONLY surviving bisect batch with pending reproHint (review),
+  // #1685 MUST NOT stack behind unconfirmed #1686; and once review PASSES on #1686's new SHA,
+  // ALL remaining OS gates (linux/macos/windows) unlock fresh on #1686 AND #1685 can stage!
+  {
+    const db2 = new DatabaseSync(':memory:')
+    t.after(() => db2.close())
+    const jobs2 = reservations(db2, repo)
+    const q2 = makeCandidates(db2, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+    const cS = jobs2.claim([t1686 as never], 1686, 'host-a-1@u1', '77777777-1111-4111-8111-111111111686', 'rev-1686', t1686.scope)
+    const idS = q2.submit(cS, head1686, tip, { core: false, files: ['packages/signals/once.ts'] })
+    const cQ = jobs2.claim([t1685 as never], 1685, 'host-a-3@u3', '77777777-1111-4111-8111-111111111685', 'rev-1685', t1685.scope)
+    const idQ = q2.submit(cQ, head1685, tip, { core: false, files: ['packages/ui/button.ts'] })
+    const bS = q2.stageBatch({
+      candidateIds: [idS],
+      parent: tip,
+      head: head1686,
+      commits: { [idS]: head1686 },
+      core: false,
+      bisectOf: 'old-combo',
+      reproHint: {
+        gate: 'review',
+        failedBatchId: 'old-combo',
+        failedBatchHead: headCombo,
+        test: 'once signal re-emit',
+        location: 'packages/signals/once.ts:42',
+        matchedFiles: ['packages/signals/once.ts'],
+        matchedIssues: [1686],
+      },
+    })
+    // Before review passes on suspect bS: #1685 stays queued (do not stack onto unconfirmed suspect!)
+    await runIntegrate(q2, mockGit as never, async () => {}, {
+      pipelineDepth: 3,
+      maxBatchSize: 3,
+      targetChecks: async () => ({ sha: tip, state: 'pending' }),
+    })
+    assert.equal(q2.list().find((c) => c.id === idQ)?.state, 'queued', 'queued #1685 does not stack onto unconfirmed suspect bisect')
+
+    // Now review PASSES on bS's new SHA -> linux/macos/windows all unlock fresh AND #1685 stages behind bS!
+    const revPass = takeCandidate(q2, 'host-b-1@u4', '77777777-2222-4222-8222-222222221686', ['review'])
+    assert.equal(revPass.next, 'verify')
+    if (revPass.next === 'verify') q2.report('host-b-1@u4', revPass.check.fence, bS.head, 'pass', 5, 'review passed on isolated SHA')
+    const macAfterPass = takeCandidate(q2, 'host-d-1@u5', '77777777-3333-4333-8333-333333331686', ['macos'])
+    assert.equal(macAfterPass.next, 'verify', 'OS gate unlocks fresh on exact new SHA once reproHint gate passes')
+    assert.deepEqual(q2.missingFor(bS), ['linux', 'macos', 'windows'], 'no pass evidence reused from old combo SHA')
+    await runIntegrate(q2, mockGit as never, async () => {}, {
+      pipelineDepth: 3,
+      maxBatchSize: 3,
+      targetChecks: async () => ({ sha: tip, state: 'pending' }),
+    })
+    assert.equal(
+      q2.batches().some((b) => b.state === 'checking' && b.parent === bS.head && b.issues.includes(1685)),
+      true,
+      'once reproHint gate passes, #1685 stages behind confirmed linear survivor',
+    )
+  }
+})
+
+test('bisect reproHint and linear survivor fail-closed edge cases: pending-main filter, dashboard/metrics visibility, recover, pipelineDepth=1, and 4th-gate failure', async (t) => {
+  const { candidates: makeCandidates, takeCandidate } = await import('../candidates.ts')
+  const { dashboard } = await import('../coordinator.ts')
+  const { integrate: runIntegrate } = await import('../landing.ts')
+  const { reservations } = await import('../queue.ts')
+
+  const repo = 'acme/widget'
+  const tip = 'a'.repeat(40)
+  const makeTicket = (number: number, paths: string[]) => ({
+    repo,
+    number,
+    url: `https://github.com/${repo}/issues/${number}`,
+    title: `Issue #${number}`,
+    revision: `rev-${number}`,
+    stage: 'Todo',
+    githubStatus: 'Todo',
+    stateReason: null,
+    workflow: 'ready' as const,
+    assign: null,
+    scope: { paths, devices: [], dependsOn: [] },
+    group: 'Open' as const,
+    labels: ['bakery:ready'],
+    priority: 'P1',
+    owners: [],
+    parent: null,
+    children: 0,
+  })
+  const makeMockGit = (stackFn: (cand: { claim: { number: number } }, parent: string) => string) => ({
+    tip: () => tip,
+    tipAsync: async () => tip,
+    anchorTip: () => {},
+    anchorTipIfNewerAsync: async () => {},
+    cleanupStaleTmpPacks: () => [],
+    fetchCommit: () => {},
+    ensureLocalCommit: () => {},
+    ensureLocalCommitAsync: async () => {},
+    hasAncestor: () => true,
+    isAncestor: () => {},
+    isAncestorAsync: async () => {},
+    inspect: () => [],
+    inspectAsync: async () => [],
+    stack: stackFn,
+    stage: () => {},
+    prune: () => true,
+    listCheckRefs: () => [],
+    listBranchNumbers: () => [],
+    advance: () => {},
+    assembleTrain: () => 'f'.repeat(40),
+    verifyMergeTreeMatches: () => true,
+    anchorSpeculativeBase: (_t: string, h: string) => h,
+    pushNewBranch: () => {},
+    deleteRemoteBranch: () => true,
+    exclusive: async <T>(fn: () => Promise<T>) => fn(),
+  })
+
+  // 1 & 2 & 4: Pending-main mainBatchFilter (`unclaimed.length > 1`), dashboard dispatchPlan/visibility,
+  // queue.metrics() heldVerifications/bottleneck, targetHead wait reason, and release/recover keeping OS gates held.
+  {
+    const db = new DatabaseSync(':memory:')
+    t.after(() => db.close())
+    const jobs = reservations(db, repo)
+    const q = makeCandidates(db, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+
+    const t1686 = makeTicket(1686, ['packages/signals/once.ts'])
+    const t1684 = makeTicket(1684, ['packages/docs/guide.md'])
+    const head1686 = '1'.repeat(39) + '6'
+    const head1684 = '1'.repeat(39) + '4'
+    const c1686 = jobs.claim([t1686 as never], 1686, 'host-a-1@u1', '88888888-1111-4111-8111-111111111686', 'rev-1686', t1686.scope)
+    const id1686 = q.submit(c1686, head1686, tip, { core: false, files: ['packages/signals/once.ts'] })
+    const c1684 = jobs.claim([t1684 as never], 1684, 'host-a-2@u2', '88888888-1111-4111-8111-111111111684', 'rev-1684', t1684.scope)
+    const id1684 = q.submit(c1684, head1684, tip, { core: false, files: ['packages/docs/guide.md'] })
+
+    const b1686 = q.stageBatch({
+      candidateIds: [id1686],
+      parent: tip,
+      head: head1686,
+      commits: { [id1686]: head1686 },
+      core: false,
+      bisectOf: 'combo-1',
+      reproHint: {
+        gate: 'review',
+        failedBatchId: 'combo-1',
+        failedBatchHead: '9'.repeat(40),
+        test: 'once signal re-emit',
+        location: 'packages/signals/once.ts:42',
+        matchedFiles: ['packages/signals/once.ts'],
+        matchedIssues: [1686],
+      },
+    })
+
+    // Metrics with ONLY suspect #1686 active: review is runnableWaiting=1, OS gates are heldWaiting=1 with bisect_repro_pending,
+    // and bottleneck MUST point to review (not linux!).
+    const mOnlySuspect = q.metrics()
+    assert.equal(mOnlySuspect.gates.review.runnableWaiting, 1)
+    assert.equal(mOnlySuspect.gates.review.heldWaiting, 0)
+    assert.equal(mOnlySuspect.gates.linux.runnableWaiting, 0)
+    assert.equal(mOnlySuspect.gates.linux.heldWaiting, 1)
+    assert.equal(mOnlySuspect.gates.macos.heldWaiting, 1)
+    assert.equal(mOnlySuspect.gates.windows.heldWaiting, 1)
+    assert.equal(mOnlySuspect.heldVerifications.batches, 1)
+    assert.equal(mOnlySuspect.heldVerifications.totalChecks, 3)
+    assert.deepEqual(mOnlySuspect.heldVerifications.byGate, { linux: 1, macos: 1, windows: 1 })
+    assert.ok(mOnlySuspect.heldVerifications.reasons.includes('bisect_repro_pending'))
+    assert.match(mOnlySuspect.bottleneck, /^review verification/)
+
+    // Now stage clean sibling #1684 on tip too -> verify dashboard() under main='pending' (!ownPendingLanding):
+    // - #1686 schedules ONLY review (OS gates NOT dispatched, NOT counted in runnableVerifications)
+    // - #1684 schedules OS gates in parallel (heldNormalGates did NOT leak from #1686!)
+    // - candidates.batches exposes bisectOf, reproHint, heldGatesForRepro
+    const b1684 = q.stageBatch({
+      candidateIds: [id1684],
+      parent: tip,
+      head: head1684,
+      commits: { [id1684]: head1684 },
+      core: false,
+      bisectOf: 'combo-1',
+    })
+    const st = q.status()
+    const directSnap = {
+      ...st,
+      metrics: q.metrics(),
+      slots: [
+        { slot: 'host-b-1@u3', roles: ['review', 'linux'], active: 0, revoked: false, lastSeen: Date.now() },
+        { slot: 'host-c-1@u4', roles: ['macos', 'review'], active: 0, revoked: false, lastSeen: Date.now() },
+        { slot: 'host-d-1@u5', roles: ['windows', 'review'], active: 0, revoked: false, lastSeen: Date.now() },
+        { slot: 'host-e-1@u6', roles: ['review'], active: 0, revoked: false, lastSeen: Date.now() },
+      ],
+      continuousLanding: false,
+    } as never
+    const board = dashboard(
+      repo,
+      'local-coordinator-only',
+      { branch: 'main', main: { sha: tip, state: 'pending', count: 5, problems: [] }, truncated: false, pulls: [] as never },
+      [],
+      [],
+      4,
+      [],
+      null,
+      [],
+      directSnap,
+    )
+    // runnableVerifications = 4 gates for clean #1684 + 1 gate (review) for suspect #1686 = 5 (NOT 8!).
+    assert.equal(board.recovery.saturation.runnableVerifications, 5)
+    const dp = board.recovery.saturation.dispatchPlan ?? []
+    assert.equal(
+      dp.some((d) => d.ref === '#1686' && d.gate !== 'review'),
+      false,
+      'dashboard must never dispatch held OS gates for suspect #1686',
+    )
+    assert.ok(dp.some((d) => d.ref === '#1686' && d.gate === 'review'), 'suspect #1686 schedules review under pending main')
+    assert.ok(dp.some((d) => d.ref === '#1684' && d.gate === 'linux'), 'clean sibling #1684 schedules linux in parallel')
+    assert.ok(dp.some((d) => d.ref === '#1684' && d.gate === 'macos'), 'clean sibling #1684 schedules macos in parallel')
+    assert.ok(dp.some((d) => d.ref === '#1684' && d.gate === 'windows'), 'clean sibling #1684 schedules windows in parallel')
+    const proj1686 = board.recovery.candidates.batches.find((b) => b.id === b1686.id)!
+    assert.equal(proj1686.bisectOf, 'combo-1')
+    assert.equal(proj1686.reproHint?.gate, 'review')
+    assert.deepEqual(proj1686.heldGatesForRepro, ['linux', 'macos', 'windows'])
+    assert.equal(proj1686.heldForMainCi, false)
+
+    // Pending-main mainBatchFilter (`unclaimed.length > 1`) MUST allow claiming review on suspect #1686!
+    const pendingMainBatchFilter = (b: { repair?: boolean }, unclaimed: readonly string[]) =>
+      !b.repair && unclaimed.length > 1
+    const osWait = takeCandidate(
+      q,
+      'host-c-1@u4',
+      '88888888-2222-4222-8222-222222221686',
+      ['macos'],
+      pendingMainBatchFilter as never,
+      undefined,
+      { targetHead: b1686.head },
+    )
+    assert.equal(osWait.next, 'wait')
+    if (osWait.next === 'wait') {
+      assert.match(osWait.reason ?? '', /Held for fail-fast bisect repro on gate "review"/)
+    }
+    const revClaim = takeCandidate(
+      q,
+      'host-e-1@u6',
+      '88888888-3333-4333-8333-333333331686',
+      ['review'],
+      pendingMainBatchFilter as never,
+      undefined,
+      { targetHead: b1686.head },
+    )
+    assert.equal(revClaim.next, 'verify', 'pending-main filter must NOT starve reproHint.gate as fake final gate')
+    if (revClaim.next === 'verify') {
+      assert.equal(revClaim.candidate?.bisectReproHint?.gate, 'review')
+      // Release/recover review without verdict -> OS gates stay held AND review is re-claimable with bisectReproHint!
+      q.recover('host-e-1@u6', revClaim.check.request)
+    }
+    const osStillHeld = takeCandidate(
+      q,
+      'host-c-1@u4',
+      '88888888-4444-4444-8444-444444441686',
+      ['macos'],
+      pendingMainBatchFilter as never,
+      undefined,
+      { targetHead: b1686.head },
+    )
+    assert.equal(osStillHeld.next, 'wait', 'OS gates stay held after review is released without verdict')
+    const revReclaim = takeCandidate(
+      q,
+      'host-e-1@u6',
+      '88888888-5555-4555-8555-555555551686',
+      ['review'],
+      pendingMainBatchFilter as never,
+      undefined,
+      { targetHead: b1686.head },
+    )
+    assert.equal(revReclaim.next, 'verify', 'review re-claimable after release')
+    if (revReclaim.next === 'verify') {
+      assert.equal(revReclaim.candidate?.bisectReproHint?.test, 'once signal re-emit')
+      q.report('host-e-1@u6', revReclaim.check.fence, b1686.head, 'pass', 4, 'review passed')
+    }
+    // Pass linux & macos so only 1 gate (windows) truly remains -> pending-main final-gate hold STILL triggers!
+    const lPass = takeCandidate(q, 'host-b-1@u3', '88888888-6666-4666-8666-666666661686', ['linux'], pendingMainBatchFilter as never, undefined, { targetHead: b1686.head })
+    assert.equal(lPass.next, 'verify')
+    if (lPass.next === 'verify') q.report('host-b-1@u3', lPass.check.fence, b1686.head, 'pass', 4, 'linux ok')
+    const mPass = takeCandidate(q, 'host-c-1@u4', '88888888-7777-4777-8777-777777771686', ['macos'], pendingMainBatchFilter as never, undefined, { targetHead: b1686.head })
+    assert.equal(mPass.next, 'verify')
+    if (mPass.next === 'verify') q.report('host-c-1@u4', mPass.check.fence, b1686.head, 'pass', 4, 'macos ok')
+    const finalGateHeld = takeCandidate(q, 'host-d-1@u5', '88888888-8888-4888-8888-888888881686', ['windows'], pendingMainBatchFilter as never, undefined, { targetHead: b1686.head })
+    assert.equal(finalGateHeld.next, 'wait', 'final-gate hold still triggers once only 1 gate truly remains')
+    assert.ok(b1684.id)
+  }
+
+  // 3: deriveHalfReproHint fail-closed negatives
+  for (const scenario of [
+    'non_defect',
+    'predecessor_sha',
+    'empty_sibling_footprint',
+    'root_sibling_scope',
+    'glob_sibling_scope',
+    'overlapping_sibling',
+  ] as const) {
+    const db = new DatabaseSync(':memory:')
+    t.after(() => db.close())
+    const jobs = reservations(db, repo)
+    const q = makeCandidates(db, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+
+    const tA = makeTicket(101, ['packages/signals/once.ts'])
+    const tB = makeTicket(102, ['packages/docs/guide.md'])
+    const cA = jobs.claim([tA as never], 101, 'host-a-1@u1', '99999999-1111-4111-8111-111111110101', 'rev-101', tA.scope)
+    const idA = q.submit(cA, '2'.repeat(39) + '1', tip, { core: false, files: ['packages/signals/once.ts'] })
+    const cB = jobs.claim([tB as never], 102, 'host-a-2@u2', '99999999-1111-4111-8111-111111110102', 'rev-102', tB.scope)
+    const idB = q.submit(cB, '2'.repeat(39) + '2', tip, {
+      core: false,
+      files: scenario === 'overlapping_sibling' ? ['packages/signals/once.ts'] : ['packages/docs/guide.md'],
+    })
+    if (
+      scenario === 'empty_sibling_footprint' ||
+      scenario === 'root_sibling_scope' ||
+      scenario === 'glob_sibling_scope' ||
+      scenario === 'overlapping_sibling'
+    ) {
+      const row = db.prepare('SELECT payload FROM candidates WHERE repo=? AND id=?').get(repo, idB) as { payload: string }
+      const parsed = JSON.parse(row.payload)
+      if (scenario === 'empty_sibling_footprint') {
+        parsed.claim.scope.paths = []
+        parsed.files = []
+      } else if (scenario === 'root_sibling_scope') {
+        parsed.claim.scope.paths = ['.']
+      } else if (scenario === 'glob_sibling_scope') {
+        parsed.claim.scope.paths = ['packages/**']
+      } else if (scenario === 'overlapping_sibling') {
+        parsed.claim.scope.paths = ['packages/signals/once.ts']
+      }
+      db.prepare('UPDATE candidates SET payload=? WHERE repo=? AND id=?').run(JSON.stringify(parsed), repo, idB)
+    }
+    const bCombo = q.stageBatch({
+      candidateIds: [idA, idB],
+      parent: tip,
+      head: '2'.repeat(39) + '0',
+      commits: { [idA]: '2'.repeat(39) + '1', [idB]: '2'.repeat(39) + '0' },
+      core: false,
+    })
+    const rev = q.take('host-b-1@u3', '99999999-2222-4222-8222-222222220101', ['review'])!
+    q.report('host-b-1@u3', rev.fence, bCombo.head, 'blocked', 1, 'blocked', {
+      failure: {
+        class: scenario === 'non_defect' ? 'environment' : 'defect',
+        test: 'once signal re-emit',
+        location: 'packages/signals/once.ts:42',
+        ...(scenario === 'predecessor_sha' ? { predecessorSha: tip } : {}),
+      },
+    })
+    const res = q.bisect(bCombo.id)
+    assert.equal(res.action, 'bisected', `scenario ${scenario} bisects`)
+    const groups = q.bisects()
+    assert.equal(
+      groups.every((g) => g.reproHint === undefined),
+      true,
+      `scenario ${scenario} must fail closed with no reproHint`,
+    )
+  }
+
+  // 5: pipelineDepth=1 bisect ordering (innocent #1684 stages first, suspect #1686 waits in pendingBisects, #1685 stays blocked)
+  {
+    const db = new DatabaseSync(':memory:')
+    t.after(() => db.close())
+    const jobs = reservations(db, repo)
+    const q = makeCandidates(db, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+    const t1686 = makeTicket(1686, ['packages/signals/once.ts'])
+    const t1684 = makeTicket(1684, ['packages/docs/guide.md'])
+    const t1685 = makeTicket(1685, ['packages/ui/button.ts'])
+    const c1686 = jobs.claim([t1686 as never], 1686, 'host-a-1@u1', 'aaaaaaaa-1111-4111-8111-111111111686', 'rev-1686', t1686.scope)
+    const id1686 = q.submit(c1686, '3'.repeat(39) + '6', tip, { core: false, files: ['packages/signals/once.ts'] })
+    const c1684 = jobs.claim([t1684 as never], 1684, 'host-a-2@u2', 'aaaaaaaa-1111-4111-8111-111111111684', 'rev-1684', t1684.scope)
+    const id1684 = q.submit(c1684, '3'.repeat(39) + '4', tip, { core: false, files: ['packages/docs/guide.md'] })
+    const c1685 = jobs.claim([t1685 as never], 1685, 'host-a-3@u3', 'aaaaaaaa-1111-4111-8111-111111111685', 'rev-1685', t1685.scope)
+    const id1685 = q.submit(c1685, '3'.repeat(39) + '5', tip, { core: false, files: ['packages/ui/button.ts'] })
+    const bCombo = q.stageBatch({
+      candidateIds: [id1686, id1684],
+      parent: tip,
+      head: '3'.repeat(39) + '0',
+      commits: { [id1686]: '3'.repeat(39) + '6', [id1684]: '3'.repeat(39) + '0' },
+      core: false,
+    })
+    const rev = q.take('host-b-1@u4', 'aaaaaaaa-2222-4222-8222-222222221686', ['review'])!
+    q.report('host-b-1@u4', rev.fence, bCombo.head, 'blocked', 1, 'once bug', {
+      failure: { class: 'defect', test: 'once', location: 'packages/signals/once.ts:42' },
+    })
+    let seq = 0
+    await runIntegrate(
+      q,
+      makeMockGit(() => String(++seq).padStart(40, '4')) as never,
+      async () => {},
+      { pipelineDepth: 1, maxBatchSize: 3, targetChecks: async () => ({ sha: tip, state: 'pending' }) },
+    )
+    const active = q.batches().filter((b) => b.state === 'checking')
+    assert.equal(active.length, 1, 'pipelineDepth=1 stages only 1 bisect group')
+    assert.deepEqual(active[0].issues, [1684], 'innocent #1684 stages first ahead of suspect #1686')
+    assert.equal(q.bisects().length, 1, 'suspect #1686 remains in pendingBisects')
+    assert.equal(q.bisects()[0].reproHint?.gate, 'review')
+    assert.equal(q.list().find((c) => c.id === id1685)?.state, 'queued', 'queued #1685 stays blocked while pendingBisects > 0')
+  }
+
+  // 6: Multi-level chain (tip -> verified B0 -> [#1686, #1684]) + surviving #1684 failing 4th gate after #1685 stages
+  // and passes a gate on #1684.head -> #1685 supersedes cleanly onto B0 with zero SHA pass reuse!
+  {
+    const db = new DatabaseSync(':memory:')
+    t.after(() => db.close())
+    const jobs = reservations(db, repo)
+    const q = makeCandidates(db, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+
+    const tB0 = makeTicket(1680, ['packages/base/init.ts'])
+    const t1686 = makeTicket(1686, ['packages/signals/once.ts'])
+    const t1684 = makeTicket(1684, ['packages/docs/guide.md'])
+    const t1685 = makeTicket(1685, ['packages/ui/button.ts'])
+
+    const cB0 = jobs.claim([tB0 as never], 1680, 'host-a-0@u0', 'bbbbbbbb-1111-4111-8111-111111111680', 'rev-1680', tB0.scope)
+    const idB0 = q.submit(cB0, '5'.repeat(39) + '0', tip, { core: false, files: ['packages/base/init.ts'] })
+    const c1686 = jobs.claim([t1686 as never], 1686, 'host-a-1@u1', 'bbbbbbbb-1111-4111-8111-111111111686', 'rev-1686', t1686.scope)
+    const id1686 = q.submit(c1686, '5'.repeat(39) + '6', tip, { core: false, files: ['packages/signals/once.ts'] })
+    const c1684 = jobs.claim([t1684 as never], 1684, 'host-a-2@u2', 'bbbbbbbb-1111-4111-8111-111111111684', 'rev-1684', t1684.scope)
+    const id1684 = q.submit(c1684, '5'.repeat(39) + '4', tip, { core: false, files: ['packages/docs/guide.md'] })
+    const c1685 = jobs.claim([t1685 as never], 1685, 'host-a-3@u3', 'bbbbbbbb-1111-4111-8111-111111111685', 'rev-1685', t1685.scope)
+    const id1685 = q.submit(c1685, '5'.repeat(39) + '5', tip, { core: false, files: ['packages/ui/button.ts'] })
+
+    // B0 sits verified on tip (all 4 gates pass, held on pending main CI).
+    const b0 = q.stageBatch({
+      candidateIds: [idB0],
+      parent: tip,
+      head: '6'.repeat(39) + '0',
+      commits: { [idB0]: '6'.repeat(39) + '0' },
+      core: false,
+    })
+    for (const [idx, g] of (['review', 'linux', 'macos', 'windows'] as const).entries()) {
+      const r = q.take(`host-v-${idx}@uv${idx}`, `bbbbbbbb-2222-4222-8222-22222222000${idx}`, [g])!
+      q.report(`host-v-${idx}@uv${idx}`, r.fence, b0.head, 'pass', 4, `${g} ok`)
+    }
+
+    // Speculative combo [#1686, #1684] sits on verified B0 and fails review on #1686's file.
+    const bCombo = q.stageBatch({
+      candidateIds: [id1686, id1684],
+      parent: b0.head,
+      head: '6'.repeat(39) + 'c',
+      commits: { [id1686]: '6'.repeat(39) + '6', [id1684]: '6'.repeat(39) + 'c' },
+      core: false,
+    })
+    const revCombo = q.take('host-b-1@u4', 'bbbbbbbb-3333-4333-8333-333333331686', ['review'])!
+    q.report('host-b-1@u4', revCombo.fence, bCombo.head, 'blocked', 1, 'once bug', {
+      failure: { class: 'defect', test: 'once', location: 'packages/signals/once.ts:42' },
+    })
+
+    let seq = 0
+    const mockGit = makeMockGit((cand, parent) => `${parent.slice(0, 2)}${cand.claim.number}${String(++seq).padStart(34, '7')}`)
+
+    // Step A: Bisect on verified B0.head -> fork [#1684, #1686] on B0.head keeps #1685 queued.
+    await runIntegrate(q, mockGit as never, async () => {}, {
+      pipelineDepth: 4,
+      maxBatchSize: 3,
+      maxAutoRework: 2,
+      targetChecks: async () => ({ sha: tip, state: 'pending' }),
+    })
+    const b1684 = q.batches().find((b) => b.state === 'checking' && b.issues.includes(1684))!
+    const b1686 = q.batches().find((b) => b.state === 'checking' && b.issues.includes(1686))!
+    assert.equal(b1684.parent, b0.head)
+    assert.equal(b1686.parent, b0.head)
+    assert.equal(q.list().find((c) => c.id === id1685)?.state, 'queued', 'fork on B0 blocks #1685')
+
+    // Step B: #1686 fails review and is withdrawn -> linear chain tip -> B0 -> #1684 lets #1685 stage onto #1684!
+    const rev1686 = q.take('host-b-2@u5', 'bbbbbbbb-4444-4444-8444-444444441686', ['review'], undefined, undefined, {
+      targetHead: b1686.head,
+    })!
+    q.report('host-b-2@u5', rev1686.fence, b1686.head, 'blocked', 1, 'confirmed bug')
+    await runIntegrate(q, mockGit as never, async () => {}, {
+      pipelineDepth: 4,
+      maxBatchSize: 3,
+      maxAutoRework: 2,
+      targetChecks: async () => ({ sha: tip, state: 'pending' }),
+    })
+    const b1685First = q.batches().find((b) => b.state === 'checking' && b.issues.includes(1685))!
+    assert.ok(b1685First, '#1685 stages onto surviving #1684 in multi-level linear chain tip -> B0 -> #1684')
+    assert.equal(b1685First.parent, b1684.head)
+
+    // Pass review on #1685First (on #1684.head), then have #1684 fail its 4th gate (macos)!
+    const r1685 = q.take('host-b-3@u6', 'bbbbbbbb-5555-4555-8555-555555551685', ['review'], undefined, undefined, {
+      targetHead: b1685First.head,
+    })!
+    q.report('host-b-3@u6', r1685.fence, b1685First.head, 'pass', 4, 'review ok on #1684.head')
+    const m1684 = q.take('host-c-1@u7', 'bbbbbbbb-6666-4666-8666-666666661684', ['macos'], undefined, undefined, {
+      targetHead: b1684.head,
+    })!
+    q.report('host-c-1@u7', m1684.fence, b1684.head, 'blocked', 1, 'macos defect on #1684')
+
+    // Step C: #1684 isolates & supersedes downstream #1685First; #1685 restages fresh onto B0.head with ZERO SHA pass reuse!
+    await runIntegrate(q, mockGit as never, async () => {}, {
+      pipelineDepth: 4,
+      maxBatchSize: 3,
+      maxAutoRework: 2,
+      targetChecks: async () => ({ sha: tip, state: 'pending' }),
+    })
+    assert.equal(q.batches().find((b) => b.id === b1685First.id)?.state, 'superseded')
+    const b1685Second = q.batches().find((b) => b.state === 'checking' && b.issues.includes(1685))!
+    assert.ok(b1685Second, '#1685 restages cleanly onto B0 after surviving #1684 fails its 4th gate')
+    assert.notEqual(b1685Second.id, b1685First.id)
+    assert.notEqual(b1685Second.head, b1685First.head)
+    assert.equal(b1685Second.parent, b0.head)
+    assert.deepEqual(
+      q.missingFor(b1685Second),
+      ['review', 'linux', 'macos', 'windows'],
+      'zero SHA pass reuse after surviving bisect parent fails 4th gate',
+    )
+  }
+})

@@ -8,12 +8,16 @@ import {
   CandidateInvalidError,
   MergeConflictError,
   hasNonDefectBlockDiagnostic,
+  normalizeComparablePath,
+  normalizeFailureLocationFile,
   slotLabel,
   type Batch,
+  type BisectReproHint,
   type Candidate,
   type Receipt,
   type candidates,
 } from './candidates.ts'
+export { normalizeFailureLocationFile } from './candidates.ts'
 import { pathMatches, type Claim } from './queue.ts'
 import { fleetRoleSchema, repoPolicyFields, resolveGates } from './repoPolicy.ts'
 import { slotHost } from './telemetry.ts'
@@ -735,33 +739,6 @@ export function reapOrphanCheckRefs(
   return { ...diagnosis, pruned, failed }
 }
 
-function normalizeComparablePath(raw: string | undefined): string | null {
-  if (typeof raw !== 'string') return null
-  const trimmed = raw.trim()
-  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null
-  const clean = trimmed
-    .replaceAll('\\', '/')
-    .replace(/^(?:\.\/|\/)+/, '')
-    .replace(/\/+$/, '')
-  if (!clean || clean === '.' || clean.includes('*') || clean.includes('?')) return null
-  const segments = clean.split('/')
-  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) return null
-  return clean.normalize().toLowerCase()
-}
-
-export function normalizeFailureLocationFile(location: string | undefined): string | null {
-  if (typeof location !== 'string') return null
-  const trimmed = location.trim()
-  if (!trimmed || /\s/.test(trimmed) || /[\x00-\x1f\x7f]/.test(trimmed)) return null
-  const stripped = trimmed
-    .replaceAll('\\', '/')
-    .replace(/^(?:\.\/)+/, '')
-    .replace(/(?::\d+(?:[:,-]\d+)*|#L\d+(?:-L\d+)?)$/i, '')
-    .replace(/\/+$/, '')
-  if (!stripped || stripped.startsWith('/')) return null
-  return normalizeComparablePath(stripped)
-}
-
 // Fail-closed heuristic guard for early singleton rework separation behind an unverified predecessor.
 // Only returns true when all blocked receipts corroborate an exact self-owned file, the entire
 // singleton footprint is strictly disjoint from every unverified predecessor's files/scopes (failing
@@ -1316,7 +1293,14 @@ async function cycle(
   const tryStageGroup = async (
     groupIds: string[],
     parent: string,
-    opts: { core?: boolean; repair?: boolean; repairBase?: string; bisectOf?: string; bisectGroupId?: string },
+    opts: {
+      core?: boolean
+      repair?: boolean
+      repairBase?: string
+      bisectOf?: string
+      bisectGroupId?: string
+      reproHint?: BisectReproHint
+    },
   ) => {
     const allById = new Map(queue.list().map((c) => [c.id, c]))
     const chosen: Candidate[] = []
@@ -1369,6 +1353,7 @@ async function cycle(
       ...(opts.repair ? { repair: true, repairBase: opts.repairBase } : {}),
       bisectOf: opts.bisectOf,
       bisectGroupId: opts.bisectGroupId,
+      ...(opts.reproHint ? { reproHint: opts.reproHint } : {}),
     })
     staged.push(batch)
     return batch
@@ -1427,6 +1412,7 @@ async function cycle(
     await tryStageGroup(group.candidateIds, bisectParent, {
       bisectOf: group.parentBatchId,
       bisectGroupId: group.id,
+      ...(group.reproHint ? { reproHint: group.reproHint } : {}),
     })
   }
 
@@ -1451,12 +1437,42 @@ async function cycle(
         lastTipCheck.sha === tip &&
         ['failed', 'cancelled', 'action_required'].includes(lastTipCheck.state)),
   )
+  const hasBranchingOrUnconfirmedBisect = () => {
+    const active = queue.batches().filter((b) => b.state === 'checking' || b.state === 'publishing')
+    if (!active.length) return false
+    const children = new Map<string, Batch[]>()
+    for (const b of active) {
+      const list = children.get(b.parent) ?? []
+      list.push(b)
+      children.set(b.parent, list)
+    }
+    // Walk strictly linear chain from tip: block staging whenever any fork (>1 active child),
+    // cycle, orphan branch, publishing batch, or unconfirmed suspect bisect (pending reproHint gate) exists.
+    // A single healthy non-branching surviving bisect batch (e.g. #1684 3/4 pass after #1686 isolated)
+    // forms a unique linear chain from tip, so queued candidates (#1685) stage behind it immediately.
+    let cur = tip
+    let visited = 0
+    const seen = new Set<string>([tip])
+    while (true) {
+      const next = children.get(cur)
+      if (!next || !next.length) break
+      if (next.length > 1) return true
+      const b = next[0]
+      if (seen.has(b.head) || b.state === 'publishing') return true
+      if (b.bisectOf && b.reproHint && queue.missingFor(b).includes(b.reproHint.gate)) return true
+      seen.add(b.head)
+      visited++
+      cur = b.head
+    }
+    return visited !== active.length
+  }
   const hasBlockingChainState = () =>
     tipBlocksNormalStaging ||
     queue.bisects().length > 0 ||
     queue.batches().some(
-      (b) => (b.state === 'checking' || b.state === 'publishing') && (b.bisectOf || b.blockReason || b.repair),
-    )
+      (b) => (b.state === 'checking' || b.state === 'publishing') && (b.blockReason || b.repair),
+    ) ||
+    hasBranchingOrUnconfirmedBisect()
 
   while (!hasBlockingChainState()) {
     const checking = queue.batches().filter((b) => b.state === 'checking' && !b.repair)
