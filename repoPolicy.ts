@@ -219,6 +219,7 @@ export const repoPolicyFields = {
   trainPipelineDepth: z.number().int().min(1).max(12).optional(),
   trainContinuousLanding: z.boolean().optional(),
   trainBisectOnFailure: z.boolean().optional(),
+  trainMaxConsecutiveBeforeDirect: z.number().int().min(1).max(20).optional(),
   deviceRules: z.array(deviceRuleSchema).max(32).optional(),
   workflowLifecycle: z.boolean().optional(),
   statusWrite: z.boolean().optional(),

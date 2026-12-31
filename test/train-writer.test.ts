@@ -711,7 +711,7 @@ test('stepTrain skips occupied remote train numbers, only CAS-deletes refs it pu
   assert.equal(restagedNewHead.run.riders[0].head, updatedHead)
 })
 
-test('activeTrainHold holds both normal and direct-repair landings inside git.exclusive while keeping speculative staging running', async (t) => {
+test('activeTrainHold holds normal landing & doomed old-base direct staging, preserves direct-repair hold, and immediately resumes staging once train finishes', async (t) => {
   const { candidates } = await import('../candidates.ts')
   const { integrate } = await import('../landing.ts')
   const { reservations } = await import('../queue.ts')
@@ -759,7 +759,8 @@ test('activeTrainHold holds both normal and direct-repair landings inside git.ex
   const rows = [makeRow(10, 'src/a.ts'), makeRow(11, 'src/b.ts')]
 
   // Case 1: Normal front batch is 100% gate-verified, second candidate is queued, and train/260 is active.
-  // Direct integrate MUST hold landing (never call advance) AND keep speculative staging running behind the hold!
+  // Direct integrate MUST hold landing (never call advance) AND hold new normal staging on the doomed old base
+  // until the active official train clears, then immediately resume staging once activeTrainHold returns null!
   const cl1 = jobs.claim(rows, 10, 'slot-1', '11111111-1111-4111-8111-111111111101', 'r1', rows[0].scope)
   const cl2 = jobs.claim(rows, 11, 'slot-1', '11111111-1111-4111-8111-111111111102', 'r1', rows[1].scope)
   const c1 = queue.submit(cl1, cand1Head, tipSha)
@@ -811,22 +812,24 @@ test('activeTrainHold holds both normal and direct-repair landings inside git.ex
     pipelineDepth: 2,
     activeTrainHold: () => ({ reason: 'active_train_in_flight:train/260' }),
   })
-  // Speculative batch for c2 WAS staged behind the active-train hold (without advancing main)!
-  assert.equal(normalHold1.next, 'verify')
+  // Neither advance nor doomed speculative staging runs while train/260 is in flight!
+  assert.equal(normalHold1.next, 'wait')
+  assert.equal((normalHold1 as { reason?: string }).reason, 'active_train_in_flight:train/260')
   assert.equal(advancedCount, 0)
-  assert.deepEqual(stagedHeads, [batch2Head])
-  assert.ok(queue.batches().some((b) => b.head === batch2Head && b.parent === batch1Head))
-  // Next tick with pipeline full reports the active_train_in_flight hold and still never advances main!
-  const normalHold2 = await integrate(queue, mockGit as never, async () => {}, {
+  assert.deepEqual(stagedHeads, [], 'c2 MUST stay queued without wasted staging while official train is in flight')
+  assert.equal(queue.list().find((c) => c.claim.number === 11)?.state, 'queued')
+
+  // Once train/260 clears (activeTrainHold returns null), normal landing/staging immediately resumes!
+  const resumed = await integrate(queue, mockGit as never, async () => {}, {
     maxBatchSize: 1,
     pipelineDepth: 2,
-    activeTrainHold: () => ({ reason: 'active_train_in_flight:train/260' }),
+    activeTrainHold: () => null,
   })
-  assert.equal(normalHold2.next, 'wait')
-  assert.equal((normalHold2 as { reason?: string }).reason, 'active_train_in_flight:train/260')
-  assert.equal(advancedCount, 0)
+  assert.equal(resumed.next, 'landed')
+  assert.equal(advancedCount, 1)
 
   // Case 2: Direct repair batch on failing main MUST ALSO yield to activeTrainHold (never bypasses it!).
+  advancedCount = 0
   const db2 = new DatabaseSync(':memory:')
   t.after(() => db2.close())
   const queue2 = candidates(db2, 'acme/widget', { gates: ['review'] })
@@ -9951,4 +9954,498 @@ test('own landed repair pending tip allows 4/4 pre-verification while strictly h
   assert.equal(twoHeldBoard.recovery.saturation.runnableVerifications, 1, 'two earlier held gates must NOT drop #1688 below its 1 claimable gate')
   assert.equal((twoHeldBoard.recovery.saturation.dispatchPlan ?? []).length, 1)
   assert.equal((twoHeldBoard.recovery.saturation.dispatchPlan ?? [])[0].ref, '#1688')
+})
+
+test('Option A+B (#1696~#1698 3-train burst vs direct #1654): eliminates doomed mid-burst waste, guarantees bounded anti-starvation turn-taking across restarts/aborts/blocks, and separates official_train_landed from external_main_advance strictly by exact mergeSha', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { candidates } = await import('../candidates.ts')
+  const { integrate } = await import('../landing.ts')
+  const { reservations } = await import('../queue.ts')
+  const { row } = await import('../src/mobileData.ts')
+  const {
+    DIRECT_TURN_YIELD_MAX_MS,
+    activeTrainRun,
+    evaluateTrainDirectTurn,
+    isOfficialTrainMergedSha,
+    stepTrain,
+  } = await import('../trainWriter.ts')
+
+  const dir = mkdtempSync(join(tmpdir(), 'bakery-train-direct-ab-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'coordination.sqlite')
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+
+  const repo = 'org/repo'
+  const policy = {
+    branch: 'main',
+    directVerify: true,
+    trainPolicy: true,
+    trainExecution: true,
+    trainMaxSize: 1,
+    trainPipelineDepth: 1,
+    trainMergeMethod: 'squash' as const,
+    trainMaxConsecutiveBeforeDirect: 3,
+    trainAuthorizedActors: ['reviewer-a'],
+    deferredCheckPolicy: { checkName: 'CI gate', trainBranchPrefix: 'train/' },
+  }
+
+  const baseSha = '1000000000000000000000000000000000000000'
+  const sha1696 = '43cb452100000000000000000000000000001696'
+  const sha1697 = '43cb452200000000000000000000000000001697'
+  const sha1698 = '43cb452300000000000000000000000000001698'
+  const sha1654 = 'df81204e00000000000000000000000000001654'
+  const sha1699 = '43cb452400000000000000000000000000001699'
+  const extHumanSha = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+
+  const makeTicket = (number: number, path: string) =>
+    row({
+      number,
+      title: `Issue #${number}`,
+      state: 'open',
+      status: { name: 'Todo' },
+      updated_at: 'r1',
+      repository_url: 'https://api.github.com/repos/' + repo,
+      labels: [{ name: 'bakery:ready' }],
+      assignees: [],
+      sub_issues_summary: { total: 0 },
+      body: '```bakery\n' + JSON.stringify({ paths: [path], devices: [], dependsOn: [] }) + '\n```',
+    })
+
+  // 1. Before/After waste comparison across 3 consecutive PR trains (#1696, #1697, #1698) + queued direct #1654 + 4th PR #1699!
+  // Seed 5 pre-existing historical landed trains BEFORE #1654 is submitted (regression: real Candidate.submittedAt
+  // MUST floor the burst watermark so historical landed trains never immediately exhaust the burst budget!).
+  activeTrainRun(db, repo) // ensure train_runs table exists
+  const historicBaseMs = Date.now() - 120_000
+  for (let i = 1; i <= 5; i++) {
+    db.prepare('INSERT INTO train_runs(repo, state, payload, updated_at) VALUES(?,?,?,?)').run(
+      repo,
+      'landed',
+      JSON.stringify({ id: i, repo, state: 'landed', repair: false, mergeSha: String(i).repeat(40), riders: [] }),
+      historicBaseMs + i * 1_000,
+    )
+  }
+
+  const q = candidates(db, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+  const jobs = reservations(db, repo)
+  const t1654 = makeTicket(1654, 'src/direct-1654.ts')
+  const cl1654 = jobs.claim([t1654], 1654, 'mini-1@u1', 'req-1654', 'r1', t1654.scope!)
+  q.submit(cl1654, 'd'.repeat(40), baseSha, { core: false, files: ['src/direct-1654.ts'] })
+
+  const initialTurn = evaluateTrainDirectTurn(db, repo, { candidates: q.list(), batches: q.batches() }, policy)
+  assert.equal(initialTurn.consecutiveTrainsSinceDirect, 0, 'historical pre-submission trains must not exhaust burst budget')
+  assert.equal(initialTurn.yieldBudgetExhausted, false)
+  assert.equal(initialTurn.runTrainBeforeDirect, true)
+
+  let liveTip = baseSha
+  let nextPullNum = 500
+  const openTrainPrs = new Map<number, { head: string; ref: string; title: string; merged: boolean; mergeSha?: string }>()
+  const prDefs = [
+    { number: 1696, head: 'a'.repeat(36) + '1696', mergeSha: sha1696, file: 'src/pr1696.ts' },
+    { number: 1697, head: 'a'.repeat(36) + '1697', mergeSha: sha1697, file: 'src/pr1697.ts' },
+    { number: 1698, head: 'a'.repeat(36) + '1698', mergeSha: sha1698, file: 'src/pr1698.ts' },
+    { number: 1699, head: 'a'.repeat(36) + '1699', mergeSha: sha1699, file: 'src/pr1699.ts' },
+  ]
+  const landedPrNumbers = new Set<number>()
+  let trainHeadSeq = 1
+  const trainMergeShaByHead = new Map<string, string>()
+
+  const sharedGit = {
+    exclusive: async <T>(fn: () => Promise<T>) => fn(),
+    tip: () => liveTip,
+    cleanupStaleTmpPacks: () => {},
+    ensureLocalCommit: () => {},
+    anchorTip: () => {},
+    prune: () => {},
+    listCheckRefs: () => [],
+    listBranchNumbers: () => [],
+    hasAncestor: (a: string, d: string) => a === d || a === baseSha || a === sha1696 || a === sha1697 || a === sha1698 || a === sha1654,
+    stack: (_c: unknown, _parent: string) => sha1654,
+    stage: () => {},
+    advance: (_oldTip: string, newHead: string) => {
+      liveTip = newHead
+    },
+    assembleTrain: (_base: string, riders: readonly { number: number }[]) => {
+      const h = String(trainHeadSeq++).padStart(40, 'b')
+      const def = prDefs.find((d) => d.number === riders[0].number)!
+      trainMergeShaByHead.set(h, def.mergeSha)
+      return h
+    },
+    pushNewBranch: () => {},
+    deleteRemoteBranch: () => true,
+  }
+
+  const writerApi = {
+    gitEnv: async () => ({}),
+    createPull: async ({ title, head }: { title: string; body: string; head: string; base: string }) => {
+      const num = nextPullNum++
+      const active = activeTrainRun(db, repo)!
+      openTrainPrs.set(num, { head: active.trainHead, ref: head, title, merged: false })
+      return { number: num, html_url: `https://github.com/${repo}/pull/${num}` }
+    },
+    closePull: async (number: number) => {
+      openTrainPrs.delete(number)
+    },
+    mergePull: async (number: number, sha: string) => {
+      const pr = openTrainPrs.get(number)!
+      const mergeSha = trainMergeShaByHead.get(sha)!
+      pr.merged = true
+      pr.mergeSha = mergeSha
+      liveTip = mergeSha
+      const active = activeTrainRun(db, repo)!
+      for (const r of active.riders) landedPrNumbers.add(r.number)
+      openTrainPrs.delete(number)
+      return { merged: true, sha: mergeSha }
+    },
+  }
+
+  const makeOverview = async () => ({
+    branch: 'main',
+    main: { sha: liveTip, state: 'passed', problems: [] },
+    truncated: false,
+    pulls: prDefs
+      .filter((d) => !landedPrNumbers.has(d.number))
+      .map((d) => ({
+        number: d.number,
+        title: `feat: PR #${d.number}`,
+        url: `https://github.com/${repo}/pull/${d.number}`,
+        author: 'dev-1',
+        draft: false,
+        head: d.head,
+        base: liveTip,
+        target: 'main',
+        source: `feat/pr-${d.number}`,
+        labels: ['queue: approved'],
+        review: 'APPROVED',
+        ci: 'SUCCESS',
+        mergeable: 'MERGEABLE' as const,
+        issues: [],
+        files: [d.file],
+        train: { fast: 'passed' as const, scope: 'full' as const, previousFailure: false },
+      })),
+  })
+
+  const makeAuthority = async (pulls: readonly { number: number; head: string }[]) => ({
+    approvals: pulls.map((p) => ({
+      number: p.number,
+      head: p.head,
+      at: Date.now() - 1000,
+      actor: 'reviewer-a',
+      authorized: true,
+      action: 'approve' as const,
+      source: 'github_label' as const,
+    })),
+    repairAudits: [],
+    truncatedPulls: [],
+    unverifiableActors: [],
+  })
+
+  const mockGet = async (path: string) => {
+    const m = path.match(/\/pulls\/(\d+)$/)
+    if (m) {
+      const pr = openTrainPrs.get(Number(m[1]))
+      if (!pr) return null
+      return {
+        state: 'open',
+        title: pr.title,
+        mergeable: true,
+        head: { sha: pr.head, ref: pr.ref },
+        base: { ref: 'main' },
+      }
+    }
+    return null
+  }
+
+  const runTurnCycle = async () => {
+    const turn = evaluateTrainDirectTurn(db, repo, { candidates: q.list(), batches: q.batches() }, policy)
+    const activeTrainHold = () => {
+      const a = activeTrainRun(db, repo)
+      return a ? { reason: 'active_train_in_flight:' + a.trainBranch } : null
+    }
+    const isOfficialTrainTip = (tipSha: string) => isOfficialTrainMergedSha(db, repo, tipSha)
+    const runTrain = (tInfo: typeof turn) =>
+      stepTrain(db, repo, {
+        get: mockGet,
+        root: `repos/${repo}`,
+        policy,
+        git: sharedGit as never,
+        writer: writerApi,
+        readOverview: makeOverview as never,
+        readHeadChecks: async (headSha) => ({ sha: headSha, state: 'passed', count: 4, passed: ['CI gate'], problems: [] }),
+        readAuthority: makeAuthority as never,
+        suppressNewNormalTrainStaging: tInfo.suppressNewNormalTrainStaging,
+        maxNewNormalTrains: tInfo.remainingTrainBurstBudget,
+      })
+    const runDirect = () =>
+      integrate(q, sharedGit as never, async () => {}, {
+        maxBatchSize: 1,
+        pipelineDepth: 2,
+        activeTrainHold,
+        isOfficialTrainTip,
+      })
+
+    if (turn.runTrainBeforeDirect) {
+      let tr = await runTrain(turn)
+      if (tr.action === 'landed_train') {
+        const afterLand = evaluateTrainDirectTurn(db, repo, { candidates: q.list(), batches: q.batches() }, policy)
+        if (
+          !afterLand.suppressNewNormalTrainStaging &&
+          (afterLand.remainingTrainBurstBudget === undefined || afterLand.remainingTrainBurstBudget > 0)
+        ) {
+          const nextTr = await runTrain(afterLand)
+          if (nextTr.action !== 'idle' && nextTr.action !== 'yielded_to_direct_queue') tr = nextTr
+        }
+      }
+      const dr = await runDirect()
+      return { turn, tr, dr }
+    }
+    const dr = await runDirect()
+    const afterDirect = evaluateTrainDirectTurn(db, repo, { candidates: q.list(), batches: q.batches() }, policy)
+    const tr = dr.next === 'landed' ? undefined : await runTrain(afterDirect)
+    return { turn, tr, dr }
+  }
+
+  // Run trains #1696, #1697, #1698 back-to-back (burst cap = 3):
+  const c1 = await runTurnCycle() // stages #1696, direct #1654 held queued!
+  assert.equal(c1.tr?.action, 'staged_train')
+  assert.equal(q.batches().length, 0, '#1654 stays queued (0 doomed direct batches staged while #1696 in flight)')
+
+  const c2 = await runTurnCycle() // lands #1696 -> immediately stages #1697 -> direct #1654 stays queued!
+  assert.equal(liveTip, sha1696)
+  assert.equal(c2.tr?.action, 'staged_train')
+  assert.equal(q.batches().length, 0, '#1654 never restacks onto intermediate tip #1696')
+
+  // Simulate process restart mid-burst (re-open fresh SQLite handle on same DB file!):
+  const dbRestart = new DatabaseSync(dbPath)
+  const turnAfterRestart = evaluateTrainDirectTurn(
+    dbRestart,
+    repo,
+    { candidates: q.list(), batches: q.batches() },
+    policy,
+  )
+  assert.equal(turnAfterRestart.consecutiveTrainsSinceDirect, 1, 'persisted turn count survives process restart')
+  assert.equal(turnAfterRestart.activeTrainsCount, 1)
+  dbRestart.close()
+
+  const c3 = await runTurnCycle() // lands #1697 -> immediately stages #1698 -> direct #1654 stays queued!
+  assert.equal(liveTip, sha1697)
+  assert.equal(c3.tr?.action, 'staged_train')
+  assert.equal(q.batches().length, 0, '#1654 never restacks onto intermediate tip #1697')
+
+  const c4 = await runTurnCycle() // lands #1698 (3rd consecutive train!) -> yields to direct #1654 -> #1654 stages ONCE on sha1698!
+  assert.equal(liveTip, sha1698)
+  assert.equal(c4.tr?.action, 'landed_train')
+  assert.equal(c4.dr.next, 'verify', 'direct #1654 immediately stages once on post-burst tip sha1698')
+  assert.equal(q.batches().length, 1, 'exactly 1 direct batch staged across entire 3-train burst (0 superseded batches!)')
+  assert.equal(q.batches()[0].parent, sha1698)
+
+  // Verify #1699 yields cleanly while #1654 is checking on its guaranteed direct turn!
+  const c5 = await runTurnCycle()
+  assert.equal(c5.tr?.action, 'yielded_to_direct_queue', '#1699 yields while direct #1654 completes its turn')
+  assert.equal(activeTrainRun(db, repo), null)
+
+  // Complete all 4 independent gates on #1654 -> #1654 lands cleanly with ZERO wasted checks!
+  for (const [slot, gate] of [
+    ['lin-1@s1', 'linux'],
+    ['air-1@s2', 'macos'],
+    ['win-1@s3', 'windows'],
+    ['air-2@s4', 'review'],
+  ] as const) {
+    const chk = q.take(slot, 'req-' + gate, [gate])!
+    q.report(chk.agent, chk.fence, chk.head, 'pass', 1, `${gate} ok`)
+  }
+  const c6 = await runTurnCycle()
+  assert.equal(c6.dr.next, 'landed', 'direct #1654 lands cleanly on sha1698')
+  assert.equal(liveTip, sha1654)
+
+  // Immediately after #1654 lands, turn count resets and #1699 resumes staging!
+  const c7 = await runTurnCycle()
+  assert.equal(c7.tr?.action, 'staged_train', '#1699 resumes immediately after #1654 lands')
+  assert.equal(q.telemetry({ sinceHours: 24 }).waste.supersededBatches, 0, '0 superseded direct batches across 3-train burst + direct turn')
+  assert.equal(q.telemetry({ sinceHours: 24 }).waste.wastedChecks, 0, '0 wasted direct checks across 3-train burst + direct turn')
+
+  // 2. Option B: Exact official mergeSha attribution vs genuine external push contrast!
+  const dbB = new DatabaseSync(':memory:')
+  t.after(() => dbB.close())
+  const qB = candidates(dbB, repo, { gates: ['review', 'linux'] })
+  const jobsB = reservations(dbB, repo)
+  const tb1 = makeTicket(1710, 'src/b1.ts')
+  const cb1 = jobsB.claim([tb1], 1710, 'mini-1@u1', 'req-1710', 'r1', tb1.scope!)
+  const cid1 = qB.submit(cb1, '1'.repeat(40), baseSha, { core: false, files: ['src/b1.ts'] })
+  const bOld1 = qB.stageBatch({ candidateIds: [cid1], parent: baseSha, head: '2'.repeat(40), commits: { [cid1]: '2'.repeat(40) }, core: false })
+  const chkOld1 = qB.take('lin-1@s1', 'req-old1', ['linux'])!
+  qB.report(chkOld1.agent, chkOld1.fence, chkOld1.head, 'pass', 1, 'passed')
+
+  // Record official landed train merging exact sha1696 in dbB.
+  assert.equal(isOfficialTrainMergedSha(dbB, repo, sha1696), false)
+  dbB.prepare('INSERT INTO train_runs(repo, state, payload, updated_at) VALUES(?,?,?,?)').run(
+    repo,
+    'landed',
+    JSON.stringify({ id: 1, repo, state: 'landed', repair: false, mergeSha: sha1696, riders: [] }),
+    Date.now(),
+  )
+  assert.equal(isOfficialTrainMergedSha(dbB, repo, sha1696), true)
+  assert.equal(isOfficialTrainMergedSha(dbB, repo, extHumanSha), false)
+
+  // Advance main to official train mergeSha -> supersedes with reason='official_train_landed' (NOT external_main_advance!).
+  let tipB = sha1696
+  const gitB = {
+    ...sharedGit,
+    tip: () => tipB,
+    hasAncestor: (a: string, d: string) => a === d,
+    stack: () => '3'.repeat(40),
+  }
+  await integrate(qB, gitB as never, async () => {}, {
+    maxBatchSize: 1,
+    pipelineDepth: 1,
+    isOfficialTrainTip: (s) => isOfficialTrainMergedSha(dbB, repo, s),
+  })
+  assert.equal(qB.batches().find((b) => b.id === bOld1.id)?.state, 'superseded')
+  const telAfterOfficial = qB.telemetry({ sinceHours: 24 })
+  assert.equal(telAfterOfficial.waste.byReason.official_train_landed?.batches, 1, 'official train SHA records official_train_landed')
+  assert.equal(telAfterOfficial.waste.byReason.external_main_advance, undefined, 'official train SHA never misattributed to external_main_advance')
+
+  // Now advance main to an external push extHumanSha -> supersedes with reason='external_main_advance'!
+  const chkOld2 = qB.take('lin-1@s1', 'req-old2', ['linux'])!
+  qB.report(chkOld2.agent, chkOld2.fence, chkOld2.head, 'pass', 1, 'passed')
+  tipB = extHumanSha
+  await integrate(qB, gitB as never, async () => {}, {
+    maxBatchSize: 1,
+    pipelineDepth: 1,
+    isOfficialTrainTip: (s) => isOfficialTrainMergedSha(dbB, repo, s),
+  })
+  const telAfterExt = qB.telemetry({ sinceHours: 24 })
+  assert.equal(telAfterExt.waste.byReason.official_train_landed?.batches, 1)
+  assert.equal(telAfterExt.waste.byReason.external_main_advance?.batches, 1, 'genuine external push still records external_main_advance')
+
+  // 3. Anti-starvation edge cases:
+  // 3a. Blocked direct batch (even with a co-existing queued sibling after 3 landed trains!) MUST NOT starve trains.
+  const preBurstAt = Date.now() - DIRECT_TURN_YIELD_MAX_MS - 60_000
+  for (let i = 1; i <= 3; i++) {
+    dbB.prepare('INSERT INTO train_runs(repo, state, payload, updated_at) VALUES(?,?,?,?)').run(
+      repo,
+      'landed',
+      JSON.stringify({ id: 100 + i, repo, state: 'landed', repair: false, mergeSha: String(i + 5).repeat(40), riders: [] }),
+      preBurstAt + i * 5_000,
+    )
+  }
+  const blockedTurn = evaluateTrainDirectTurn(
+    dbB,
+    repo,
+    {
+      candidates: [
+        { state: 'blocked', repair: false, submittedAt: preBurstAt },
+        { state: 'queued', repair: false, submittedAt: preBurstAt },
+      ],
+      batches: [{ state: 'checking', repair: false, blockReason: 'defect', createdAt: preBurstAt + 20_000 }],
+    },
+    policy,
+  )
+  assert.equal(blockedTurn.yieldBudgetExhausted, false, 'queued sibling behind blocked direct batch never exhausts train budget')
+  assert.equal(blockedTurn.suppressNewNormalTrainStaging, false, 'blocked direct batch + queued sibling never starves trains')
+  assert.equal(blockedTurn.remainingTrainBurstBudget, undefined, 'blocked direct chain never clamps train burst budget to 0')
+  assert.equal(blockedTurn.runTrainBeforeDirect, true)
+
+  // 3b. Stalled checking direct batch past DIRECT_TURN_YIELD_MAX_MS + co-existing queued sibling from before the 3-train burst
+  // MUST NOT starve normal trains via yieldBudgetExhausted or remainingTrainBurstBudget=0!
+  const stalledNow = Date.now()
+  const stalledTurn = evaluateTrainDirectTurn(
+    dbB,
+    repo,
+    {
+      candidates: [{ state: 'queued', repair: false, submittedAt: preBurstAt }],
+      batches: [{ state: 'checking', repair: false, createdAt: stalledNow - DIRECT_TURN_YIELD_MAX_MS - 1_000 }],
+    },
+    policy,
+    stalledNow,
+  )
+  assert.equal(stalledTurn.checkingDirectActiveWithinCap, false, 'orphaned checking direct batch cannot starve trains past cap')
+  assert.equal(stalledTurn.yieldBudgetExhausted, false, 'timed-out checking batch + queued sibling must not keep yieldBudgetExhausted true')
+  assert.equal(stalledTurn.suppressNewNormalTrainStaging, false)
+  assert.equal(stalledTurn.remainingTrainBurstBudget, undefined)
+  assert.equal(stalledTurn.runTrainBeforeDirect, true)
+
+  // 3c. Repair train NEVER yields to normal direct queue even when suppressNewNormalTrainStaging=true!
+  const dbRepair = new DatabaseSync(':memory:')
+  t.after(() => dbRepair.close())
+  const repairHead = '9999000000000000000000000000000000000001'
+  const repairTrainHead = '9999000000000000000000000000000000000002'
+  const repairPolicy: RepoPolicy = {
+    ...policy,
+    repairAuditors: ['auditor-a'],
+  }
+  const repairRes = await stepTrain(dbRepair, repo, {
+    get: async () => null,
+    root: `repos/${repo}`,
+    policy: repairPolicy,
+    git: {
+      ...sharedGit,
+      tip: () => baseSha,
+      assembleTrain: () => repairTrainHead,
+    } as never,
+    writer: {
+      ...writerApi,
+      createPull: async ({ title, head }: { title: string; body: string; head: string; base: string }) => {
+        const num = 1799
+        openTrainPrs.set(num, { head: repairTrainHead, ref: head, title, merged: false })
+        return { number: num, html_url: `https://github.com/${repo}/pull/${num}` }
+      },
+    },
+    readOverview: (async () => ({
+      branch: 'main',
+      main: { sha: baseSha, state: 'failed', problems: ['CI gate'] },
+      truncated: false,
+      pulls: [
+        {
+          number: 1673,
+          title: 'fix: repair main',
+          url: `https://github.com/${repo}/pull/1673`,
+          author: 'dev-1',
+          draft: false,
+          head: repairHead,
+          base: baseSha,
+          target: 'main',
+          source: 'fix/repair-main',
+          labels: ['queue: approved', 'queue: repair'],
+          review: 'APPROVED',
+          ci: 'SUCCESS',
+          mergeable: 'MERGEABLE' as const,
+          issues: [],
+          files: ['src/fix.ts'],
+          train: { fast: 'passed' as const, scope: 'full' as const, previousFailure: false },
+        },
+      ],
+    })) as never,
+    readHeadChecks: async (headSha) => ({ sha: headSha, state: 'passed', count: 4, passed: ['CI gate'], problems: [] }),
+    readAuthority: (async () => ({
+      approvals: [
+        {
+          number: 1673,
+          head: repairHead,
+          at: Date.now() - 1000,
+          actor: 'reviewer-a',
+          authorized: true,
+          action: 'approve' as const,
+          source: 'github_label' as const,
+        },
+      ],
+      repairAudits: [
+        {
+          number: 1673,
+          head: repairHead,
+          at: Date.now() - 1000,
+          actor: 'auditor-a',
+          authorized: true,
+          action: 'designate' as const,
+          source: 'github_label' as const,
+        },
+      ],
+      truncatedPulls: [],
+      unverifiableActors: [],
+    })) as never,
+    suppressNewNormalTrainStaging: true,
+    maxNewNormalTrains: 0,
+  })
+  assert.equal(repairRes.action, 'staged_train', 'repair train MUST NEVER yield to direct queue even when suppressNewNormalTrainStaging=true')
+  assert.equal(repairRes.run.repair, true)
 })

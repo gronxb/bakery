@@ -649,6 +649,7 @@ export type IntegrateOptions = {
     runningHead?: string | null
   }>
   activeTrainHold?: () => { reason: string } | null
+  isOfficialTrainTip?: (tip: string) => boolean
   maxBatchSize?: number
   pipelineDepth?: number
   continuousLanding?: boolean
@@ -1069,7 +1070,11 @@ async function cycle(
     }
   }
 
-  // 1. Recover any interrupted publication first (including external fast-forward advances on main).
+  const tipAdvanceReason = options?.isOfficialTrainTip?.(tip)
+    ? 'official_train_landed'
+    : 'external_main_advance'
+
+  // 1. Recover any interrupted publication first (including external or official train fast-forward advances on main).
   let retry: Batch | undefined
   const pending = queue.batches().find((b) => b.state === 'publishing')
   if (pending) {
@@ -1086,9 +1091,9 @@ async function cycle(
         retry = pending
       }
     } else if (git.hasAncestor(pending.parent, tip)) {
-      // External fast-forward landed before our push; --force-with-lease kept pending off main.
+      // Main fast-forwarded before our push; --force-with-lease kept pending off main.
       // Return pending's candidates to queued and continue cleanly on the new tip.
-      for (const h of queue.abortPublishing(pending.id, 'external_main_advance')) git.prune(h)
+      for (const h of queue.abortPublishing(pending.id, tipAdvanceReason)) git.prune(h)
     } else {
       throw Error('Unexpected remote change during publication.')
     }
@@ -1252,6 +1257,7 @@ async function cycle(
           queue.list().some((c) => c.state === 'queued' && c.repair && c.repairBase === tip)
         // When a checking front batch is only waiting on pending main CI / concurrency queue,
         // hold ONLY landing and keep staging + 4-gate verification running behind it.
+        // Do NOT keep staging behind an active official train that will advance main and invalidate old-base batches.
         const keepStagingBehindHold =
           !retry &&
           !ready.repair &&
@@ -1259,7 +1265,6 @@ async function cycle(
             hold.reason === 'target_ci_inflight_cap' ||
             hold.reason === 'workflow_run_not_spawned' ||
             hold.reason === 'target_ci_concurrency_unknown' ||
-            hold.reason.startsWith('active_train_in_flight:') ||
             (hold.reason === 'target_ci' && hold.state === 'pending'))
         if (keepStagingBehindHold) {
           deferredHold = hold
@@ -1285,7 +1290,7 @@ async function cycle(
   }
 
   // 4. Prune any checking batches whose parent is no longer reachable from live tip.
-  for (const h of queue.supersedeStale(tip, 'external_main_advance')) git.prune(h)
+  for (const h of queue.supersedeStale(tip, tipAdvanceReason)) git.prune(h)
 
   // 5. Stage pending parallel bisect groups on live tip, then fill speculative pipeline up to pipelineDepth.
   const staged: Batch[] = []
@@ -1403,17 +1408,21 @@ async function cycle(
     }
   }
 
-  // 5a. Stage parallel bisect groups first (both halves directly on tip for 1-wave isolation).
+  // 5a. Stage parallel bisect groups first (both halves directly on tip for 1-wave isolation),
+  //     unless an active official train is about to advance main and invalidate old-base staging.
+  const activeTrainBlocksNormalStaging = Boolean(options?.activeTrainHold?.())
   const verifiedHeadsForStage = verifiedChainHeads()
-  for (const group of queue.bisects()) {
-    const activeCount = queue.batches().filter((b) => b.state === 'checking').length
-    if (activeCount >= pipelineDepth) break
-    const bisectParent = group.parent && verifiedHeadsForStage.has(group.parent) ? group.parent : tip
-    await tryStageGroup(group.candidateIds, bisectParent, {
-      bisectOf: group.parentBatchId,
-      bisectGroupId: group.id,
-      ...(group.reproHint ? { reproHint: group.reproHint } : {}),
-    })
+  if (!activeTrainBlocksNormalStaging) {
+    for (const group of queue.bisects()) {
+      const activeCount = queue.batches().filter((b) => b.state === 'checking').length
+      if (activeCount >= pipelineDepth) break
+      const bisectParent = group.parent && verifiedHeadsForStage.has(group.parent) ? group.parent : tip
+      await tryStageGroup(group.candidateIds, bisectParent, {
+        bisectOf: group.parentBatchId,
+        bisectGroupId: group.id,
+        ...(group.reproHint ? { reproHint: group.reproHint } : {}),
+      })
+    }
   }
 
   // 5b. Before staging new normal speculative batches, ensure we have checked tip + predecessor failure
@@ -1467,6 +1476,7 @@ async function cycle(
     return visited !== active.length
   }
   const hasBlockingChainState = () =>
+    activeTrainBlocksNormalStaging ||
     tipBlocksNormalStaging ||
     queue.bisects().length > 0 ||
     queue.batches().some(

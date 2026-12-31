@@ -401,6 +401,7 @@ export function buildQueueMetricsContext(input: {
   lastLandedHead?: string
   lastLandedRepairHead?: string
   predecessorFailureActive?: boolean
+  activeTrainInFlight?: boolean
   continuousLanding?: boolean
   contextSource: 'live' | 'cached_board' | 'local_queue_only'
   contextStale?: boolean
@@ -491,10 +492,14 @@ export function buildQueueMetricsContext(input: {
     } else if (mainState === 'pending') {
       if (b.repair) reason = 'final_gate_awaits_main_ci'
       else if (input.predecessorFailureActive) reason = 'predecessor_sha_failed'
+      else if (input.activeTrainInFlight) reason = 'active_train_in_flight'
       else if (!ownPendingLanding && !ownPendingRepairPreverify && unclaimed.length === 1)
         reason = 'final_gate_awaits_main_ci'
     } else if (mainState === 'passed' && b.repair) {
       reason = 'repair_not_needed'
+    }
+    if (!reason && !b.repair && input.activeTrainInFlight) {
+      reason = 'active_train_in_flight'
     }
     if (reason) {
       heldBatchIds.add(b.id)

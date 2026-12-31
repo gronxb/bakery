@@ -403,7 +403,7 @@ function getTrainRunById(db: DatabaseSync, id: number): TrainRun | null {
 // official trains. Strictly returns false for external commits and for repair trains (whose main CI must turn green).
 export function isOwnLandedTrainTip(db: DatabaseSync, repository: string, tipSha: string): boolean {
   const target = tipSha.trim().toLowerCase()
-  if (!target) return false
+  if (!/^[a-f0-9]{40}$/.test(target)) return false
   ensureTrainTable(db)
   const rows = db
     .prepare("SELECT payload FROM train_runs WHERE repo=? AND state='landed' ORDER BY id DESC LIMIT 16")
@@ -418,6 +418,143 @@ export function isOwnLandedTrainTip(db: DatabaseSync, repository: string, tipSha
     }
   }
   return false
+}
+
+// Verify whether `tipSha` matches the exact recorded merge commit SHA of ANY official landed train
+// (normal or repair) in SQLite. Strictly returns false for genuinely external pushes/merges.
+export function isOfficialTrainMergedSha(db: DatabaseSync, repository: string, tipSha: string): boolean {
+  const target = tipSha.trim().toLowerCase()
+  if (!/^[a-f0-9]{40}$/.test(target)) return false
+  ensureTrainTable(db)
+  const rows = db
+    .prepare("SELECT payload FROM train_runs WHERE repo=? AND state='landed' ORDER BY id DESC LIMIT 64")
+    .all(repository.toLowerCase()) as { payload: string }[]
+  for (const row of rows) {
+    try {
+      const run = JSON.parse(row.payload) as Partial<TrainRun>
+      if (run.mergeSha?.trim().toLowerCase() === target) return true
+    } catch {
+      // Ignore malformed row.
+    }
+  }
+  return false
+}
+
+export const DEFAULT_MAX_CONSECUTIVE_TRAINS_BEFORE_DIRECT = 3
+export const DIRECT_TURN_YIELD_MAX_MS = 30 * 60 * 1000
+
+export type TrainDirectTurnState = {
+  activeTrainsCount: number
+  waitingDirectCount: number
+  checkingDirectCount: number
+  consecutiveTrainsSinceDirect: number
+  maxConsecutiveTrains: number
+  yieldBudgetExhausted: boolean
+  checkingDirectActiveWithinCap: boolean
+  suppressNewNormalTrainStaging: boolean
+  remainingTrainBurstBudget?: number
+  runTrainBeforeDirect: boolean
+}
+
+// Restart-safe fair turn-taking state between official PR trains and queued/checking direct candidates.
+// Uses only durable SQLite state (train_runs, candidates, batches) so neither lane starves across bursts,
+// failures, aborts, or process restarts while avoiding doomed direct restacks mid-train-burst.
+export function evaluateTrainDirectTurn(
+  db: DatabaseSync,
+  repository: string,
+  queueState: {
+    candidates: readonly { state: string; repair?: boolean; submittedAt?: number; createdAt?: number }[]
+    batches: readonly {
+      state: string
+      repair?: boolean
+      blockReason?: string
+      createdAt?: number
+      landedAt?: number
+    }[]
+  },
+  policy: Pick<RepoPolicy, 'trainPolicy' | 'trainExecution' | 'trainMaxConsecutiveBeforeDirect'>,
+  nowMs = Date.now(),
+): TrainDirectTurnState {
+  const repo = repository.toLowerCase()
+  const maxConsecutiveTrains = Math.max(
+    1,
+    Math.min(20, policy.trainMaxConsecutiveBeforeDirect ?? DEFAULT_MAX_CONSECUTIVE_TRAINS_BEFORE_DIRECT),
+  )
+  const trainActiveMode = Boolean(policy.trainPolicy && policy.trainExecution === true)
+  const activeTrains = trainActiveMode ? activeTrainRuns(db, repo) : []
+  const queuedDirect = queueState.candidates.filter((c) => c.state === 'queued' && !c.repair)
+  const checkingDirect = queueState.batches.filter(
+    (b) => b.state === 'checking' && !b.repair && !b.blockReason,
+  )
+  const hasDirectRepair =
+    queueState.candidates.some((c) => (c.state === 'queued' || c.state === 'batched') && Boolean(c.repair)) ||
+    queueState.batches.some((b) => (b.state === 'checking' || b.state === 'publishing') && Boolean(b.repair))
+  const hasDirectPublishing = queueState.batches.some((b) => b.state === 'publishing')
+  const waitingDirectCount = queuedDirect.length + checkingDirect.length
+
+  const directTimestamps = [
+    ...queuedDirect
+      .map((c) => c.submittedAt ?? c.createdAt)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v)),
+    ...checkingDirect.map((b) => b.createdAt).filter((v): v is number => typeof v === 'number' && Number.isFinite(v)),
+  ]
+  const oldestDirectWaitAt = directTimestamps.length ? Math.min(...directTimestamps) : null
+  const lastDirectLandedAt = queueState.batches
+    .filter((b) => b.state === 'landed' && !b.repair)
+    .reduce((max, b) => Math.max(max, typeof b.landedAt === 'number' ? b.landedAt : 0), 0)
+
+  let consecutiveTrainsSinceDirect = 0
+  if (trainActiveMode && waitingDirectCount > 0) {
+    ensureTrainTable(db)
+    const useInclusiveWaitFloor = oldestDirectWaitAt != null && oldestDirectWaitAt > lastDirectLandedAt
+    const row = db
+      .prepare(
+        useInclusiveWaitFloor
+          ? "SELECT COUNT(*) as n FROM train_runs WHERE repo=? AND state='landed' AND updated_at >= ?"
+          : "SELECT COUNT(*) as n FROM train_runs WHERE repo=? AND state='landed' AND updated_at > ?",
+      )
+      .get(repo, useInclusiveWaitFloor ? oldestDirectWaitAt : lastDirectLandedAt) as { n?: number } | undefined
+    consecutiveTrainsSinceDirect = Number(row?.n ?? 0)
+  }
+
+  const oldestCheckingAt = checkingDirect
+    .map((b) => b.createdAt)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    .reduce((min, v) => Math.min(min, v), nowMs)
+  const checkingDirectAgeMs = checkingDirect.length > 0 ? Math.max(0, nowMs - oldestCheckingAt) : 0
+  const checkingDirectActiveWithinCap =
+    checkingDirect.length > 0 && checkingDirectAgeMs < DIRECT_TURN_YIELD_MAX_MS
+  const checkingDirectTimedOut = checkingDirect.length > 0 && !checkingDirectActiveWithinCap
+  const directQueueBlocked =
+    checkingDirect.length === 0 &&
+    queueState.batches.some(
+      (b) => (b.state === 'checking' || b.state === 'publishing') && !b.repair && Boolean(b.blockReason),
+    )
+  const directCanAdvance = waitingDirectCount > 0 && !checkingDirectTimedOut && !directQueueBlocked
+  const yieldBudgetExhausted = directCanAdvance && consecutiveTrainsSinceDirect >= maxConsecutiveTrains
+  const suppressNewNormalTrainStaging =
+    (activeTrains.length === 0 && checkingDirectActiveWithinCap) || yieldBudgetExhausted
+  const remainingTrainBurstBudget = directCanAdvance
+    ? Math.max(0, maxConsecutiveTrains - consecutiveTrainsSinceDirect - activeTrains.length)
+    : undefined
+  const runTrainBeforeDirect =
+    trainActiveMode &&
+    !hasDirectPublishing &&
+    !hasDirectRepair &&
+    (activeTrains.length > 0 || (!checkingDirectActiveWithinCap && !yieldBudgetExhausted))
+
+  return {
+    activeTrainsCount: activeTrains.length,
+    waitingDirectCount,
+    checkingDirectCount: checkingDirect.length,
+    consecutiveTrainsSinceDirect,
+    maxConsecutiveTrains,
+    yieldBudgetExhausted,
+    checkingDirectActiveWithinCap,
+    suppressNewNormalTrainStaging,
+    ...(remainingTrainBurstBudget !== undefined ? { remainingTrainBurstBudget } : {}),
+    runTrainBeforeDirect,
+  }
 }
 
 function enqueueBisectSplit(
@@ -551,11 +688,14 @@ export type StepTrainDeps = {
   readAuthority?: (pulls: readonly PullSummary[]) => Promise<TrainAuthorityResult>
   pendingAdvanceCheck?: (tip: string, opts?: { repair?: boolean }) => Promise<{ safeToAdvance: boolean; reason?: string }>
   predecessorFailureCheck?: (tip: string) => Promise<PredecessorShaFailure | null>
+  suppressNewNormalTrainStaging?: boolean
+  maxNewNormalTrains?: number
 }
 
 export type StepTrainResult =
   | { action: 'disabled'; reason: string }
   | { action: 'idle'; reason: string }
+  | { action: 'yielded_to_direct_queue'; reason: string }
   | { action: 'staged_train'; run: TrainRun; pipelineActive?: number }
   | { action: 'waiting_train_ci'; run: TrainRun; pendingChecks: string[]; missingRequiredChecks: string[]; pipelineActive?: number }
   | { action: 'held_train_concurrency'; run: TrainRun; reason: string; pipelineActive?: number }
@@ -918,9 +1058,10 @@ export async function stepTrain(
       return Math.max(0, landedAt - latestApproval)
     }
 
+    let newNormalTrainsStagedThisStep = 0
     async function stageOneTrain(
       currentActive: readonly TrainRun[],
-    ): Promise<{ staged: StepTrainResult } | { idleReason: string }> {
+    ): Promise<{ staged: StepTrainResult } | { idleReason: string; yieldedToDirect?: boolean }> {
       const trackedPullNumbers = new Set(
         currentActive.map((r) => r.trainPullNumber).filter((n): n is number => typeof n === 'number'),
       )
@@ -1062,6 +1203,13 @@ export async function stepTrain(
       }
 
       const isRepair = !isSpeculative && mainFailing
+      if (
+        !isRepair &&
+        (deps.suppressNewNormalTrainStaging ||
+          (deps.maxNewNormalTrains !== undefined && newNormalTrainsStagedThisStep >= deps.maxNewNormalTrains))
+      ) {
+        return { idleReason: 'direct_queue_turn_yield', yieldedToDirect: true }
+      }
       const riders: TrainRiderRecord[] = []
       const touchedFileSet = new Set<string>()
       for (const entry of selectedRiderNumbers) {
@@ -1248,6 +1396,7 @@ export async function stepTrain(
           repair: isRepair,
           ...(bisectGroupId != null ? { bisectGroupId } : {}),
         })
+        if (!isRepair) newNormalTrainsStagedThisStep += 1
         return {
           staged: {
             action: 'staged_train',
@@ -1649,6 +1798,9 @@ export async function stepTrain(
     // No active trains: stage the first train (bisect half if pending, otherwise planned train).
     const stagedResult = await stageOneTrain([])
     if ('staged' in stagedResult) return stagedResult.staged
+    if (stagedResult.yieldedToDirect) {
+      return { action: 'yielded_to_direct_queue', reason: stagedResult.idleReason }
+    }
     return { action: 'idle', reason: stagedResult.idleReason }
   })
 }

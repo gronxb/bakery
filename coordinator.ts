@@ -36,7 +36,9 @@ import {
 import {
   activeTrainRun,
   activeTrainRuns,
+  evaluateTrainDirectTurn,
   inspectLocalGhTrainWriter,
+  isOfficialTrainMergedSha,
   isOwnLandedTrainTip,
   landedRiderHeadSet,
   listLandedTrainRiders,
@@ -44,6 +46,8 @@ import {
   stepTrain,
   type LandedTrainRider,
   type LocalGhWriterReport,
+  type StepTrainResult,
+  type TrainDirectTurnState,
   type TrainRun,
 } from './trainWriter.ts'
 import {
@@ -1568,6 +1572,11 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       lastLandedHead: status.lastLandedHead,
       lastLandedRepairHead: status.lastLandedRepairHead,
       predecessorFailureActive,
+      activeTrainInFlight: Boolean(
+        effectivePolicy.trainPolicy &&
+          effectivePolicy.trainExecution === true &&
+          activeTrainRun(db, repo),
+      ),
       continuousLanding: config?.continuousLanding,
       contextSource: extra?.contextSource ?? (liveMain ? 'live' : 'local_queue_only'),
       contextStale: extra?.contextStale,
@@ -1716,6 +1725,8 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         canEditPull,
         updatedEditors: inspLedger ? inspLedger.updatedEditors() : [],
         trainExecutor: cacheTrainExecutor,
+        activeTrain:
+          useLocal && cacheEffectivePolicy.trainPolicy ? activeTrainRun(db, repo) : null,
         writerConfiguredHere,
         writerHeartbeat,
         orchestratorConsumer,
@@ -2093,6 +2104,11 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               observedBoard.context.mainSha.toLowerCase(),
             ),
         ),
+        activeTrainInFlight: Boolean(
+          fleetPolicy.trainPolicy &&
+            fleetPolicy.trainExecution === true &&
+            activeTrainRun(db, repo),
+        ),
         continuousLanding: config.continuousLanding,
         contextSource: observedBoard.context ? 'cached_board' : 'local_queue_only',
         contextStale: observedBoard.context ? observedBoard.stale : undefined,
@@ -2386,7 +2402,8 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           return { next, train: trainResult }
         }
         // Dynamically check activeTrainRun inside git.exclusive() before any direct advance (including direct repair)
-        // so direct landings never advance main out from under an in-flight official train while speculative staging continues.
+        // so direct landings never advance main out from under an in-flight official train, and direct staging
+        // pauses cleanly while an official train will advance main first.
         const activeTrainHold =
           fleetPolicy.trainPolicy && fleetPolicy.trainExecution === true
             ? () => {
@@ -2394,6 +2411,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
                 return active ? { reason: 'active_train_in_flight:' + active.trainBranch } : null
               }
             : undefined
+        const isOfficialTrainTip = fleetPolicy.trainPolicy
+          ? (tipSha: string) => isOfficialTrainMergedSha(db, repo, tipSha)
+          : undefined
         const hasRepairInQueue =
           queue.list().some((c) => c.repair && (c.state === 'queued' || c.state === 'batched')) ||
           queue.batches().some((b) => b.repair && (b.state === 'checking' || b.state === 'publishing'))
@@ -2485,106 +2505,98 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               return found
             }
           : undefined
-        const directResult = await integrate(
-          queue,
-          directGit,
-          async (c) => {
-            await coordinate('validate_candidate', {
-              repo,
-              account: id,
-              number: c.claim.number,
-              revision: c.claim.revision,
-              candidate: c.head,
-              ...(c.repairBase ? { repairBase: c.repairBase } : {}),
-            })
-          },
-          {
-            maxBatchSize: config.maxBatchSize,
-            pipelineDepth: config.pipelineDepth,
-            continuousLanding: config.continuousLanding,
-            autoReapExpiredChecks: config.autoReapExpiredChecks,
-            maxAutoRework: config.maxAutoRework,
-            repairMode: integrateRepairMode,
-            observeTip: shouldObserveTip,
-            activeSlots,
-            targetChecks: requireTargetChecks
-              ? async (tip) => {
-                  const checked = await mainChecks(get, root, tip, repo, config.target, {
-                    requiredMainWorkflows: fleetPolicy.requiredMainWorkflows,
-                    requiredMainChecks: fleetPolicy.requiredMainChecks,
-                    serialMainWorkflows: fleetPolicy.serialMainWorkflows,
-                    inspectPushRuns: true,
-                  })
-                  if (checked.sha && (checked.state === 'failed' || checked.state === 'cancelled')) {
-                    try {
-                      const failingCheckNames = checked.problems
-                        .filter((p) => !['pending', 'success', 'neutral', 'skipped'].includes(p.result.toLowerCase()))
-                        .map((p) => p.name)
-                      for (const landedCand of queue.list()) {
-                        if (
-                          (landedCand.state === 'landed' || landedCand.state === 'complete') &&
-                          landedCand.landedSha === checked.sha
-                        ) {
-                          queue.recordOriginalShaFailure(
-                            landedCand.id,
-                            checked.sha,
-                            checked.state === 'cancelled' ? 'cancelled' : 'failed',
-                            failingCheckNames,
-                          )
+        const runDirectIntegrate = () =>
+          integrate(
+            queue,
+            directGit,
+            async (c) => {
+              await coordinate('validate_candidate', {
+                repo,
+                account: id,
+                number: c.claim.number,
+                revision: c.claim.revision,
+                candidate: c.head,
+                ...(c.repairBase ? { repairBase: c.repairBase } : {}),
+              })
+            },
+            {
+              maxBatchSize: config.maxBatchSize,
+              pipelineDepth: config.pipelineDepth,
+              continuousLanding: config.continuousLanding,
+              autoReapExpiredChecks: config.autoReapExpiredChecks,
+              maxAutoRework: config.maxAutoRework,
+              repairMode: integrateRepairMode,
+              observeTip: shouldObserveTip,
+              activeSlots,
+              targetChecks: requireTargetChecks
+                ? async (tip) => {
+                    const checked = await mainChecks(get, root, tip, repo, config.target, {
+                      requiredMainWorkflows: fleetPolicy.requiredMainWorkflows,
+                      requiredMainChecks: fleetPolicy.requiredMainChecks,
+                      serialMainWorkflows: fleetPolicy.serialMainWorkflows,
+                      inspectPushRuns: true,
+                    })
+                    if (checked.sha && (checked.state === 'failed' || checked.state === 'cancelled')) {
+                      try {
+                        const failingCheckNames = checked.problems
+                          .filter((p) => !['pending', 'success', 'neutral', 'skipped'].includes(p.result.toLowerCase()))
+                          .map((p) => p.name)
+                        for (const landedCand of queue.list()) {
+                          if (
+                            (landedCand.state === 'landed' || landedCand.state === 'complete') &&
+                            landedCand.landedSha === checked.sha
+                          ) {
+                            queue.recordOriginalShaFailure(
+                              landedCand.id,
+                              checked.sha,
+                              checked.state === 'cancelled' ? 'cancelled' : 'failed',
+                              failingCheckNames,
+                            )
+                          }
                         }
+                      } catch {
+                        // Best-effort post-merge failure audit recording.
                       }
-                    } catch {
-                      // Best-effort post-merge failure audit recording.
                     }
-                  }
-                  if (checked.sha && checked.state && checked.state !== 'unknown') {
-                    try {
-                      const { recordObservedBoardContext } = await import('./fleet.ts')
-                      const checkedLineage =
-                        checked.state === 'failed' || checked.state === 'cancelled'
-                          ? await verifyDirectRepairAfterShaLineage(get, root, fleetPolicy, checked.sha)
-                          : undefined
-                      recordObservedBoardContext(db, repo, {
-                        branch: config.target,
-                        mainSha: checked.sha,
-                        mainState: checked.incomplete ? 'unknown' : checked.state,
-                        preserveRepairPullsOnSameSha: true,
-                        ...(fleetPolicy.directRepairAfterSha && checkedLineage
-                          ? {
-                              directRepairAfterSha: fleetPolicy.directRepairAfterSha,
-                              directRepairAfterShaLineage: checkedLineage,
-                            }
-                          : {}),
-                      })
-                    } catch {
-                      // Best-effort advisory main-status observation.
+                    if (checked.sha && checked.state && checked.state !== 'unknown') {
+                      try {
+                        const { recordObservedBoardContext } = await import('./fleet.ts')
+                        const checkedLineage =
+                          checked.state === 'failed' || checked.state === 'cancelled'
+                            ? await verifyDirectRepairAfterShaLineage(get, root, fleetPolicy, checked.sha)
+                            : undefined
+                        recordObservedBoardContext(db, repo, {
+                          branch: config.target,
+                          mainSha: checked.sha,
+                          mainState: checked.incomplete ? 'unknown' : checked.state,
+                          preserveRepairPullsOnSameSha: true,
+                          ...(fleetPolicy.directRepairAfterSha && checkedLineage
+                            ? {
+                                directRepairAfterSha: fleetPolicy.directRepairAfterSha,
+                                directRepairAfterShaLineage: checkedLineage,
+                              }
+                            : {}),
+                        })
+                      } catch {
+                        // Best-effort advisory main-status observation.
+                      }
                     }
+                    return checked
                   }
-                  return checked
-                }
-              : undefined,
-            predecessorFailureCheck: sharedPredecessorFailureCheck,
-            pendingAdvanceCheck,
-            activeTrainHold,
-          },
-        )
-        const directJustMovedMain =
-          directResult.next === 'landed' || directResult.next === 'recovered'
-        if (
-          fleetPolicy.trainPolicy &&
-          fleetPolicy.trainExecution === true &&
-          !directJustMovedMain &&
-          !queue.batches().some((b) => b.state === 'publishing')
-        ) {
+                : undefined,
+              predecessorFailureCheck: sharedPredecessorFailureCheck,
+              pendingAdvanceCheck,
+              activeTrainHold,
+              isOfficialTrainTip,
+            },
+          )
+
+        const runOfficialTrainStep = async (turnInfo: TrainDirectTurnState): Promise<StepTrainResult> => {
           const resolvedTrain = await resolveTrainWriter()
           if (!resolvedTrain.ok) {
-            beatWriter(directResult.next)
             return {
-              ...directResult,
-              train: {
-                action: 'disabled' as const,
-                reason: resolvedTrain.reason,
-              },
+              action: 'disabled' as const,
+              reason: resolvedTrain.reason,
             }
           }
           const trainGitEnv =
@@ -2593,7 +2605,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               : config.remote === 'https://github.com/' + config.repo + '.git'
                 ? resolvedTrain.gitEnv
                 : extraEnv
-          const trainResult = await stepTrain(db, repo, {
+          return stepTrain(db, repo, {
             get,
             root,
             policy: fleetPolicy,
@@ -2621,7 +2633,61 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config)),
             pendingAdvanceCheck,
             predecessorFailureCheck: sharedPredecessorFailureCheck,
+            suppressNewNormalTrainStaging: turnInfo.suppressNewNormalTrainStaging,
+            maxNewNormalTrains: turnInfo.remainingTrainBurstBudget,
           })
+        }
+
+        const initialTurn = evaluateTrainDirectTurn(
+          db,
+          repo,
+          { candidates: queue.list(), batches: queue.batches() },
+          fleetPolicy,
+        )
+        let directResult: Awaited<ReturnType<typeof integrate>>
+        let trainResult: StepTrainResult | undefined
+        if (initialTurn.runTrainBeforeDirect) {
+          trainResult = await runOfficialTrainStep(initialTurn)
+          // If a train just landed and burst budget still permits staging the next approved train,
+          // stage it BEFORE direct integrate runs so direct candidates never restack on an intermediate tip.
+          if (trainResult.action === 'landed_train') {
+            const turnAfterLand = evaluateTrainDirectTurn(
+              db,
+              repo,
+              { candidates: queue.list(), batches: queue.batches() },
+              fleetPolicy,
+            )
+            if (
+              !turnAfterLand.suppressNewNormalTrainStaging &&
+              (turnAfterLand.remainingTrainBurstBudget === undefined || turnAfterLand.remainingTrainBurstBudget > 0)
+            ) {
+              const followUp = await runOfficialTrainStep(turnAfterLand)
+              if (followUp.action !== 'idle' && followUp.action !== 'yielded_to_direct_queue') {
+                trainResult = followUp
+              }
+            }
+          }
+          directResult = await runDirectIntegrate()
+        } else {
+          directResult = await runDirectIntegrate()
+          const directJustMovedMain =
+            directResult.next === 'landed' || directResult.next === 'recovered'
+          if (
+            fleetPolicy.trainPolicy &&
+            fleetPolicy.trainExecution === true &&
+            !directJustMovedMain &&
+            !queue.batches().some((b) => b.state === 'publishing')
+          ) {
+            const postDirectTurn = evaluateTrainDirectTurn(
+              db,
+              repo,
+              { candidates: queue.list(), batches: queue.batches() },
+              fleetPolicy,
+            )
+            trainResult = await runOfficialTrainStep(postDirectTurn)
+          }
+        }
+        if (trainResult) {
           const trainPipelineDepth = Math.max(1, Math.min(12, fleetPolicy.trainPipelineDepth ?? 1))
           const trainWantsContinue =
             trainResult.action === 'landed_train' ||
@@ -2638,7 +2704,11 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
                   ? ('wait' as const)
                   : directResult.next
               : directResult.next
-          beatWriter(trainResult.action === 'idle' ? directResult.next : trainResult.action)
+          beatWriter(
+            trainResult.action === 'idle' || trainResult.action === 'yielded_to_direct_queue'
+              ? directResult.next
+              : trainResult.action,
+          )
           return { ...directResult, next: elevatedNext, train: trainResult }
         }
         beatWriter(directResult.next)
@@ -2729,6 +2799,11 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           : undefined
       : undefined
     const mainBatchFilter = async () => {
+      const activeTrainBlocksNormal = Boolean(
+        fleetPolicy.trainPolicy &&
+          fleetPolicy.trainExecution === true &&
+          activeTrainRun(db, repo),
+      )
       const checkMain = Boolean(
         (fleetPolicy.requiredMainWorkflows?.length ?? 0) > 0 ||
           (fleetPolicy.requiredMainChecks?.length ?? 0) > 0 ||
@@ -2737,7 +2812,12 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           fleetPolicy.directVerify ||
           fleetPolicy.workflowLifecycle,
       )
-      if (!checkMain) return { batchFilter: undefined, gateFilter: legacyGateFilter }
+      if (!checkMain) {
+        return {
+          batchFilter: activeTrainBlocksNormal ? (b: { repair?: boolean }) => Boolean(b.repair) : undefined,
+          gateFilter: legacyGateFilter,
+        }
+      }
       if (!queue.batches().some((b) => b.state === 'checking' && !b.blockReason))
         return { batchFilter: undefined, gateFilter: legacyGateFilter }
       const tip = await branchTip(get, root, config.target)
@@ -2796,6 +2876,10 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             },
           }
         }
+        if (activeTrainBlocksNormal) {
+          // Official train is about to advance main; hold new normal direct gate claims on the old base.
+          return { batchFilter: () => false, gateFilter: legacyGateFilter }
+        }
         const allBatches = queue.batches()
         const landedBatches = allBatches
           .filter((b) => b.state === 'landed')
@@ -2836,8 +2920,11 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       if (tipChecks.state !== 'passed') {
         return { batchFilter: () => false, gateFilter: legacyGateFilter }
       }
-      // passed: allow normal batches, hold obsolete repairs until integrate retires them.
-      return { batchFilter: (b: { repair?: boolean }) => !b.repair, gateFilter: legacyGateFilter }
+      // passed: allow normal batches (unless an active official train will advance main first), hold obsolete repairs until integrate retires them.
+      return {
+        batchFilter: (b: { repair?: boolean }) => !b.repair && !activeTrainBlocksNormal,
+        gateFilter: legacyGateFilter,
+      }
     }
     const cancelledWait = () => ({
       next: 'wait' as const,
@@ -6942,11 +7029,17 @@ export function dashboard(
     !effectivePredecessorFailure &&
     Boolean(direct?.lastLandedRepairHead) &&
     direct?.lastLandedRepairHead === delivery.main.sha
+  const activeOfficialTrainHold = Boolean(
+    options?.activeTrain &&
+      (options.trainExecutor
+        ? options.trainExecutor.configured
+        : boardPolicy.trainPolicy && boardPolicy.trainExecution === true),
+  )
 
   const batchHoldReason = (
     b: NonNullable<DirectSnapshot>['batches'][number],
     unclaimed: string[],
-  ): 'main_ci_failed' | 'predecessor_sha_failed' | 'main_ci_action_required' | 'final_gate_awaits_main_ci' | 'repair_not_needed' | null => {
+  ): 'main_ci_failed' | 'predecessor_sha_failed' | 'main_ci_action_required' | 'final_gate_awaits_main_ci' | 'repair_not_needed' | 'active_train_in_flight' | null => {
     if (b.state !== 'checking' || b.blockReason || !chainedBatches.has(b.id) || !unclaimed.length) return null
     if (b.repair) {
       if (main === 'passed') return 'repair_not_needed'
@@ -6962,6 +7055,7 @@ export function dashboard(
     if (main === 'failed' || main === 'cancelled') return 'main_ci_failed'
     if (main === 'action_required') return 'main_ci_action_required'
     if (effectivePredecessorFailure) return 'predecessor_sha_failed'
+    if (activeOfficialTrainHold) return 'active_train_in_flight'
     if (main === 'pending' && !ownPendingLanding && !ownPendingRepairPreverify && unclaimed.length === 1)
       return 'final_gate_awaits_main_ci'
     return null
@@ -7374,7 +7468,7 @@ export function dashboard(
       ? { allowed: false, status: 'paused', reason: 'orchestrator_goal_cleared' }
       : pauseObserved
         ? { allowed: false, status: 'paused', reason: 'orchestrator_paused' }
-        : options?.activeTrain
+        : options?.activeTrain && (!options.trainExecutor || options.trainExecutor.configured)
           ? {
               allowed: false,
               status: 'active_train',
@@ -8066,27 +8160,43 @@ export function dashboard(
   }
   if (heldVerify) {
     const ref = heldVerify.batch.issues.map((n) => '#' + n).join(', ')
-    nextPermittedActions.push({
-      action: 'wait_main_ci_before_final_gate',
-      reason:
-        heldVerify.unclaimed.length === 1
-          ? 'Final unclaimed gate (' +
-            heldVerify.unclaimed[0] +
-            ') held until ' +
-            delivery.branch +
-            ' CI passes (current state: ' +
-            main +
-            ').'
-          : 'Remaining gates (' +
-            heldVerify.unclaimed.join(', ') +
-            ') held while ' +
-            delivery.branch +
-            ' CI is ' +
-            main +
-            '.',
-      readOnly: true,
-      ref,
-    })
+    if (heldVerify.hold === 'active_train_in_flight') {
+      nextPermittedActions.push({
+        action: 'wait_active_train_before_direct_verify',
+        reason:
+          'New direct verification gates (' +
+          heldVerify.unclaimed.join(', ') +
+          ') paused while official train ' +
+          (options?.activeTrain?.trainBranch ?? 'in flight') +
+          ' advances ' +
+          delivery.branch +
+          '; existing active work stays intact and direct verification resumes automatically once the train finishes.',
+        readOnly: true,
+        ref,
+      })
+    } else {
+      nextPermittedActions.push({
+        action: 'wait_main_ci_before_final_gate',
+        reason:
+          heldVerify.unclaimed.length === 1
+            ? 'Final unclaimed gate (' +
+              heldVerify.unclaimed[0] +
+              ') held until ' +
+              delivery.branch +
+              ' CI passes (current state: ' +
+              main +
+              ').'
+            : 'Remaining gates (' +
+              heldVerify.unclaimed.join(', ') +
+              ') held while ' +
+              delivery.branch +
+              ' CI is ' +
+              main +
+              '.',
+        readOnly: true,
+        ref,
+      })
+    }
   } else if (reservedFinalVerify) {
     const ref = reservedFinalVerify.batch.issues.map((n) => '#' + n).join(', ')
     nextPermittedActions.push({
@@ -8274,7 +8384,8 @@ export function dashboard(
           ...(b.blockDiagnostic ? { blockDiagnostic: b.blockDiagnostic } : {}),
           ...(b.blockDiagnostics?.length ? { blockDiagnostics: b.blockDiagnostics } : {}),
           staleToMain: !chainedBatches.has(b.id),
-          heldForMainCi: holdReason !== null,
+          heldForMainCi: holdReason !== null && holdReason !== 'active_train_in_flight',
+          ...(holdReason === 'active_train_in_flight' ? { heldForActiveTrain: true as const } : {}),
           ...(holdReason ? { holdReason } : {}),
           ...(b.state === 'checking' ? { claimableGatesCount } : {}),
           ...(reservedFinalGateCount > 0
