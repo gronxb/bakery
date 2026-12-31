@@ -20,7 +20,7 @@ export function readFileStamp(filePath: string): FileStamp | null {
   }
 }
 
-const FALLBACK_VERSION = '0.1.4'
+const FALLBACK_VERSION = '0.1.5'
 const EXT = import.meta.url.endsWith('.js') ? '.js' : '.ts'
 const CORE_MODULES = [
   'coordinator',

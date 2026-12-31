@@ -1290,7 +1290,7 @@ export async function worker(options: {
     const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js')
     const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js')
     const server = new McpServer(
-      { name: 'bakery-worker', version: '0.1.4' },
+      { name: 'bakery-worker', version: '0.1.5' },
       {
         instructions: `Remote Bakery worker (slot: ${slot}) connected to a designated coordinator. This worker atomically persists non-secret per-slot requestId/gate/head state locally before taking work and automatically resumes its own active assignment on reconnect without re-running already-accepted reports. Pass stopped: true only after stopping work. When multiple workers share one machine, verify toolchain/PATH readiness before starting, keep each slot in its own git worktree and isolated per-slot mutable build output directory (never share mutable build targets across concurrent slots; share only read-only or content-addressed toolchain caches keyed by OS/toolchain/lockfile), and serialize exclusive devices. Never attempt to merge or push the default branch.`,
       },
