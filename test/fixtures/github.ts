@@ -277,7 +277,26 @@ export async function api(_, path: string, query = '') {
     }
     if (path.startsWith('repos/' + repo + '/compare/')) {
       const range = decodeURIComponent(path.slice(('repos/' + repo + '/compare/').length).split('?')[0])
-      if (state.compares?.[range]) return state.compares[range]
+      if (state.compares?.[range]) {
+        const res = state.compares[range]
+        if (state.mutateMainAfterCompare && range === state.mutateMainAfterCompare.range) {
+          state.mainSha = state.mutateMainAfterCompare.newMainSha
+          delete state.mutateMainAfterCompare
+          writeFileSync(pullEditPath, JSON.stringify(state))
+        }
+        if (state.mutateHeadAfterCompare && range === state.mutateHeadAfterCompare.range) {
+          const num = state.mutateHeadAfterCompare.number
+          if (state.pulls?.[num]) {
+            state.pulls[num] = {
+              ...state.pulls[num],
+              head: { ...state.pulls[num].head, sha: state.mutateHeadAfterCompare.newHead },
+            }
+          }
+          delete state.mutateHeadAfterCompare
+          writeFileSync(pullEditPath, JSON.stringify(state))
+        }
+        return res
+      }
     }
     if (path.includes('/check-runs?') && state.checksBySha) {
       const m = path.match(/\/commits\/([^/]+)\/check-runs/)

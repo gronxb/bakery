@@ -132,9 +132,11 @@ import {
   overview,
   gate,
   openPullLinks,
+  resolveStaleBaseCompare,
   verifyDirectRepairAfterShaLineage,
   type MainPushQueueStatus,
   type PullEditPath,
+  type StaleBaseCompareResolution,
 } from './delivery.ts'
 import { coordinatorLabel, configuredFor } from './setup.ts'
 import { ensureLabels, designated } from './labels.ts'
@@ -3995,10 +3997,80 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               String(cmp?.status ?? 'unknown') +
               ').',
           )
+        // Enforce strictly linear single-parent commit history descending directly from prior.base (no merge commits).
+        const cmpCommits: { sha?: unknown; parents?: { sha?: unknown }[] }[] | null = Array.isArray(cmp?.commits)
+          ? cmp.commits
+          : null
+        const expectedCommits = typeof cmp?.ahead_by === 'number' ? cmp.ahead_by : -1
+        if (
+          !cmpCommits ||
+          !cmpCommits.length ||
+          expectedCommits <= 0 ||
+          cmpCommits.length !== expectedCommits
+        ) {
+          throw Error(
+            'Unable to verify complete linear commit history for replace_from_main update (' +
+              (cmpCommits?.length ?? 0) +
+              '/' +
+              expectedCommits +
+              '). Rebase linearly onto ' +
+              prior.base.slice(0, 7) +
+              ' without merge commits.',
+          )
+        }
+        for (let i = 0; i < cmpCommits.length; i++) {
+          const c = cmpCommits[i]
+          const sha = typeof c?.sha === 'string' ? c.sha.toLowerCase() : ''
+          const parents = Array.isArray(c?.parents) ? c.parents : null
+          if (!sha || !parents || parents.length !== 1 || typeof parents[0]?.sha !== 'string') {
+            throw Error(
+              'PR replace_from_main requires strictly linear single-parent commits (no merge commits); commit ' +
+                (sha ? sha.slice(0, 7) : '#' + (i + 1)) +
+                ' has ' +
+                (parents?.length ?? 0) +
+                ' parent(s).',
+            )
+          }
+          const expectedParent = i === 0 ? prior.base.toLowerCase() : String(cmpCommits[i - 1].sha).toLowerCase()
+          if (parents[0].sha.toLowerCase() !== expectedParent) {
+            throw Error(
+              'PR replace_from_main commit chain must descend linearly from reserved target base ' +
+                prior.base.slice(0, 7) +
+                ' (preserving all new ' +
+                pr.base.ref +
+                ' changes).',
+            )
+          }
+        }
+        if (String(cmpCommits[cmpCommits.length - 1].sha).toLowerCase() !== nextSha.toLowerCase()) {
+          throw Error('PR replace_from_main linear commit chain does not terminate at newHead ' + nextSha.slice(0, 7) + '.')
+        }
         const prChangedFilesAfter = Number(prAfter.changed_files ?? pr.changed_files ?? 0)
-        if (!Number.isFinite(prChangedFilesAfter) || prChangedFilesAfter <= 0 || prChangedFilesAfter >= PR_EDIT_MAX_COMPARE_FILES)
+        if (!Number.isFinite(prChangedFilesAfter) || prChangedFilesAfter <= 0 || prChangedFilesAfter >= PR_EDIT_MAX_COMPARE_FILES) {
+          const staleBaseShaAfter = typeof prAfter.base?.sha === 'string' ? prAfter.base.sha : ''
+          if (
+            prChangedFilesAfter >= PR_EDIT_MAX_COMPARE_FILES &&
+            staleBaseShaAfter &&
+            staleBaseShaAfter.toLowerCase() !== prior.base.toLowerCase() &&
+            staleBaseShaAfter.toLowerCase() !== targetTip.toLowerCase()
+          ) {
+            throw Error(
+              'GitHub PR #' +
+                number +
+                ' still reports stale base.sha (' +
+                staleBaseShaAfter.slice(0, 7) +
+                ') with ' +
+                prChangedFilesAfter +
+                ' changed files (>= ' +
+                PR_EDIT_MAX_COMPARE_FILES +
+                ' limit). Wait for GitHub PR diff refresh before finish_pull.',
+            )
+          }
           throw Error('Rebased PR exceeds the ' + PR_EDIT_MAX_COMPARE_FILES + '-file verification limit or has no diff. Stop and reconcile.')
-        if (prAfter.mergeable === false || prAfter.mergeable_state === 'dirty')
+        }
+        if (prAfter.mergeable == null || prAfter.mergeable_state === 'unknown')
+          throw Error('Rebased PR mergeability is still computing on GitHub (unknown). Wait and retry finish_pull.')
+        if (prAfter.mergeable !== true || prAfter.mergeable_state === 'dirty')
           throw Error('Rebased PR still has merge conflicts against ' + pr.base.ref + '. Resolve conflicts within reserved scope or release.')
       } else if (cmp?.status !== 'ahead') {
         throw Error('PR update must be a strict fast-forward on the existing branch (status=' + String(cmp?.status ?? 'unknown') + ').')
@@ -4077,6 +4149,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       prAfter.head.sha !== pr.head.sha ||
       prAfter.base.ref !== pr.base.ref ||
       prAfter.head.ref !== pr.head.ref ||
+      (isWritePullMode && (prAfter.base?.sha ?? '') !== (pr.base?.sha ?? '')) ||
       (await auth('status')).id !== id ||
       !(await designated(repo, get, coordinatorLabel()))
     )
@@ -4152,33 +4225,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         )
         if (foreignAssignee)
           throw Error('PR is assigned to another owner (' + foreignAssignee.login + '). Reconcile before editing.')
-        const prChangedFiles = Number(prAfter.changed_files ?? pr.changed_files ?? 0)
-        if (!Number.isFinite(prChangedFiles) || (pullMode === 'replace_from_main' && prChangedFiles <= 0)) {
-          throw Error(
-            'PR #' +
-              number +
-              ' has no verifiable changed files (' +
-              prChangedFiles +
-              '). Refresh before reserving mode="replace_from_main".',
-          )
-        }
-        if (prChangedFiles >= PR_EDIT_MAX_COMPARE_FILES) {
-          throw Error(
-            'PR #' +
-              number +
-              ' touches ' +
-              prChangedFiles +
-              ' files (>= ' +
-              PR_EDIT_MAX_COMPARE_FILES +
-              ' finish_pull compare limit). Keep the limit intact and use a scoped replacement handoff (split into <' +
-              PR_EDIT_MAX_COMPARE_FILES +
-              '-file scoped PRs) instead of ' +
-              (pullMode === 'replace_from_main' ? 'replace_from_main.' : 'edit_pull.'),
-          )
-        }
         const prMergeableUnknown =
-          prAfter.mergeable === null ||
-          pr.mergeable === null ||
+          prAfter.mergeable == null ||
+          pr.mergeable == null ||
           prAfter.mergeable_state === 'unknown' ||
           pr.mergeable_state === 'unknown'
         if (prMergeableUnknown) {
@@ -4190,6 +4239,67 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               '".',
           )
         }
+        const prChangedFiles = Number(prAfter.changed_files ?? pr.changed_files ?? 0)
+        if (!Number.isFinite(prChangedFiles) || (pullMode === 'replace_from_main' && prChangedFiles <= 0)) {
+          throw Error(
+            'PR #' +
+              number +
+              ' has no verifiable changed files (' +
+              prChangedFiles +
+              '). Refresh before reserving mode="replace_from_main".',
+          )
+        }
+        const verifiedPrBaseSha = typeof prAfter.base?.sha === 'string' ? prAfter.base.sha : ''
+        let staleBaseResolved: Extract<StaleBaseCompareResolution, { applied: true }> | null = null
+        if (prChangedFiles >= PR_EDIT_MAX_COMPARE_FILES) {
+          if (
+            pullMode === 'replace_from_main' &&
+            prAfter.base.ref === defaultBranch &&
+            verifiedPrBaseSha &&
+            verifiedPrBaseSha.toLowerCase() !== targetTip.toLowerCase()
+          ) {
+            const candidate = await resolveStaleBaseCompare(get, root, {
+              prNumber: number,
+              headSha: prAfter.head.sha,
+              prBaseSha: verifiedPrBaseSha,
+              targetSha: targetTip,
+              targetRef: prAfter.base.ref,
+              defaultBranch,
+              reportedChangedFiles: prChangedFiles,
+              requireDivergedMainCheck: true,
+            })
+            if (candidate.applied) {
+              staleBaseResolved = candidate
+            } else {
+              throw Error(
+                'PR #' +
+                  number +
+                  ' touches ' +
+                  prChangedFiles +
+                  ' files (>= ' +
+                  PR_EDIT_MAX_COMPARE_FILES +
+                  ' finish_pull compare limit); stale-base replace_from_main refused (' +
+                  ('reason' in candidate ? candidate.reason : 'unverifiable') +
+                  '). Keep the limit intact and split into <' +
+                  PR_EDIT_MAX_COMPARE_FILES +
+                  '-file scoped PRs.',
+              )
+            }
+          } else {
+            throw Error(
+              'PR #' +
+                number +
+                ' touches ' +
+                prChangedFiles +
+                ' files (>= ' +
+                PR_EDIT_MAX_COMPARE_FILES +
+                ' finish_pull compare limit). Keep the limit intact and use a scoped replacement handoff (split into <' +
+                PR_EDIT_MAX_COMPARE_FILES +
+                '-file scoped PRs) instead of ' +
+                (pullMode === 'replace_from_main' ? 'replace_from_main.' : 'edit_pull.'),
+            )
+          }
+        }
         const prConflicting =
           prAfter.mergeable === false ||
           pr.mergeable === false ||
@@ -4198,84 +4308,109 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         if (pullMode === 'replace_from_main') {
           if (pr.base.ref !== defaultBranch)
             throw Error('PR replace_from_main only supports PRs targeting the default branch (' + defaultBranch + ').')
-          const behindCmp = await get(
-            root +
-              '/compare/' +
-              encodeURIComponent(pr.head.sha) +
-              '...' +
-              encodeURIComponent(targetTip) +
-              '?per_page=1',
-          )
-          const aheadBy = typeof behindCmp?.ahead_by === 'number' ? behindCmp.ahead_by : 0
-          const behindFiles: { filename?: unknown; previous_filename?: unknown }[] | null = Array.isArray(
-            behindCmp?.files,
-          )
-            ? behindCmp.files
-            : null
-          if (aheadBy <= 0) {
-            throw Error(
-              'PR #' +
-                number +
-                ' is already up to date with ' +
-                pr.base.ref +
-                '; use fast-forward mode="edit" instead of mode="replace_from_main".',
-            )
-          }
-          const hasOutsideBehindFile =
-            !behindFiles ||
-            behindFiles.length >= PR_EDIT_MAX_COMPARE_FILES ||
-            behindFiles.some((f) => {
-              if (typeof f?.filename !== 'string' || !f.filename.trim()) return true
-              if (!pathWithinScope(f.filename, normalizedPaths)) return true
-              if (f.previous_filename != null) {
-                if (typeof f.previous_filename !== 'string' || !f.previous_filename.trim()) return true
-                if (!pathWithinScope(f.previous_filename, normalizedPaths)) return true
-              }
-              return false
-            })
-          if (!prConflicting && !hasOutsideBehindFile) {
-            throw Error(
-              'PR #' +
-                number +
-                ' can be updated cleanly via fast-forward mode="edit"; reserve mode="edit" instead of mode="replace_from_main".',
-            )
-          }
-          // Verify all live PR files fit under PR_EDIT_MAX_COMPARE_FILES and are covered by reserved paths
-          // so mutual-exclusion locks cover the entire PR footprint before the worker begins rebasing.
           const livePrFiles: string[] = []
-          let livePrFileEntries = 0
-          for (let page = 1; page <= 3; page++) {
-            const pageBatch = await get(root + '/pulls/' + number + '/files?per_page=100&page=' + page)
-            if (!Array.isArray(pageBatch))
-              throw Error('Unable to verify live PR file list for replace_from_main. Refresh and retry.')
-            livePrFileEntries += pageBatch.length
-            if (livePrFileEntries >= PR_EDIT_MAX_COMPARE_FILES)
-              throw Error('PR #' + number + ' file list reached or exceeded the ' + PR_EDIT_MAX_COMPARE_FILES + '-file limit.')
-            for (const f of pageBatch as { filename?: unknown; previous_filename?: unknown }[]) {
-              if (typeof f?.filename !== 'string' || !f.filename.trim())
-                throw Error('Unable to verify live PR file list for replace_from_main. Refresh and retry.')
-              livePrFiles.push(f.filename)
-              if (f.previous_filename != null) {
-                if (typeof f.previous_filename !== 'string' || !f.previous_filename.trim())
-                  throw Error('Unable to verify live PR file list for replace_from_main. Refresh and retry.')
-                livePrFiles.push(f.previous_filename)
-              }
+          if (staleBaseResolved) {
+            livePrFiles.push(...staleBaseResolved.files)
+            const [prFinal, targetTipFinal] = await Promise.all([
+              get(root + '/pulls/' + number),
+              branchTip(get, root, pr.base.ref),
+            ])
+            if (
+              prFinal.state !== 'open' ||
+              prFinal.head.sha !== prAfter.head.sha ||
+              prFinal.head.ref !== prAfter.head.ref ||
+              prFinal.base.ref !== prAfter.base.ref ||
+              prFinal.base.sha !== verifiedPrBaseSha ||
+              Number(prFinal.changed_files ?? 0) !== prChangedFiles ||
+              prFinal.mergeable == null ||
+              prFinal.mergeable_state === 'unknown' ||
+              prFinal.mergeable !== prAfter.mergeable ||
+              (prAfter.mergeable_state && prFinal.mergeable_state !== prAfter.mergeable_state) ||
+              targetTipFinal !== targetTip ||
+              (await auth('status')).id !== id ||
+              !(await designated(repo, get, coordinatorLabel()))
+            ) {
+              throw Error('PR or target branch changed during stale-base replace_from_main verification. Refresh and retry.')
             }
-            if (pageBatch.length < 100) break
+          } else {
+            const behindCmp = await get(
+              root +
+                '/compare/' +
+                encodeURIComponent(pr.head.sha) +
+                '...' +
+                encodeURIComponent(targetTip) +
+                '?per_page=1',
+            )
+            const aheadBy = typeof behindCmp?.ahead_by === 'number' ? behindCmp.ahead_by : 0
+            const behindFiles: { filename?: unknown; previous_filename?: unknown }[] | null = Array.isArray(
+              behindCmp?.files,
+            )
+              ? behindCmp.files
+              : null
+            if (aheadBy <= 0) {
+              throw Error(
+                'PR #' +
+                  number +
+                  ' is already up to date with ' +
+                  pr.base.ref +
+                  '; use fast-forward mode="edit" instead of mode="replace_from_main".',
+              )
+            }
+            const hasOutsideBehindFile =
+              !behindFiles ||
+              behindFiles.length >= PR_EDIT_MAX_COMPARE_FILES ||
+              behindFiles.some((f) => {
+                if (typeof f?.filename !== 'string' || !f.filename.trim()) return true
+                if (!pathWithinScope(f.filename, normalizedPaths)) return true
+                if (f.previous_filename != null) {
+                  if (typeof f.previous_filename !== 'string' || !f.previous_filename.trim()) return true
+                  if (!pathWithinScope(f.previous_filename, normalizedPaths)) return true
+                }
+                return false
+              })
+            if (!prConflicting && !hasOutsideBehindFile) {
+              throw Error(
+                'PR #' +
+                  number +
+                  ' can be updated cleanly via fast-forward mode="edit"; reserve mode="edit" instead of mode="replace_from_main".',
+              )
+            }
+            // Verify all live PR files fit under PR_EDIT_MAX_COMPARE_FILES and are covered by reserved paths
+            // so mutual-exclusion locks cover the entire PR footprint before the worker begins rebasing.
+            let livePrFileEntries = 0
+            for (let page = 1; page <= 3; page++) {
+              const pageBatch = await get(root + '/pulls/' + number + '/files?per_page=100&page=' + page)
+              if (!Array.isArray(pageBatch))
+                throw Error('Unable to verify live PR file list for replace_from_main. Refresh and retry.')
+              livePrFileEntries += pageBatch.length
+              if (livePrFileEntries >= PR_EDIT_MAX_COMPARE_FILES)
+                throw Error('PR #' + number + ' file list reached or exceeded the ' + PR_EDIT_MAX_COMPARE_FILES + '-file limit.')
+              for (const f of pageBatch as { filename?: unknown; previous_filename?: unknown }[]) {
+                if (typeof f?.filename !== 'string' || !f.filename.trim())
+                  throw Error('Unable to verify live PR file list for replace_from_main. Refresh and retry.')
+                livePrFiles.push(f.filename)
+                if (f.previous_filename != null) {
+                  if (typeof f.previous_filename !== 'string' || !f.previous_filename.trim())
+                    throw Error('Unable to verify live PR file list for replace_from_main. Refresh and retry.')
+                  livePrFiles.push(f.previous_filename)
+                }
+              }
+              if (pageBatch.length < 100) break
+            }
+            if (livePrFileEntries <= 0 || livePrFileEntries !== prChangedFiles)
+              throw Error('Incomplete live PR file list for replace_from_main (' + livePrFileEntries + '/' + prChangedFiles + '). Refresh and retry.')
+            const prFinal = await get(root + '/pulls/' + number)
+            if (
+              prFinal.state !== 'open' ||
+              prFinal.head.sha !== pr.head.sha ||
+              prFinal.base.ref !== pr.base.ref ||
+              prFinal.head.ref !== pr.head.ref ||
+              Number(prFinal.changed_files ?? 0) !== prChangedFiles ||
+              (await auth('status')).id !== id ||
+              !(await designated(repo, get, coordinatorLabel()))
+            )
+              throw Error('PR changed during replace_from_main verification. Refresh and retry.')
           }
-          if (livePrFileEntries <= 0 || livePrFileEntries !== prChangedFiles)
-            throw Error('Incomplete live PR file list for replace_from_main (' + livePrFileEntries + '/' + prChangedFiles + '). Refresh and retry.')
-          const prFinal = await get(root + '/pulls/' + number)
-          if (
-            prFinal.state !== 'open' ||
-            prFinal.head.sha !== pr.head.sha ||
-            prFinal.base.ref !== pr.base.ref ||
-            prFinal.head.ref !== pr.head.ref ||
-            Number(prFinal.changed_files ?? 0) !== prChangedFiles ||
-            (await auth('status')).id !== id ||
-            !(await designated(repo, get, coordinatorLabel()))
-          )
-            throw Error('PR changed during replace_from_main verification. Refresh and retry.')
           const uncoveredPrFiles = [...new Set(livePrFiles.filter((f) => !pathWithinScope(f, normalizedPaths)))]
           if (uncoveredPrFiles.length) {
             throw Error(
@@ -4307,9 +4442,12 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
               rebaseOntoBase: base,
               forceWithLeaseExpectedHead: head,
               fastForwardOnly: false as const,
+              linearHistoryOnly: true as const,
+              noMergeCommits: true as const,
               noNewPullRequest: true as const,
               allowedPaths: claimed.paths,
               requiresReverificationOnNewHead: true as const,
+              ...(staleBaseResolved ? { staleBaseRecovery: staleBaseResolved.diff } : {}),
             },
             toolPreflight: buildPullToolPreflight(head, policy.toolCacheRules, {
               prBaseSha: pr.base.sha,
@@ -4538,7 +4676,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     throw action === 'validate_candidate' ? new CandidateInvalidError(msg) : Error(msg)
   }
   if (!id) throw Error('Sign in to verify pull request links before claiming.')
-  const pulls = await openPullLinks(get, repo, repository(repo, id))
+  const pulls = await openPullLinks(get, repo, repository(repo, id), {
+    ...(policy.branch ? { defaultBranch: policy.branch } : {}),
+  })
   if (pulls.truncated) throw Error('Incomplete PR links. Reconcile before claiming.')
   rows[index] = live
   const linked = pullLinks(pulls.rows, rows)

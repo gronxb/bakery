@@ -1879,6 +1879,8 @@ test('bakery_claim_pull(mode="replace_from_main") preserves existing <300-file d
     compares: {
       [`${base1}...${headOos}`]: {
         status: 'ahead',
+        ahead_by: 1,
+        commits: [{ sha: headOos, parents: [{ sha: base1 }] }],
         files: [...pr1552Files, { filename: 'packages/outside/sneaky.ts' }],
       },
     },
@@ -1899,7 +1901,14 @@ test('bakery_claim_pull(mode="replace_from_main") preserves existing <300-file d
   writePullState({
     mainSha: base1,
     pulls: { 1552: basePr({ head: { sha: headRebased, ref: 'feat/pr-1552', repo: { full_name: 'org/repo' } }, mergeable: false, mergeable_state: 'dirty', changed_files: 34 }) },
-    compares: { [`${base1}...${headRebased}`]: { status: 'ahead', files: pr1552Files } },
+    compares: {
+      [`${base1}...${headRebased}`]: {
+        status: 'ahead',
+        ahead_by: 1,
+        commits: [{ sha: headRebased, parents: [{ sha: base1 }] }],
+        files: pr1552Files,
+      },
+    },
   })
   await assert.rejects(
     editor('finish_pull', {
@@ -1916,7 +1925,12 @@ test('bakery_claim_pull(mode="replace_from_main") preserves existing <300-file d
     mainSha: base2,
     pulls: { 1552: basePr({ head: { sha: headRebased, ref: 'feat/pr-1552', repo: { full_name: 'org/repo' } }, base: { ref: 'main', sha: base2 }, mergeable: true, mergeable_state: 'clean', changed_files: 34 }) },
     compares: {
-      [`${base1}...${headRebased}`]: { status: 'ahead', files: pr1552Files },
+      [`${base1}...${headRebased}`]: {
+        status: 'ahead',
+        ahead_by: 1,
+        commits: [{ sha: headRebased, parents: [{ sha: base1 }] }],
+        files: pr1552Files,
+      },
       [`${base1}...${base2}`]: { status: 'diverged', files: [] },
     },
   })
@@ -1946,7 +1960,12 @@ test('bakery_claim_pull(mode="replace_from_main") preserves existing <300-file d
       }),
     },
     compares: {
-      [`${base1}...${headRebased}`]: { status: 'ahead', files: pr1552Files },
+      [`${base1}...${headRebased}`]: {
+        status: 'ahead',
+        ahead_by: 1,
+        commits: [{ sha: headRebased, parents: [{ sha: base1 }] }],
+        files: pr1552Files,
+      },
       [`${base1}...${base2}`]: { status: 'ahead', files: [{ filename: 'docs/other.md' }] },
     },
   })
@@ -1998,4 +2017,799 @@ test('bakery_claim_pull(mode="replace_from_main") preserves existing <300-file d
   })
   assert.equal(indInspect.outcome, 'active')
   assert.equal(indInspect.owner, 'reviewer-2')
+})
+
+test('stale-base diverged PR (#1360 analog): isolates false overlap, enforces linear single-parent replace_from_main recovery, preserves new main changes, and fails closed on ambiguity/TOCTOU', async (t) => {
+  const { openPullLinks, openPulls, gate: checkGate } = await import('../delivery.ts')
+  const { pullLinks } = await import('../queue.ts')
+
+  const staleBase = '49bbe3a097aca880807ba3481c6b4db3a394b932'
+  const mergeBase = '2c95e1f38a0e9773f821c9a4a0730efccd581a59'
+  const liveMain = 'b1a0a22811111111111111111111111111111111'
+  const headMerged = 'e9deb8e753a2a48f6b8006a0a05c77cf2eaa9153'
+  const headLinear = 'f1234567890abcdef1234567890abcdef1234567'
+  const headMergeAttempt = 'd1234567890abcdef1234567890abcdef1234567'
+  const headClobber = 'c1234567890abcdef1234567890abcdef1234567'
+
+  const real21Files = Array.from({ length: 21 }, (_, i) => ({ filename: `packages/feature/real-${i}.ts` }))
+  const real21Paths = real21Files.map((f) => f.filename)
+  const unrelatedAndroidFile = 'tests/e2e/parity5/android-host.ts'
+  const newMainFile = 'packages/core/new-main-fix.ts'
+
+  // Part A: openPullLinks + openPulls + gate — stale base 1659 files -> resolves exact 21 files,
+  // unblocks unrelated #1688 (android-host.ts), STILL blocks real overlap (packages/feature/real-5.ts),
+  // and fails closed on merge_base===prBaseSha / >=300 real files / GraphQL TOCTOU!
+  {
+    const makeGet = (overrides?: Record<string, unknown>) => async (path: string) => {
+      if (path === 'repos/org/repo') return { default_branch: 'main' }
+      if (path === 'repos/org/repo/branches/main') return { commit: { sha: liveMain } }
+      if (path.includes('/check-runs?')) return { total_count: 1, check_runs: [{ name: 'CI', conclusion: 'success', html_url: 'https://ci/1', id: 1 }] }
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/reviews?')) return []
+      if (path === 'repos/org/repo/pulls/1360') {
+        return {
+          number: 1360,
+          state: 'open',
+          draft: false,
+          merged: false,
+          user: { login: 'org' },
+          head: { sha: headMerged, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } },
+          base: { ref: 'main', sha: staleBase },
+          changed_files: 1659,
+          mergeable: true,
+          mergeable_state: 'blocked',
+          labels: [],
+          ...(overrides?.pr1360 as Record<string, unknown> | undefined),
+        }
+      }
+      if (path === `repos/org/repo/compare/${liveMain}...${headMerged}`) {
+        return (
+          overrides?.compareMainHead ?? {
+            status: 'diverged',
+            ahead_by: 60,
+            behind_by: 1,
+            merge_base_commit: { sha: mergeBase },
+            files: real21Files,
+          }
+        )
+      }
+      if (path === `repos/org/repo/compare/${mergeBase}...${liveMain}`) {
+        return (
+          overrides?.compareMbMain ?? {
+            status: 'ahead',
+            ahead_by: 1,
+            files: [{ filename: newMainFile }, { filename: 'packages/feature/real-0.ts' }],
+          }
+        )
+      }
+      throw Error('Unexpected GET ' + path)
+    }
+
+    let toctouShiftHead: string | null = null
+    const makeGql = () => async (fields: string) => {
+      if (fields.includes('pullRequest(number:1360)')) {
+        return {
+          pullRequest: {
+            state: 'OPEN',
+            headRefOid: toctouShiftHead ?? headMerged,
+            baseRefOid: staleBase,
+            baseRefName: 'main',
+            baseRef: { target: { oid: liveMain } },
+          },
+        }
+      }
+      return {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 1360,
+              title: 'feat: 21-file PR with stale base',
+              url: 'https://github.com/org/repo/pull/1360',
+              author: { login: 'org' },
+              isDraft: false,
+              headRefOid: headMerged,
+              baseRefOid: staleBase,
+              baseRefName: 'main',
+              headRefName: 'feat/pr-1360',
+              isCrossRepository: false,
+              labels: { nodes: [] },
+              reviewDecision: 'REVIEW_REQUIRED',
+              baseRef: { target: { oid: liveMain } },
+              mergeable: 'MERGEABLE',
+              additions: 12000,
+              deletions: 8000,
+              updatedAt: '2026-12-31T00:00:00Z',
+              changedFiles: 1659,
+              files: {
+                nodes: [{ path: unrelatedAndroidFile }, ...real21Paths.map((path) => ({ path }))],
+                pageInfo: { hasNextPage: true, endCursor: 'cursor-1' },
+              },
+              closingIssuesReferences: { pageInfo: { hasNextPage: false }, nodes: [] },
+              commits: { nodes: [{ commit: { oid: headMerged, committedDate: '2026-12-31T00:00:00Z', statusCheckRollup: { state: 'SUCCESS', contexts: { pageInfo: { hasPreviousPage: false }, nodes: [] } } } }] },
+            },
+          ],
+        },
+      }
+    }
+
+    const links = await openPullLinks(makeGet(), 'org/repo', makeGql(), { defaultBranch: 'main' })
+    assert.equal(links.truncated, false)
+    assert.equal(links.rows.length, 1)
+    assert.equal(links.rows[0].files.length, 21)
+    assert.equal(links.rows[0].files.includes(unrelatedAndroidFile), false, 'stale main file excluded from overlap')
+    assert.equal(links.rows[0].files.includes('packages/feature/real-5.ts'), true, 'real PR file preserved in overlap')
+
+    const issue1688 = { number: 1688, scope: { paths: [unrelatedAndroidFile], devices: [], dependsOn: [] } } as never
+    const issueOverlap = { number: 1699, scope: { paths: ['packages/feature/real-5.ts'], devices: [], dependsOn: [] } } as never
+    const map = pullLinks(links.rows, [issue1688, issueOverlap])
+    assert.equal(map.has(1688), false, 'unrelated #1688 is NOT falsely overlapped by stale-base #1360')
+    assert.deepEqual(map.get(1699)?.possible, [1360], 'real overlap #1699 IS still blocked by #1360')
+
+    const open = await openPulls(makeGet(), 'org/repo', makeGql(), { defaultBranch: 'main' })
+    assert.equal(open.truncated, false)
+    assert.equal(open.rows[0].changedFiles, 21)
+    assert.equal(open.rows[0].staleBaseDiff?.reportedChangedFiles, 1659)
+    assert.equal(open.rows[0].staleBaseDiff?.actualChangedFiles, 21)
+    assert.equal(open.rows[0].staleBaseDiff?.status, 'diverged')
+    assert.deepEqual(open.rows[0].staleBaseDiff?.mainChangedOverlappingFiles, ['packages/feature/real-0.ts'])
+
+    // Gate exposes replaceFromMainEligible=true for clean diverged stale-base, and false when MB..M >= 300 or mergeable unknown.
+    const gateOk = await checkGate(makeGet(), 'org/repo', 1360, undefined, { canEditPull: true })
+    assert.equal(gateOk.editFeasibility?.editPath, 'replacement_from_main')
+    assert.equal(gateOk.editFeasibility?.editEligible, false)
+    assert.equal(gateOk.editFeasibility?.replaceFromMainEligible, true)
+    assert.equal(gateOk.editFeasibility?.staleBaseDiff?.actualChangedFiles, 21)
+
+    const gateGiantMainDiff = await checkGate(
+      makeGet({
+        compareMbMain: {
+          status: 'ahead',
+          ahead_by: 50,
+          files: Array.from({ length: 300 }, (_, i) => ({ filename: `packages/other/m-${i}.ts` })),
+        },
+      }),
+      'org/repo',
+      1360,
+      undefined,
+      { canEditPull: true },
+    )
+    assert.equal(gateGiantMainDiff.editFeasibility?.replaceFromMainEligible, false, 'ambiguous >=300 MB..M diff fails closed')
+
+    const gateUnknownMergeable = await checkGate(
+      makeGet({ pr1360: { mergeable: null, mergeable_state: 'unknown' } }),
+      'org/repo',
+      1360,
+      undefined,
+      { canEditPull: true },
+    )
+    assert.equal(gateUnknownMergeable.editFeasibility?.replaceFromMainEligible, false, 'unknown mergeability fails closed')
+
+    // GraphQL TOCTOU mutation after compare fails closed!
+    toctouShiftHead = '9'.repeat(40)
+    await assert.rejects(
+      openPullLinks(makeGet(), 'org/repo', makeGql(), { defaultBranch: 'main' }),
+      /Pull request changed\. Refresh before assigning work\./,
+    )
+    toctouShiftHead = null
+
+    // When merge_base === prBaseSha (real 1659-file PR, NO stale-base inflation), fails closed (falls back to full files/truncated)!
+    const nonStaleLinks = await openPullLinks(
+      makeGet({
+        compareMainHead: {
+          status: 'diverged',
+          ahead_by: 60,
+          behind_by: 1,
+          merge_base_commit: { sha: staleBase },
+          files: real21Files,
+        },
+      }),
+      'org/repo',
+      async (fields: string) => {
+        if (fields.includes('pullRequest(number:1360)')) {
+          return {
+            pullRequest: {
+              headRefOid: headMerged,
+              baseRefOid: staleBase,
+              files: { nodes: [], pageInfo: { hasNextPage: false, endCursor: 'cursor-end' } },
+            },
+          }
+        }
+        return makeGql()(fields)
+      },
+      { defaultBranch: 'main' },
+    )
+    assert.equal(nonStaleLinks.truncated, true, 'merge_base === prBaseSha refuses stale-base shortcut and fails closed')
+  }
+
+  // Part B: Full MCP claim_pull(mode="replace_from_main") + finish_pull(outcome="updated") lifecycle for diverged stale-base #1360!
+  const { home, connect } = workspace(t, 'org/repo')
+  const editor = await connect('editor-1', 'implement')
+  const otherEditor = await connect('editor-2', 'implement')
+  const reviewer = await connect('reviewer-2', 'verify')
+  const pullStatePath = join(home, 'pull-edit.json')
+  const writePullState = (state: Record<string, unknown>) => writeFileSync(pullStatePath, JSON.stringify(state))
+  const makePr1360 = (overrides?: Record<string, unknown>) => ({
+    number: 1360,
+    state: 'open',
+    draft: false,
+    user: { login: 'org' },
+    assignees: [],
+    labels: [],
+    head: { sha: headMerged, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } },
+    base: { ref: 'main', sha: staleBase },
+    mergeable: true,
+    mergeable_state: 'blocked',
+    changed_files: 1659,
+    ...overrides,
+  })
+
+  // 1. Fail closed when mergeability is unknown on diverged stale-base PR.
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makePr1360({ mergeable: null, mergeable_state: 'unknown' }) },
+    compares: {
+      [`${liveMain}...${headMerged}`]: { status: 'diverged', ahead_by: 60, behind_by: 1, merge_base_commit: { sha: mergeBase }, files: real21Files },
+      [`${mergeBase}...${liveMain}`]: { status: 'ahead', ahead_by: 1, files: [{ filename: newMainFile }] },
+    },
+  })
+  await assert.rejects(
+    editor('claim_pull', { number: 1360, head: headMerged, base: liveMain, owner: 'editor-1', requestId: randomUUID(), mode: 'replace_from_main', author: 'org', paths: real21Paths }),
+    /mergeability is still computing/i,
+  )
+
+  // 2. Fail closed when MB..M has >= 300 files (ambiguous diverged recovery).
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makePr1360() },
+    compares: {
+      [`${liveMain}...${headMerged}`]: { status: 'diverged', ahead_by: 60, behind_by: 50, merge_base_commit: { sha: mergeBase }, files: real21Files },
+      [`${mergeBase}...${liveMain}`]: { status: 'ahead', ahead_by: 50, files: Array.from({ length: 300 }, (_, i) => ({ filename: `packages/other/m-${i}.ts` })) },
+    },
+  })
+  await assert.rejects(
+    editor('claim_pull', { number: 1360, head: headMerged, base: liveMain, owner: 'editor-1', requestId: randomUUID(), mode: 'replace_from_main', author: 'org', paths: real21Paths }),
+    /diverged_main_diff_unverifiable_or_above_limit/i,
+  )
+
+  // 3. Fail closed when main advances (TOCTOU) during stale-base compare verification!
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makePr1360() },
+    compares: {
+      [`${liveMain}...${headMerged}`]: { status: 'diverged', ahead_by: 60, behind_by: 1, merge_base_commit: { sha: mergeBase }, files: real21Files },
+      [`${mergeBase}...${liveMain}`]: { status: 'ahead', ahead_by: 1, files: [{ filename: newMainFile }] },
+    },
+    mutateMainAfterCompare: { range: `${mergeBase}...${liveMain}`, newMainSha: '8'.repeat(40) },
+  })
+  await assert.rejects(
+    editor('claim_pull', { number: 1360, head: headMerged, base: liveMain, owner: 'editor-1', requestId: randomUUID(), mode: 'replace_from_main', author: 'org', paths: real21Paths }),
+    /PR or target branch changed during stale-base replace_from_main verification/i,
+  )
+
+  // 4. Fail closed when reserved paths miss even 1 of the actual 21 files.
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makePr1360() },
+    compares: {
+      [`${liveMain}...${headMerged}`]: { status: 'diverged', ahead_by: 60, behind_by: 1, merge_base_commit: { sha: mergeBase }, files: real21Files },
+      [`${mergeBase}...${liveMain}`]: { status: 'ahead', ahead_by: 1, files: [{ filename: newMainFile }, { filename: 'packages/feature/real-0.ts' }] },
+    },
+  })
+  await assert.rejects(
+    editor('claim_pull', { number: 1360, head: headMerged, base: liveMain, owner: 'editor-1', requestId: randomUUID(), mode: 'replace_from_main', author: 'org', paths: real21Paths.slice(0, 20) }),
+    /must cover all existing PR #1360 files.*real-20\.ts/i,
+  )
+
+  // 5. Valid diverged stale-base claim succeeds with all 21 paths, returns linearHistoryOnly + staleBaseRecovery,
+  //    and blocks a second competing reservation (single reservation + write lock)!
+  const claimed = await editor('claim_pull', {
+    number: 1360,
+    head: headMerged,
+    base: liveMain,
+    owner: 'editor-1',
+    requestId: randomUUID(),
+    mode: 'replace_from_main',
+    author: 'org',
+    paths: real21Paths,
+  })
+  assert.equal(claimed.mode, 'replace_from_main')
+  assert.equal(claimed.constraints.linearHistoryOnly, true)
+  assert.equal(claimed.constraints.noMergeCommits, true)
+  assert.equal(claimed.constraints.staleBaseRecovery.actualChangedFiles, 21)
+  assert.deepEqual(claimed.constraints.staleBaseRecovery.mainChangedOverlappingFiles, ['packages/feature/real-0.ts'])
+  await assert.rejects(
+    otherEditor('claim_pull', { number: 1360, head: headMerged, base: liveMain, owner: 'editor-2', requestId: randomUUID(), mode: 'replace_from_main', author: 'org', paths: real21Paths }),
+    /PR reservation active/i,
+  )
+
+  // 6. finish_pull REJECTS a merge commit (2 parents — reproducing #1360 e9deb8e7 merge-FF mistake)!
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makePr1360({ head: { sha: headMergeAttempt, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } }, base: { ref: 'main', sha: liveMain }, changed_files: 21, mergeable: true, mergeable_state: 'clean' }) },
+    compares: {
+      [`${liveMain}...${headMergeAttempt}`]: {
+        status: 'ahead',
+        ahead_by: 1,
+        commits: [{ sha: headMergeAttempt, parents: [{ sha: liveMain }, { sha: headMerged }] }],
+        files: real21Files,
+      },
+    },
+  })
+  await assert.rejects(
+    editor('finish_pull', { number: 1360, fence: claimed.fence, stopped: true, outcome: 'updated', newHead: headMergeAttempt, evidence: 'merge commit' }),
+    /strictly linear single-parent commits \(no merge commits\)/i,
+  )
+
+  // 7. finish_pull REJECTS clobbering new main file outside reserved paths!
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makePr1360({ head: { sha: headClobber, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } }, base: { ref: 'main', sha: liveMain }, changed_files: 22, mergeable: true, mergeable_state: 'clean' }) },
+    compares: {
+      [`${liveMain}...${headClobber}`]: {
+        status: 'ahead',
+        ahead_by: 1,
+        commits: [{ sha: headClobber, parents: [{ sha: liveMain }] }],
+        files: [...real21Files, { filename: newMainFile }],
+      },
+    },
+  })
+  await assert.rejects(
+    editor('finish_pull', { number: 1360, fence: claimed.fence, stopped: true, outcome: 'updated', newHead: headClobber, evidence: 'clobbered new main' }),
+    /outside reserved paths.*packages\/core\/new-main-fix\.ts/i,
+  )
+
+  // 8. finish_pull REJECTS when GitHub still reports stale base.sha with 1659 changed_files (300-file limit never relaxed)!
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makePr1360({ head: { sha: headLinear, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } }, base: { ref: 'main', sha: staleBase }, changed_files: 1659, mergeable: true, mergeable_state: 'clean' }) },
+    compares: {
+      [`${liveMain}...${headLinear}`]: {
+        status: 'ahead',
+        ahead_by: 1,
+        commits: [{ sha: headLinear, parents: [{ sha: liveMain }] }],
+        files: real21Files,
+      },
+    },
+  })
+  await assert.rejects(
+    editor('finish_pull', { number: 1360, fence: claimed.fence, stopped: true, outcome: 'updated', newHead: headLinear, evidence: 'waiting for gh refresh' }),
+    /still reports stale base\.sha.*1659 changed files/i,
+  )
+
+  // 9. Clean linear single-parent commit rooted at liveMain touching ONLY the 21 reserved files succeeds once GitHub shows 21 files,
+  //    preserving new main changes, blocking self-review, and allowing independent reviewer-2!
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makePr1360({ head: { sha: headLinear, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } }, base: { ref: 'main', sha: liveMain }, changed_files: 21, mergeable: true, mergeable_state: 'clean' }) },
+    compares: {
+      [`${liveMain}...${headLinear}`]: {
+        status: 'ahead',
+        ahead_by: 1,
+        commits: [{ sha: headLinear, parents: [{ sha: liveMain }] }],
+        files: real21Files,
+      },
+    },
+  })
+  const finished = await editor('finish_pull', {
+    number: 1360,
+    fence: claimed.fence,
+    stopped: true,
+    outcome: 'updated',
+    newHead: headLinear,
+    evidence: 'rebased linearly onto b1a0a228 preserving new main changes',
+  })
+  assert.equal(finished.outcome, 'updated')
+  assert.equal(finished.newHead, headLinear)
+  assert.equal(finished.editedFiles.length, 21)
+  assert.equal(finished.requiresFreshCi, true)
+  assert.equal(finished.requiresIndependentReview, true)
+  assert.equal(finished.selfReviewBlockedFor, 'editor-1')
+
+  await assert.rejects(
+    editor('claim_pull', { number: 1360, head: headLinear, base: liveMain, owner: 'editor-1', requestId: randomUUID() }),
+    /Editor cannot self-inspect/i,
+  )
+  const indReview = await reviewer('claim_pull', { number: 1360, head: headLinear, base: liveMain, owner: 'reviewer-2', requestId: randomUUID() })
+  assert.equal(indReview.outcome, 'active')
+})
+
+test('stale-base boundary & #1359 squash-conflict recovery: 300-file boundary, renames, non-default target, ahead/diverged checks, MB..M>=300 parity, GraphQL state TOCTOU, multi-commit linear chain, and 21->15 conflict resolution', async (t) => {
+  const { openPullLinks, openPulls, gate: checkGate, resolveStaleBaseCompare, assessPullEditPath } = await import('../delivery.ts')
+  const { pullLinks } = await import('../queue.ts')
+
+  const staleBase = '49bbe3a097aca880807ba3481c6b4db3a394b932'
+  const mergeBase = '2c95e1f38a0e9773f821c9a4a0730efccd581a59'
+  const liveMain = '2295787b11111111111111111111111111111111'
+  const liveMain2 = '3395787b22222222222222222222222222222222'
+  const headOld = 'e9deb8e753a2a48f6b8006a0a05c77cf2eaa9153'
+
+  // 1. Exact 300-file truncation boundary, rename previous_filename, malformed previous_filename, non-default branch,
+  //    ahead behind_by=0 vs ahead behind_by>0, diverged mainCmp.status!=='ahead', and malformed mainCmp entry.
+  {
+    const runResolve = (cmp: unknown, mainCmp?: unknown, overrides?: Record<string, unknown>) =>
+      resolveStaleBaseCompare(
+        async (path: string) => {
+          if (path.includes(`${liveMain}...${headOld}`)) return cmp
+          if (path.includes(`${mergeBase}...${liveMain}`)) return mainCmp
+          throw Error('Unexpected ' + path)
+        },
+        'repos/org/repo',
+        {
+          prNumber: 1360,
+          headSha: headOld,
+          prBaseSha: staleBase,
+          targetSha: liveMain,
+          targetRef: 'main',
+          defaultBranch: 'main',
+          reportedChangedFiles: 1659,
+          requireDivergedMainCheck: true,
+          ...overrides,
+        },
+      )
+
+    // 300 files exact truncation boundary -> fail closed
+    const r300 = await runResolve({
+      status: 'ahead',
+      ahead_by: 1,
+      behind_by: 0,
+      merge_base_commit: { sha: liveMain },
+      files: Array.from({ length: 300 }, (_, i) => ({ filename: `a/f-${i}.ts` })),
+    })
+    assert.equal(r300.applied, false)
+
+    // Non-default target branch -> fail closed
+    const rStacked = await runResolve(
+      { status: 'ahead', ahead_by: 1, behind_by: 0, merge_base_commit: { sha: liveMain }, files: [{ filename: 'a.ts' }] },
+      undefined,
+      { targetRef: 'feat/parent-stack' },
+    )
+    assert.equal(rStacked.applied, false)
+
+    // ahead with behind_by === 0 -> applied & mainSinceMergeBaseVerified=true
+    const rAheadOk = await runResolve({
+      status: 'ahead',
+      ahead_by: 2,
+      behind_by: 0,
+      merge_base_commit: { sha: liveMain },
+      files: [{ filename: 'pkg/new-name.ts', previous_filename: 'pkg/old-name.ts' }],
+    })
+    assert.equal(rAheadOk.applied, true)
+    if (rAheadOk.applied) {
+      assert.deepEqual(rAheadOk.files.sort(), ['pkg/new-name.ts', 'pkg/old-name.ts'])
+      assert.equal(rAheadOk.diff.mainSinceMergeBaseVerified, true)
+    }
+
+    // ahead with inconsistent behind_by > 0 -> fail closed (B2)
+    const rAheadBadBehind = await runResolve({
+      status: 'ahead',
+      ahead_by: 2,
+      behind_by: 1,
+      merge_base_commit: { sha: liveMain },
+      files: [{ filename: 'pkg/a.ts' }],
+    })
+    assert.equal(rAheadBadBehind.applied, false)
+
+    // Malformed blank previous_filename -> fail closed
+    const rBadRename = await runResolve({
+      status: 'ahead',
+      ahead_by: 1,
+      behind_by: 0,
+      merge_base_commit: { sha: liveMain },
+      files: [{ filename: 'pkg/a.ts', previous_filename: '   ' }],
+    })
+    assert.equal(rBadRename.applied, false)
+
+    // Diverged with mainCmp.status !== 'ahead' -> fail closed
+    const rBadMainStatus = await runResolve(
+      { status: 'diverged', ahead_by: 1, behind_by: 1, merge_base_commit: { sha: mergeBase }, files: [{ filename: 'pkg/a.ts' }] },
+      { status: 'diverged', files: [{ filename: 'pkg/b.ts' }] },
+    )
+    assert.equal(rBadMainStatus.applied, false)
+
+    // Diverged with malformed mainCmp entry -> fail closed when requireDivergedMainCheck=true
+    const rBadMainEntry = await runResolve(
+      { status: 'diverged', ahead_by: 1, behind_by: 1, merge_base_commit: { sha: mergeBase }, files: [{ filename: 'pkg/a.ts' }] },
+      { status: 'ahead', files: [{ filename: '   ' }] },
+    )
+    assert.equal(rBadMainEntry.applied, false)
+
+    // assessPullEditPath fails closed when mergeable is undefined (B3)
+    const undefMergeable = assessPullEditPath(
+      { number: 1360, source: 'feat/pr-1360', author: 'org', target: 'main', base: liveMain, labels: [], changedFiles: 15 },
+      'main',
+      {} as never,
+      { canEditPull: true, targetDivergenceCommits: 10, targetDivergenceFiles: 300 },
+    )
+    assert.equal(undefMergeable.replaceFromMainEligible, false, 'undefined mergeable fails closed')
+  }
+
+  // 2. openPullLinks vs openPulls parity when MB..M >= 300 (B4) + rename overlap on BOTH old/new path + GraphQL state TOCTOU (B1)!
+  {
+    const renameFiles = [{ filename: 'pkg/new-name.ts', previous_filename: 'pkg/old-name.ts' }]
+    const giantMain = { status: 'ahead', ahead_by: 80, files: Array.from({ length: 300 }, (_, i) => ({ filename: `m/f-${i}.ts` })) }
+    const makeGet = () => async (path: string) => {
+      if (path === 'repos/org/repo') return { default_branch: 'main' }
+      if (path === 'repos/org/repo/branches/main') return { commit: { sha: liveMain } }
+      if (path.includes('/check-runs?')) return { total_count: 1, check_runs: [{ name: 'CI', conclusion: 'success', html_url: 'https://ci/1', id: 1 }] }
+      if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+      if (path.includes('/reviews?')) return []
+      if (path === 'repos/org/repo/pulls/1360') {
+        return {
+          number: 1360, state: 'open', draft: false, merged: false, user: { login: 'org' },
+          head: { sha: headOld, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } },
+          base: { ref: 'main', sha: staleBase }, changed_files: 1659, mergeable: false, mergeable_state: 'dirty', labels: [],
+        }
+      }
+      if (path === `repos/org/repo/compare/${liveMain}...${headOld}`) {
+        return { status: 'diverged', ahead_by: 5, behind_by: 80, merge_base_commit: { sha: mergeBase }, files: renameFiles }
+      }
+      if (path === `repos/org/repo/compare/${mergeBase}...${liveMain}`) return giantMain
+      throw Error('Unexpected ' + path)
+    }
+    const makeGql = (verifyState?: unknown, verifyTip?: string) => async (fields: string) => {
+      if (fields.includes('pullRequest(number:1360)')) {
+        return {
+          pullRequest: {
+            ...(verifyState !== undefined ? { state: verifyState } : {}),
+            headRefOid: headOld,
+            baseRefOid: staleBase,
+            baseRefName: 'main',
+            baseRef: { target: { oid: verifyTip ?? liveMain } },
+          },
+        }
+      }
+      return {
+        pullRequests: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              number: 1360, title: 'feat: rename', url: 'https://github.com/org/repo/pull/1360', author: { login: 'org' },
+              isDraft: false, headRefOid: headOld, baseRefOid: staleBase, baseRefName: 'main', headRefName: 'feat/pr-1360',
+              isCrossRepository: false, labels: { nodes: [] }, reviewDecision: 'REVIEW_REQUIRED',
+              baseRef: { target: { oid: liveMain } }, mergeable: 'CONFLICTING', additions: 5000, deletions: 2000,
+              updatedAt: '2026-12-31T00:00:00Z', changedFiles: 1659,
+              files: { nodes: [{ path: 'tests/unrelated.ts' }], pageInfo: { hasNextPage: true, endCursor: 'c1' } },
+              closingIssuesReferences: { pageInfo: { hasNextPage: false }, nodes: [] },
+              commits: { nodes: [{ commit: { oid: headOld, committedDate: '2026-12-31T00:00:00Z', statusCheckRollup: { state: 'SUCCESS', contexts: { pageInfo: { hasPreviousPage: false }, nodes: [] } } } }] },
+            },
+          ],
+        },
+      }
+    }
+
+    const links = await openPullLinks(makeGet(), 'org/repo', makeGql('OPEN'), { defaultBranch: 'main' })
+    const open = await openPulls(makeGet(), 'org/repo', makeGql('OPEN'), { defaultBranch: 'main' })
+    assert.deepEqual(links.rows[0].files.sort(), ['pkg/new-name.ts', 'pkg/old-name.ts'])
+    assert.deepEqual(open.rows[0].files?.sort(), ['pkg/new-name.ts', 'pkg/old-name.ts'], 'openPulls and openPullLinks agree on files when MB..M>=300')
+    assert.equal(open.rows[0].staleBaseDiff?.mainSinceMergeBaseVerified, false)
+    const map = pullLinks(links.rows, [
+      { number: 1, scope: { paths: ['tests/unrelated.ts'], devices: [], dependsOn: [] } } as never,
+      { number: 2, scope: { paths: ['pkg/old-name.ts'], devices: [], dependsOn: [] } } as never,
+      { number: 3, scope: { paths: ['pkg/new-name.ts'], devices: [], dependsOn: [] } } as never,
+    ])
+    assert.equal(map.has(1), false)
+    assert.deepEqual(map.get(2)?.possible, [1360], 'rename old path blocks overlap')
+    assert.deepEqual(map.get(3)?.possible, [1360], 'rename new path blocks overlap')
+
+    // gate() reports accurate staleBaseDiff (actual=1) while keeping replaceFromMainEligible=false when MB..M>=300!
+    const g = await checkGate(makeGet(), 'org/repo', 1360, undefined, { canEditPull: true })
+    assert.equal(g.editFeasibility?.staleBaseDiff?.actualChangedFiles, 1)
+    assert.equal(g.editFeasibility?.staleBaseDiff?.mainSinceMergeBaseVerified, false)
+    assert.equal(g.editFeasibility?.replaceFromMainEligible, false)
+
+    // GraphQL TOCTOU rejects missing state (undefined), CLOSED, MERGED, and shifted baseRef.target.oid!
+    for (const [st, tipOverride] of [
+      [undefined, undefined],
+      ['CLOSED', undefined],
+      ['MERGED', undefined],
+      ['OPEN', liveMain2],
+    ] as const) {
+      await assert.rejects(
+        openPullLinks(makeGet(), 'org/repo', makeGql(st, tipOverride), { defaultBranch: 'main' }),
+        /Pull request changed\. Refresh before assigning work\./,
+      )
+    }
+  }
+
+  // 3. Exact #1359 squash-conflict scenario (2295787b...e9deb8e7: mergeable=false, 2 conflicts in 6 #1359 files + 15 remaining #1360 files,
+  //    2 unrelated Markdown files on main), plus multi-commit linear chain, truncated >250 commits, wrong first parent, unknown finish mergeable,
+  //    and main advance during refresh!
+  const { home, connect } = workspace(t, 'org/repo')
+  const editor = await connect('editor-1', 'implement')
+  const pullStatePath = join(home, 'pull-edit.json')
+  const writePullState = (state: Record<string, unknown>) => writeFileSync(pullStatePath, JSON.stringify(state))
+
+  const pr1359OverlapFiles = [
+    'native/ios/Tests/HiddenBarBackSwipeTests.swift',
+    'native/ios/Sources/BakeScreenStack.swift',
+    'native/ios/Sources/NavA.swift',
+    'native/ios/Sources/NavB.swift',
+    'native/ios/Sources/NavC.swift',
+    'native/ios/Sources/NavD.swift',
+  ]
+  const remaining15Files = Array.from({ length: 15 }, (_, i) => `native/ios/Sources/Screen1360_${i}.swift`)
+  const all21Paths = [...pr1359OverlapFiles, ...remaining15Files]
+  const all21FileObjs = all21Paths.map((filename) => ({ filename }))
+  const mainSqFiles = [...pr1359OverlapFiles, 'docs/changelog-a.md', 'docs/changelog-b.md'].map((filename) => ({ filename }))
+
+  const makeConflictPr = (overrides?: Record<string, unknown>) => ({
+    number: 1360,
+    state: 'open',
+    draft: false,
+    user: { login: 'org' },
+    assignees: [],
+    labels: [],
+    head: { sha: headOld, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } },
+    base: { ref: 'main', sha: staleBase },
+    mergeable: false,
+    mergeable_state: 'dirty',
+    changed_files: 1659,
+    ...overrides,
+  })
+
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makeConflictPr() },
+    compares: {
+      [`${liveMain}...${headOld}`]: { status: 'diverged', ahead_by: 60, behind_by: 1, merge_base_commit: { sha: mergeBase }, files: all21FileObjs },
+      [`${mergeBase}...${liveMain}`]: { status: 'ahead', ahead_by: 1, files: mainSqFiles },
+    },
+  })
+
+  // Fast-forward mode="edit" is strictly refused on conflicting stale-base PR!
+  await assert.rejects(
+    editor('claim_pull', { number: 1360, head: headOld, base: liveMain, owner: 'editor-1', requestId: randomUUID(), mode: 'edit', author: 'org', paths: all21Paths }),
+    /300 finish_pull compare limit/i,
+  )
+
+  // Reserving replace_from_main with all 21 paths succeeds and surfaces the 6 overlapping #1359 files on main!
+  const claimed = await editor('claim_pull', {
+    number: 1360,
+    head: headOld,
+    base: liveMain,
+    owner: 'editor-1',
+    requestId: randomUUID(),
+    mode: 'replace_from_main',
+    author: 'org',
+    paths: all21Paths,
+  })
+  assert.deepEqual(
+    claimed.constraints.staleBaseRecovery.mainChangedOverlappingFiles,
+    [...pr1359OverlapFiles].sort(),
+  )
+
+  const c1 = 'a1'.repeat(20)
+  const c2 = 'a2'.repeat(20)
+  const c3 = 'a3'.repeat(20)
+
+  // Unresolved conflict (mergeable=false) still fails closed on finish_pull!
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makeConflictPr({ head: { sha: c3, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } }, base: { ref: 'main', sha: liveMain }, changed_files: 15, mergeable: false, mergeable_state: 'dirty' }) },
+    compares: {
+      [`${liveMain}...${c3}`]: {
+        status: 'ahead',
+        ahead_by: 3,
+        commits: [
+          { sha: c1, parents: [{ sha: liveMain }] },
+          { sha: c2, parents: [{ sha: c1 }] },
+          { sha: c3, parents: [{ sha: c2 }] },
+        ],
+        files: remaining15Files.map((filename) => ({ filename })),
+      },
+    },
+  })
+  await assert.rejects(
+    editor('finish_pull', { number: 1360, fence: claimed.fence, stopped: true, outcome: 'updated', newHead: c3, evidence: 'still conflicting' }),
+    /still has merge conflicts/i,
+  )
+
+  // Unknown/undefined mergeability on finish_pull fails closed (B3)!
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makeConflictPr({ head: { sha: c3, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } }, base: { ref: 'main', sha: liveMain }, changed_files: 15, mergeable: undefined, mergeable_state: 'unknown' }) },
+    compares: {
+      [`${liveMain}...${c3}`]: {
+        status: 'ahead',
+        ahead_by: 1,
+        commits: [{ sha: c3, parents: [{ sha: liveMain }] }],
+        files: remaining15Files.map((filename) => ({ filename })),
+      },
+    },
+  })
+  await assert.rejects(
+    editor('finish_pull', { number: 1360, fence: claimed.fence, stopped: true, outcome: 'updated', newHead: c3, evidence: 'unknown mergeable' }),
+    /mergeability is still computing/i,
+  )
+
+  // Truncated >250 commits (ahead_by > commits.length) and wrong first parent both fail closed!
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makeConflictPr({ head: { sha: c3, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } }, base: { ref: 'main', sha: liveMain }, changed_files: 15, mergeable: true, mergeable_state: 'clean' }) },
+    compares: {
+      [`${liveMain}...${c3}`]: {
+        status: 'ahead',
+        ahead_by: 260,
+        commits: [{ sha: c3, parents: [{ sha: liveMain }] }],
+        files: remaining15Files.map((filename) => ({ filename })),
+      },
+    },
+  })
+  await assert.rejects(
+    editor('finish_pull', { number: 1360, fence: claimed.fence, stopped: true, outcome: 'updated', newHead: c3, evidence: 'truncated commits' }),
+    /complete linear commit history.*1\/260/i,
+  )
+  writePullState({
+    mainSha: liveMain,
+    pulls: { 1360: makeConflictPr({ head: { sha: c3, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } }, base: { ref: 'main', sha: liveMain }, changed_files: 15, mergeable: true, mergeable_state: 'clean' }) },
+    compares: {
+      [`${liveMain}...${c3}`]: {
+        status: 'ahead',
+        ahead_by: 1,
+        commits: [{ sha: c3, parents: [{ sha: mergeBase }] }],
+        files: remaining15Files.map((filename) => ({ filename })),
+      },
+    },
+  })
+  await assert.rejects(
+    editor('finish_pull', { number: 1360, fence: claimed.fence, stopped: true, outcome: 'updated', newHead: c3, evidence: 'wrong first parent' }),
+    /descend linearly from reserved target base/i,
+  )
+
+  // Clean 3-commit linear replay of remaining 15 files (preserving #1359's landed files & 2 unrelated Markdown files)
+  // even after main advances to liveMain2: still fails while GitHub changed_files is stale 1659, then succeeds at 15!
+  writePullState({
+    mainSha: liveMain2,
+    pulls: { 1360: makeConflictPr({ head: { sha: c3, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } }, base: { ref: 'main', sha: staleBase }, changed_files: 1659, mergeable: true, mergeable_state: 'clean' }) },
+    compares: {
+      [`${liveMain}...${c3}`]: {
+        status: 'ahead',
+        ahead_by: 3,
+        commits: [
+          { sha: c1, parents: [{ sha: liveMain }] },
+          { sha: c2, parents: [{ sha: c1 }] },
+          { sha: c3, parents: [{ sha: c2 }] },
+        ],
+        files: remaining15Files.map((filename) => ({ filename })),
+      },
+      [`${liveMain}...${liveMain2}`]: { status: 'ahead', ahead_by: 1, files: [{ filename: 'docs/another.md' }] },
+    },
+  })
+  await assert.rejects(
+    editor('finish_pull', { number: 1360, fence: claimed.fence, stopped: true, outcome: 'updated', newHead: c3, evidence: 'gh not refreshed yet' }),
+    /still reports stale base\.sha.*1659 changed files/i,
+  )
+
+  writePullState({
+    mainSha: liveMain2,
+    pulls: { 1360: makeConflictPr({ head: { sha: c3, ref: 'feat/pr-1360', repo: { full_name: 'org/repo' } }, base: { ref: 'main', sha: liveMain2 }, changed_files: 15, mergeable: true, mergeable_state: 'clean' }) },
+    compares: {
+      [`${liveMain}...${c3}`]: {
+        status: 'ahead',
+        ahead_by: 3,
+        commits: [
+          { sha: c1, parents: [{ sha: liveMain }] },
+          { sha: c2, parents: [{ sha: c1 }] },
+          { sha: c3, parents: [{ sha: c2 }] },
+        ],
+        files: remaining15Files.map((filename) => ({ filename })),
+      },
+      [`${liveMain}...${liveMain2}`]: { status: 'ahead', ahead_by: 1, files: [{ filename: 'docs/another.md' }] },
+    },
+  })
+  const done = await editor('finish_pull', {
+    number: 1360,
+    fence: claimed.fence,
+    stopped: true,
+    outcome: 'updated',
+    newHead: c3,
+    evidence: 'linearly replayed remaining 15 files onto 2295787b preserving #1359 squash & 2 markdown files',
+  })
+  assert.equal(done.outcome, 'updated')
+  assert.equal(done.editedFiles.length, 15)
+  assert.equal(done.baseMoved, true)
+  assert.equal(done.currentBase, liveMain2)
+  assert.equal(done.requiresFreshCi, true)
+  assert.equal(done.requiresIndependentReview, true)
 })

@@ -1720,6 +1720,195 @@ export async function branchTip(get: Get, root: string, branch: string): Promise
 
 export const PR_EDIT_MAX_COMPARE_FILES = 300
 
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i
+
+export type StaleBaseDiff = {
+  prBaseSha: string
+  mergeBaseSha: string
+  targetSha: string
+  reportedChangedFiles: number
+  actualChangedFiles: number
+  status: 'ahead' | 'diverged'
+  behindBy: number
+  mainSinceMergeBaseVerified: boolean
+  mainSinceMergeBaseFiles?: number
+  mainChangedOverlappingFiles?: string[]
+}
+
+export type StaleBaseCompareResolution =
+  | {
+      applied: true
+      files: string[]
+      fileEntryCount: number
+      diff: StaleBaseDiff
+    }
+  | {
+      applied: false
+      reason: string
+    }
+
+function extractValidCompareFiles(
+  rawFiles: unknown,
+  maxFiles = PR_EDIT_MAX_COMPARE_FILES,
+): { ok: true; files: string[]; entryCount: number } | { ok: false; reason: string } {
+  if (!Array.isArray(rawFiles)) return { ok: false, reason: 'compare_files_missing' }
+  if (rawFiles.length === 0) return { ok: false, reason: 'compare_files_empty' }
+  if (rawFiles.length >= maxFiles)
+    return { ok: false, reason: `compare_files_at_or_above_limit (${rawFiles.length} >= ${maxFiles})` }
+  const out: string[] = []
+  for (const f of rawFiles as { filename?: unknown; previous_filename?: unknown }[]) {
+    if (typeof f?.filename !== 'string' || !f.filename.trim())
+      return { ok: false, reason: 'compare_filename_invalid' }
+    out.push(f.filename)
+    if (f.previous_filename != null) {
+      if (typeof f.previous_filename !== 'string' || !f.previous_filename.trim())
+        return { ok: false, reason: 'compare_previous_filename_invalid' }
+      out.push(f.previous_filename)
+    }
+  }
+  return { ok: true, files: [...new Set(out)], entryCount: rawFiles.length }
+}
+
+// Fail-closed stale PR base.sha resolver: when GitHub's stored pr.base.sha lags behind the live
+// default branch tip and inflates reported changed_files >= 300, prove the exact untruncated
+// merge-base(target, head)..head diff (< 300 files) via three-dot compare and verify ancestry.
+export async function resolveStaleBaseCompare(
+  get: Get,
+  root: string,
+  input: {
+    prNumber: number
+    headSha: string
+    prBaseSha: string
+    targetSha: string
+    targetRef: string
+    defaultBranch: string
+    reportedChangedFiles: number
+    requireDivergedMainCheck?: boolean
+  },
+): Promise<StaleBaseCompareResolution> {
+  if (input.targetRef !== input.defaultBranch)
+    return { applied: false, reason: 'non_default_branch_target' }
+  if (!Number.isFinite(input.reportedChangedFiles) || input.reportedChangedFiles < PR_EDIT_MAX_COMPARE_FILES)
+    return { applied: false, reason: 'below_compare_limit' }
+  if (
+    !FULL_SHA_RE.test(input.headSha) ||
+    !FULL_SHA_RE.test(input.prBaseSha) ||
+    !FULL_SHA_RE.test(input.targetSha)
+  ) {
+    return { applied: false, reason: 'invalid_sha' }
+  }
+  if (input.prBaseSha.toLowerCase() === input.targetSha.toLowerCase())
+    return { applied: false, reason: 'pr_base_already_matches_target' }
+
+  let cmp: any
+  try {
+    cmp = await get(
+      root +
+        '/compare/' +
+        encodeURIComponent(input.targetSha) +
+        '...' +
+        encodeURIComponent(input.headSha),
+    )
+  } catch {
+    return { applied: false, reason: 'compare_unavailable' }
+  }
+  const status = cmp?.status
+  if (status !== 'ahead' && status !== 'diverged')
+    return { applied: false, reason: `compare_status_${String(status ?? 'unknown')}` }
+  const mergeBaseSha = typeof cmp?.merge_base_commit?.sha === 'string' ? cmp.merge_base_commit.sha : ''
+  if (!FULL_SHA_RE.test(mergeBaseSha)) return { applied: false, reason: 'merge_base_missing' }
+  if (mergeBaseSha.toLowerCase() === input.prBaseSha.toLowerCase())
+    return { applied: false, reason: 'merge_base_equals_pr_base_no_stale_inflation' }
+  if (status === 'ahead' && mergeBaseSha.toLowerCase() !== input.targetSha.toLowerCase())
+    return { applied: false, reason: 'ahead_merge_base_mismatch' }
+
+  const extracted = extractValidCompareFiles(cmp?.files, PR_EDIT_MAX_COMPARE_FILES)
+  if (!extracted.ok) return { applied: false, reason: 'reason' in extracted ? extracted.reason : 'compare_files_invalid' }
+
+  const behindBy = typeof cmp?.behind_by === 'number' && cmp.behind_by >= 0 ? cmp.behind_by : 0
+  if (status === 'ahead' && behindBy !== 0)
+    return { applied: false, reason: `ahead_nonzero_behind_by (${behindBy})` }
+  let mainSinceMergeBaseVerified = status === 'ahead' && behindBy === 0
+  let mainSinceMergeBaseFiles: number | undefined
+  let mainChangedOverlappingFiles: string[] | undefined
+  let divergedMainCheckReason: string | undefined
+
+  if (status === 'diverged' || mergeBaseSha.toLowerCase() !== input.targetSha.toLowerCase()) {
+    let mainCmp: any
+    try {
+      mainCmp = await get(
+        root +
+          '/compare/' +
+          encodeURIComponent(mergeBaseSha) +
+          '...' +
+          encodeURIComponent(input.targetSha),
+      )
+    } catch {
+      return { applied: false, reason: 'merge_base_to_target_compare_unavailable' }
+    }
+    if (mainCmp?.status !== 'ahead')
+      return { applied: false, reason: `merge_base_not_ancestor_of_target (${String(mainCmp?.status ?? 'unknown')})` }
+    if (Array.isArray(mainCmp?.files) && mainCmp.files.length < PR_EDIT_MAX_COMPARE_FILES) {
+      let validMainEntries = true
+      const mainPaths: string[] = []
+      for (const f of mainCmp.files as { filename?: unknown; previous_filename?: unknown }[]) {
+        if (typeof f?.filename !== 'string' || !f.filename.trim()) {
+          validMainEntries = false
+          break
+        }
+        mainPaths.push(f.filename)
+        if (f.previous_filename != null) {
+          if (typeof f.previous_filename !== 'string' || !f.previous_filename.trim()) {
+            validMainEntries = false
+            break
+          }
+          mainPaths.push(f.previous_filename)
+        }
+      }
+      if (validMainEntries) {
+        mainSinceMergeBaseVerified = true
+        mainSinceMergeBaseFiles = mainCmp.files.length
+        const normPath = (p: string) => p.replace(/\\/g, '/').replace(/^\/+/, '')
+        const prPathSet = new Set(extracted.files.map(normPath))
+        const overlaps = [...new Set(mainPaths.filter((mp) => prPathSet.has(normPath(mp))))].sort()
+        if (overlaps.length) mainChangedOverlappingFiles = overlaps
+      } else {
+        divergedMainCheckReason = 'diverged_main_diff_invalid_entry'
+      }
+    } else {
+      divergedMainCheckReason =
+        'diverged_main_diff_unverifiable_or_above_limit (' +
+        String(Array.isArray(mainCmp?.files) ? mainCmp.files.length : 'unavailable') +
+        ')'
+    }
+  }
+
+  if (input.requireDivergedMainCheck && !mainSinceMergeBaseVerified) {
+    return {
+      applied: false,
+      reason: divergedMainCheckReason ?? 'diverged_main_diff_unverifiable',
+    }
+  }
+
+  return {
+    applied: true,
+    files: extracted.files,
+    fileEntryCount: extracted.entryCount,
+    diff: {
+      prBaseSha: input.prBaseSha,
+      mergeBaseSha,
+      targetSha: input.targetSha,
+      reportedChangedFiles: input.reportedChangedFiles,
+      actualChangedFiles: extracted.entryCount,
+      status,
+      behindBy,
+      mainSinceMergeBaseVerified,
+      ...(mainSinceMergeBaseFiles !== undefined ? { mainSinceMergeBaseFiles } : {}),
+      ...(mainChangedOverlappingFiles?.length ? { mainChangedOverlappingFiles } : {}),
+    },
+  }
+}
+
 export type PullEditPath = 'incremental_edit' | 'replacement_from_main' | 'ineligible'
 
 export type PullEditFeasibility = {
@@ -1730,6 +1919,7 @@ export type PullEditFeasibility = {
   targetDivergenceCommits?: number
   targetDivergenceFiles?: number
   maxCompareFiles: number
+  staleBaseDiff?: StaleBaseDiff
   reason?: string
 }
 
@@ -1745,6 +1935,7 @@ export function assessPullEditPath(
     labels: readonly string[]
     files?: readonly string[]
     changedFiles?: number
+    staleBaseDiff?: StaleBaseDiff
     nextAction?: string
   },
   defaultBranch: string,
@@ -1757,7 +1948,7 @@ export function assessPullEditPath(
     targetDivergenceOutsidePaths?: readonly string[]
   },
 ): PullEditFeasibility {
-  const changedCount = p.changedFiles ?? p.files?.length
+  const changedCount = p.staleBaseDiff ? p.staleBaseDiff.actualChangedFiles : (p.changedFiles ?? p.files?.length)
   const baseInfo = {
     ...(typeof changedCount === 'number' ? { prChangedFiles: changedCount } : {}),
     ...(typeof options?.targetDivergenceCommits === 'number'
@@ -1766,6 +1957,7 @@ export function assessPullEditPath(
     ...(typeof options?.targetDivergenceFiles === 'number'
       ? { targetDivergenceFiles: options.targetDivergenceFiles }
       : {}),
+    ...(p.staleBaseDiff ? { staleBaseDiff: p.staleBaseDiff } : {}),
     maxCompareFiles: PR_EDIT_MAX_COMPARE_FILES,
   }
   if (
@@ -1780,10 +1972,25 @@ export function assessPullEditPath(
   }
   const canReplaceOwnScope =
     p.target === defaultBranch &&
-    p.mergeable !== 'UNKNOWN' &&
+    (p.mergeable === 'MERGEABLE' || p.mergeable === 'CONFLICTING') &&
     typeof changedCount === 'number' &&
     changedCount > 0 &&
-    changedCount < PR_EDIT_MAX_COMPARE_FILES
+    changedCount < PR_EDIT_MAX_COMPARE_FILES &&
+    (!p.staleBaseDiff || p.staleBaseDiff.mainSinceMergeBaseVerified)
+  if (p.staleBaseDiff) {
+    return {
+      editPath: 'replacement_from_main',
+      editEligible: false,
+      replaceFromMainEligible: canReplaceOwnScope,
+      ...baseInfo,
+      reason:
+        `PR #${p.number} has stale GitHub base.sha (${p.staleBaseDiff.prBaseSha.slice(0, 7)}, reporting ${p.staleBaseDiff.reportedChangedFiles} files) ` +
+        `while live ${p.target}...head (${p.staleBaseDiff.status}) touches ${p.staleBaseDiff.actualChangedFiles} file(s); ` +
+        (canReplaceOwnScope
+          ? `use linear claim_pull(mode="replace_from_main") onto current ${p.target} to restore the PR base without merge commits.`
+          : `fail closed until PR mergeability and ${p.target} divergence are verifiable.`),
+    }
+  }
   if (typeof changedCount === 'number' && changedCount >= PR_EDIT_MAX_COMPARE_FILES) {
     return {
       editPath: 'replacement_from_main',
@@ -1865,6 +2072,7 @@ export type PullSummary = {
   headAt?: string
   headPushedAt?: string
   changedFiles?: number
+  staleBaseDiff?: StaleBaseDiff
   train?: Signal
   mergeable?: string
   number: number
@@ -2304,6 +2512,80 @@ async function fetchExtraPullFiles(
   return extraFiles
 }
 
+async function resolveStaleBaseNodesForGraphQL(
+  get: Get,
+  repo: string,
+  nodes: {
+    number: number
+    headRefOid: string
+    baseRefOid: string
+    baseRefName: string
+    baseRef?: { target?: { oid?: string } }
+    changedFiles?: number
+  }[],
+  query: (fields: string, cursor?: string) => Promise<any>,
+  options?: { defaultBranch?: string; requireDivergedMainCheck?: boolean },
+): Promise<Map<number, Extract<StaleBaseCompareResolution, { applied: true }>>> {
+  const resolved = new Map<number, Extract<StaleBaseCompareResolution, { applied: true }>>()
+  const candidates = nodes.filter(
+    (p) =>
+      typeof p.changedFiles === 'number' &&
+      p.changedFiles >= PR_EDIT_MAX_COMPARE_FILES &&
+      typeof p.baseRefOid === 'string' &&
+      typeof p.baseRef?.target?.oid === 'string' &&
+      p.baseRefOid.toLowerCase() !== p.baseRef.target.oid.toLowerCase(),
+  )
+  if (!candidates.length) return resolved
+  let defaultBranch = options?.defaultBranch
+  if (!defaultBranch) {
+    try {
+      const meta = await get('repos/' + repo)
+      if (typeof meta?.default_branch === 'string' && meta.default_branch.trim()) {
+        defaultBranch = meta.default_branch.trim()
+      }
+    } catch {
+      return resolved
+    }
+  }
+  if (!defaultBranch) return resolved
+  const root = 'repos/' + repo
+  await Promise.all(
+    candidates
+      .filter((p) => p.baseRefName === defaultBranch)
+      .map(async (p) => {
+        const targetSha = p.baseRef!.target!.oid!
+        const res = await resolveStaleBaseCompare(get, root, {
+          prNumber: p.number,
+          headSha: p.headRefOid,
+          prBaseSha: p.baseRefOid,
+          targetSha,
+          targetRef: p.baseRefName,
+          defaultBranch: defaultBranch!,
+          reportedChangedFiles: p.changedFiles!,
+          requireDivergedMainCheck: options?.requireDivergedMainCheck,
+        })
+        if (!res.applied) return
+        // Post-compare TOCTOU recheck via GraphQL: ensure PR head, base.sha, target ref, and tip did not shift.
+        const verify = await query(
+          `pullRequest(number:${p.number}){state headRefOid baseRefOid baseRefName baseRef{target{oid}}}`,
+        )
+        const prNow = verify?.pullRequest
+        if (
+          !prNow ||
+          prNow.state !== 'OPEN' ||
+          prNow.headRefOid !== p.headRefOid ||
+          prNow.baseRefOid !== p.baseRefOid ||
+          prNow.baseRefName !== p.baseRefName ||
+          prNow.baseRef?.target?.oid !== targetSha
+        ) {
+          throw Error('Pull request changed. Refresh before assigning work.')
+        }
+        resolved.set(p.number, res)
+      }),
+  )
+  return resolved
+}
+
 // Lightweight open-PR link/file inventory for claim, renew, and build scheduling paths.
 // Omits expensive GraphQL fields (`mergeable`, `statusCheckRollup.contexts`, `labels`) that trigger
 // GitHub's secondary GraphQL rate limit under concurrent multi-slot worker fleets, while preserving
@@ -2312,6 +2594,7 @@ export async function openPullLinks(
   get: Get,
   repo: string,
   query?: (fields: string, cursor?: string) => Promise<any>,
+  options?: { defaultBranch?: string },
 ) {
   const pulls = new Map<
     number,
@@ -2323,6 +2606,7 @@ export async function openPullLinks(
       target: string
       files: string[]
       issues: number[]
+      staleBaseDiff?: StaleBaseDiff
     }
   >()
   let cursor: string | undefined
@@ -2353,10 +2637,21 @@ export async function openPullLinks(
       }}`,
       cursor,
     )
-    const extraFiles = await fetchExtraPullFiles(pullRequests.nodes, query)
+    const staleResolved = await resolveStaleBaseNodesForGraphQL(get, repo, pullRequests.nodes, query, {
+      defaultBranch: options?.defaultBranch,
+      requireDivergedMainCheck: false,
+    })
+    const extraFiles = await fetchExtraPullFiles(
+      pullRequests.nodes.filter((p: { number: number }) => !staleResolved.has(p.number)),
+      query,
+    )
     for (const p of pullRequests.nodes) {
-      const files: string[] = [...(p.files?.nodes ?? []).map((f: { path: string }) => f.path), ...(extraFiles.get(p.number) ?? [])]
+      const staleFix = staleResolved.get(p.number)
+      const files: string[] = staleFix
+        ? staleFix.files
+        : [...(p.files?.nodes ?? []).map((f: { path: string }) => f.path), ...(extraFiles.get(p.number) ?? [])]
       if (
+        !staleFix &&
         typeof p.changedFiles === 'number' &&
         (files.length !== p.changedFiles || new Set(files).size !== files.length)
       )
@@ -2369,6 +2664,7 @@ export async function openPullLinks(
         prBaseSha: p.baseRefOid,
         target: p.baseRefName,
         files,
+        ...(staleFix ? { staleBaseDiff: staleFix.diff } : {}),
         issues: (p.closingIssuesReferences?.nodes ?? [])
           .filter((i: { repository: { nameWithOwner: string } }) => i.repository.nameWithOwner.toLowerCase() === repo.toLowerCase())
           .map((i: { number: number }) => i.number),
@@ -2452,7 +2748,7 @@ export async function openPulls(
   get: Get,
   repo: string,
   query?: (fields: string, cursor?: string) => Promise<any>,
-  options?: { policy?: RepoPolicy },
+  options?: { policy?: RepoPolicy; defaultBranch?: string },
 ) {
   const policy = options?.policy ?? repoPolicy(repo)
   const deferredPolicy = policy.deferredCheckPolicy
@@ -2499,10 +2795,21 @@ export async function openPulls(
       }}`,
       cursor,
     )
-    const extraFiles = await fetchExtraPullFiles(pullRequests.nodes, query)
+    const staleResolved = await resolveStaleBaseNodesForGraphQL(get, repo, pullRequests.nodes, query, {
+      defaultBranch: options?.defaultBranch,
+      requireDivergedMainCheck: false,
+    })
+    const extraFiles = await fetchExtraPullFiles(
+      pullRequests.nodes.filter((p: { number: number }) => !staleResolved.has(p.number)),
+      query,
+    )
     for (const p of pullRequests.nodes) {
-      const files: string[] = [...(p.files?.nodes ?? []).map((f) => f.path), ...(extraFiles.get(p.number) ?? [])]
+      const staleFix = staleResolved.get(p.number)
+      const files: string[] = staleFix
+        ? staleFix.files
+        : [...(p.files?.nodes ?? []).map((f) => f.path), ...(extraFiles.get(p.number) ?? [])]
       if (
+        !staleFix &&
         typeof p.changedFiles === 'number' &&
         (files.length !== p.changedFiles || new Set(files).size !== files.length)
       )
@@ -2562,14 +2869,20 @@ export async function openPulls(
         updatedAt: p.updatedAt,
         headAt: commit?.committedDate,
         ...(commit?.pushedDate ? { headPushedAt: commit.pushedDate } : {}),
-        profile: files.length === p.changedFiles && Number.isSafeInteger(p.additions + p.deletions)
-          ? profile(files, p.additions + p.deletions) : undefined,
+        profile:
+          !staleFix && files.length === p.changedFiles && Number.isSafeInteger(p.additions + p.deletions)
+            ? profile(files, p.additions + p.deletions)
+            : undefined,
         ...(train ? { train } : {}),
         ...(p.mergeable ? { mergeable: p.mergeable } : {}),
         author: p.author?.login,
         draft: p.isDraft,
         files,
-        ...(typeof p.changedFiles === 'number' ? { changedFiles: p.changedFiles } : {}),
+        ...(staleFix
+          ? { changedFiles: staleFix.fileEntryCount, staleBaseDiff: staleFix.diff }
+          : typeof p.changedFiles === 'number'
+            ? { changedFiles: p.changedFiles }
+            : {}),
         head: p.headRefOid,
         base: p.baseRef?.target?.oid ?? p.baseRefOid,
         prBaseSha: p.baseRefOid,
@@ -2612,8 +2925,8 @@ export async function overview(
   const [baseSha, pulls] = await Promise.all([
     branchTip(get, root, branch),
     options?.linksOnly
-      ? openPullLinks(get, repo, query)
-      : openPulls(get, repo, query, { policy }),
+      ? openPullLinks(get, repo, query, { defaultBranch: branch })
+      : openPulls(get, repo, query, { policy, defaultBranch: branch }),
   ])
   const main = await mainChecks(get, root, baseSha, repo, branch, {
     requiredMainWorkflows: policy.requiredMainWorkflows,
@@ -2784,13 +3097,57 @@ export async function gate(
   if (!stale && now.state === 'open') {
     const sameRepo = String(now.head?.repo?.full_name ?? '').toLowerCase() === repo.toLowerCase()
     const prChangedFiles = typeof now.changed_files === 'number' ? now.changed_files : undefined
+    let staleBaseDiff: StaleBaseDiff | undefined
+    let effectiveChangedFiles = prChangedFiles
+    if (
+      sameRepo &&
+      now.base.ref === meta.default_branch &&
+      typeof prChangedFiles === 'number' &&
+      prChangedFiles >= PR_EDIT_MAX_COMPARE_FILES &&
+      typeof now.base.sha === 'string' &&
+      now.base.sha.toLowerCase() !== targetNow.toLowerCase() &&
+      now.mergeable != null &&
+      now.mergeable_state !== 'unknown'
+    ) {
+      const staleRes = await resolveStaleBaseCompare(get, root, {
+        prNumber: number,
+        headSha: now.head.sha,
+        prBaseSha: now.base.sha,
+        targetSha: targetNow,
+        targetRef: now.base.ref,
+        defaultBranch: meta.default_branch,
+        reportedChangedFiles: prChangedFiles,
+        requireDivergedMainCheck: false,
+      })
+      if (staleRes.applied) {
+        const [prGateAfter, targetGateAfter] = await Promise.all([
+          get(path),
+          branchTip(get, root, now.base.ref),
+        ])
+        if (
+          prGateAfter.state === 'open' &&
+          prGateAfter.head.sha === now.head.sha &&
+          prGateAfter.head.ref === now.head.ref &&
+          prGateAfter.base.ref === now.base.ref &&
+          prGateAfter.base.sha === now.base.sha &&
+          Number(prGateAfter.changed_files ?? 0) === prChangedFiles &&
+          prGateAfter.mergeable === now.mergeable &&
+          prGateAfter.mergeable_state === now.mergeable_state &&
+          targetGateAfter === targetNow
+        ) {
+          staleBaseDiff = staleRes.diff
+          effectiveChangedFiles = staleRes.fileEntryCount
+        }
+      }
+    }
     let targetDivergenceCommits: number | undefined
     let targetDivergenceFiles: number | undefined
     let targetDivergenceUnavailable = false
     if (
       sameRepo &&
+      !staleBaseDiff &&
       (now.mergeable !== true || now.mergeable_state === 'dirty' || now.mergeable_state === 'unknown') &&
-      (prChangedFiles === undefined || prChangedFiles < PR_EDIT_MAX_COMPARE_FILES)
+      (effectiveChangedFiles === undefined || effectiveChangedFiles < PR_EDIT_MAX_COMPARE_FILES)
     ) {
       try {
         const behindCmp = await get(
@@ -2821,7 +3178,8 @@ export async function gate(
         prBaseSha: now.base.sha,
         mergeable: now.mergeable === true ? 'MERGEABLE' : now.mergeable === false ? 'CONFLICTING' : 'UNKNOWN',
         labels,
-        changedFiles: prChangedFiles,
+        changedFiles: effectiveChangedFiles,
+        ...(staleBaseDiff ? { staleBaseDiff } : {}),
       },
       meta.default_branch,
       policy,

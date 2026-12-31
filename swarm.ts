@@ -60,6 +60,7 @@ type Brief = { base: string; done: string } & (
       profile?: Live['pulls'][number]['profile']
       train?: Live['pulls'][number]['train']
       failedChecks: string[]
+      staleBaseDiff?: Live['pulls'][number]['staleBaseDiff']
       toolPreflight: PullToolPreflight
       repairPriority?: boolean
       nonMutatingDuringMainHold?: boolean
@@ -96,6 +97,7 @@ type Brief = { base: string; done: string } & (
       overlaps: number[]
       failedChecks: string[]
       blocker?: string
+      staleBaseDiff?: Live['pulls'][number]['staleBaseDiff']
       toolPreflight: PullToolPreflight
     }
   | (Issue & {
@@ -319,6 +321,7 @@ export function frame(
       profile: p.profile,
       train: p.train,
       failedChecks: p.failedChecks,
+      ...(p.staleBaseDiff ? { staleBaseDiff: p.staleBaseDiff } : {}),
       toolPreflight: buildPullToolPreflight(p.head, policy.toolCacheRules, {
         prBaseSha: p.prBaseSha,
         targetSha: p.base,
@@ -357,12 +360,13 @@ export function frame(
         overlaps: p.overlaps,
         failedChecks: p.failedChecks,
         ...(p.inspection?.evidence ? { blocker: p.inspection.evidence } : {}),
+        ...(replaceMode && p.staleBaseDiff ? { staleBaseDiff: p.staleBaseDiff } : {}),
         toolPreflight: buildPullToolPreflight(p.head, policy.toolCacheRules, {
           prBaseSha: p.prBaseSha,
           targetSha: p.base,
         }),
         done: replaceMode
-          ? 'Reserve via bakery_claim_pull(mode="replace_from_main", author, paths covering all PR files) on the existing PR head/base. Replay/rebase this PR’s scoped changes onto current target base (no new PR, no approval/train bypass), preflight tool/cache versions in this isolated worktree, use bounded bakery_renew_pull before expiry if needed, push ONLY to the existing PR branch with git push --force-with-lease=<headRef>:<reservedHead>, then call bakery_finish_pull(outcome="updated", newHead) for strict base-to-newHead verification.'
+          ? 'Reserve via bakery_claim_pull(mode="replace_from_main", author, paths covering all PR files) on the existing PR head/base. Replay/rebase this PR’s scoped changes as strictly linear single-parent commit(s) onto current target base (no merge commits, no new PR, no approval/train bypass), preflight tool/cache versions in this isolated worktree, use bounded bakery_renew_pull before expiry if needed, push ONLY to the existing PR branch with git push --force-with-lease=<headRef>:<reservedHead>, then call bakery_finish_pull(outcome="updated", newHead) for strict base-to-newHead verification.'
           : 'Reserve via bakery_claim_pull(mode="edit", author, paths) on the existing PR head/base. Preflight tool/cache versions and recompute test/shard assignments against target PR head (rebuild ONLY in this isolated worktree on mismatch; no global env mutation or check weakening), use bounded bakery_renew_pull with sanitized progress before expiry if needed (immediately rotating fence), push a single fast-forward fix within paths (no new PR, no approval/train bypass), then call bakery_finish_pull(outcome="updated", newHead).',
       })
     }
