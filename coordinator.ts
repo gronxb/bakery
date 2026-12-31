@@ -1455,7 +1455,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     },
   ) {
     const { buildQueueMetricsContext, candidates } = await import('./candidates.ts')
-    const { fleetSlots } = await import('./fleet.ts')
+    const { fleetSlots, readObservedBoardContext } = await import('./fleet.ts')
     const { resolveGates } = await import('./repoPolicy.ts')
     let config
     if (process.env.BAKERY_FLEET_FILE) {
@@ -1533,6 +1533,15 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       effectivePolicy.deviceRules,
     )
     const status = queue.status()
+    const obsForDirect = readObservedBoardContext(db, repo)
+    const predecessorFailureActive = Boolean(
+      liveMain?.sha &&
+        obsForDirect.context &&
+        !obsForDirect.stale &&
+        obsForDirect.context.predecessorFailure?.affectedDescendants?.some(
+          (s) => s.toLowerCase() === liveMain.sha.toLowerCase(),
+        ),
+    )
     const metricsCtx = buildQueueMetricsContext({
       batches: queue.batches(),
       records: queue.receipts(),
@@ -1549,6 +1558,8 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       trainExecutor: extra?.trainExecutor,
       pushQueue,
       lastLandedHead: status.lastLandedHead,
+      lastLandedRepairHead: status.lastLandedRepairHead,
+      predecessorFailureActive,
       continuousLanding: config?.continuousLanding,
       contextSource: extra?.contextSource ?? (liveMain ? 'live' : 'local_queue_only'),
       contextStale: extra?.contextStale,
@@ -1607,11 +1618,16 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           }))
       : []
     const cacheEffectivePolicy = repoPolicy(repo, fleetCfgForCache)
+    const obsForCache = useLocal ? readObservedBoardContext(db, repo) : { stale: true as const }
     const cacheRepairLineage = observedRepairAfterShaLineage(
-      useLocal ? readObservedBoardContext(db, repo) : { stale: true },
+      obsForCache,
       cacheEffectivePolicy,
       cache.data.delivery.main?.sha,
     )
+    const cachePredecessorFailure =
+      !obsForCache.stale && cache.data.delivery.main?.state === 'pending'
+        ? (obsForCache.context?.predecessorFailure ?? null)
+        : null
     const cacheIndSlotAuth =
       !cacheStale &&
       cacheEffectivePolicy.trainPolicy &&
@@ -1697,6 +1713,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         orchestratorConsumer,
         orchestratorState: args.orchestratorState,
         directRepairAfterShaLineage: cacheRepairLineage,
+        predecessorFailure: cachePredecessorFailure,
         pauseObserved: args.pauseObserved,
         callCancelled: args.callCancelled,
       },
@@ -2060,6 +2077,14 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         repairPulls: observedBoard.context?.repairPulls,
         writer,
         lastLandedHead: status.lastLandedHead,
+        lastLandedRepairHead: status.lastLandedRepairHead,
+        predecessorFailureActive: Boolean(
+          observedBoard.context &&
+            !observedBoard.stale &&
+            observedBoard.context.predecessorFailure?.affectedDescendants?.includes(
+              observedBoard.context.mainSha.toLowerCase(),
+            ),
+        ),
         continuousLanding: config.continuousLanding,
         contextSource: observedBoard.context ? 'cached_board' : 'local_queue_only',
         contextStale: observedBoard.context ? observedBoard.stale : undefined,
@@ -2763,12 +2788,40 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             },
           }
         }
+        const allBatches = queue.batches()
+        const landedBatches = allBatches
+          .filter((b) => b.state === 'landed')
+          .sort((a, b) => (a.landedAt ?? 0) - (b.landedAt ?? 0))
+        const latestLanded = landedBatches.length ? landedBatches[landedBatches.length - 1] : undefined
         const ownPendingTip =
           Boolean(config.continuousLanding) &&
-          queue.batches().some((b) => b.state === 'landed' && !b.repair && b.head === tip)
+          Boolean(latestLanded && !latestLanded.repair && latestLanded.head === tip)
+        // Own landed direct repair pending tip (with zero active predecessor failure) allows 4/4 pre-verification ONLY;
+        // landing itself remains strictly held in landing.ts:publicationHold() until repair push CI passes.
+        const ownPendingRepairPreverify = Boolean(
+          latestLanded && latestLanded.repair && latestLanded.head === tip,
+        )
+        const chainedToTip = new Set<string>()
+        if (ownPendingRepairPreverify) {
+          const tipParents = new Set<string>([tip])
+          let progressed = true
+          while (progressed) {
+            progressed = false
+            for (const b of allBatches) {
+              if (b.state !== 'checking' || b.blockReason || chainedToTip.has(b.id) || !tipParents.has(b.parent))
+                continue
+              chainedToTip.add(b.id)
+              tipParents.add(b.head)
+              progressed = true
+            }
+          }
+        }
         return {
-          batchFilter: (b: { repair?: boolean }, unclaimed: readonly string[]) =>
-            !b.repair && (ownPendingTip || unclaimed.length > 1),
+          batchFilter: (b: { id?: string; repair?: boolean }, unclaimed: readonly string[]) =>
+            !b.repair &&
+            (ownPendingTip ||
+              (ownPendingRepairPreverify && Boolean(b.id && chainedToTip.has(b.id))) ||
+              unclaimed.length > 1),
           gateFilter: legacyGateFilter,
         }
       }
@@ -6873,6 +6926,15 @@ export function dashboard(
   ).length
   const uncertain = Boolean(staleSession || delivery.truncated || main === 'unknown')
 
+  const ownPendingLanding =
+    Boolean(direct?.continuousLanding) &&
+    Boolean(direct?.lastLandedHead) &&
+    direct?.lastLandedHead === delivery.main.sha
+  const ownPendingRepairPreverify =
+    !effectivePredecessorFailure &&
+    Boolean(direct?.lastLandedRepairHead) &&
+    direct?.lastLandedRepairHead === delivery.main.sha
+
   const batchHoldReason = (
     b: NonNullable<DirectSnapshot>['batches'][number],
     unclaimed: string[],
@@ -6892,11 +6954,8 @@ export function dashboard(
     if (main === 'failed' || main === 'cancelled') return 'main_ci_failed'
     if (main === 'action_required') return 'main_ci_action_required'
     if (effectivePredecessorFailure) return 'predecessor_sha_failed'
-    const ownPendingLanding =
-      Boolean(direct?.continuousLanding) &&
-      Boolean(direct?.lastLandedHead) &&
-      direct?.lastLandedHead === delivery.main.sha
-    if (main === 'pending' && !ownPendingLanding && unclaimed.length === 1) return 'final_gate_awaits_main_ci'
+    if (main === 'pending' && !ownPendingLanding && !ownPendingRepairPreverify && unclaimed.length === 1)
+      return 'final_gate_awaits_main_ci'
     return null
   }
 
@@ -6917,11 +6976,27 @@ export function dashboard(
               const reviewOnly = unclaimed.filter((g) => g === 'review')
               const nonReview = unclaimed.filter((g) => g !== 'review')
               return [
-                ...(reviewOnly.length ? [{ batch: b, unclaimed: reviewOnly, hold: null }] : []),
-                ...(nonReview.length ? [{ batch: b, unclaimed: nonReview, hold }] : []),
+                ...(reviewOnly.length
+                  ? [{ batch: b, unclaimed: reviewOnly, hold: null, reserveFinalGate: false, maxClaimable: reviewOnly.length }]
+                  : []),
+                ...(nonReview.length
+                  ? [{ batch: b, unclaimed: nonReview, hold, reserveFinalGate: false, maxClaimable: 0 }]
+                  : []),
               ]
             }
-            return [{ batch: b, unclaimed, hold }]
+            const reserveFinalGate =
+              hold === null &&
+              !b.repair &&
+              main === 'pending' &&
+              !ownPendingLanding &&
+              !ownPendingRepairPreverify
+            const maxClaimable =
+              hold !== null
+                ? 0
+                : reserveFinalGate
+                  ? Math.min(unclaimed.length, Math.max(0, unclaimedAll.length - 1))
+                  : unclaimed.length
+            return [{ batch: b, unclaimed, hold, reserveFinalGate, maxClaimable }]
           })
       : []
   const heldNormalGates = new Set(
@@ -6931,22 +7006,40 @@ export function dashboard(
     candidatesToCheck.filter((entry) => entry.hold !== null && entry.batch.repair).flatMap((entry) => entry.unclaimed),
   )
   const actionableCandidates = candidatesToCheck
-    .filter((entry) => entry.hold === null)
+    .filter((entry) => entry.hold === null && entry.maxClaimable > 0)
     .sort((a, b) => Number(Boolean(b.batch.repair)) - Number(Boolean(a.batch.repair)))
-    .map((entry) => ({
-      ...entry,
-      unclaimed: entry.unclaimed.filter((g) =>
-        entry.batch.repair ? !heldRepairGates.has(g) : !heldNormalGates.has(g) && !heldRepairGates.has(g),
-      ),
-    }))
-    .filter((entry) => entry.unclaimed.length > 0)
+    .map((entry) => {
+      const allowedGates = entry.unclaimed.filter((g) => !heldRepairGates.has(g))
+      if (entry.batch.repair) {
+        return {
+          ...entry,
+          unclaimed: allowedGates,
+          dispatchGates: allowedGates,
+          maxClaimable: Math.min(entry.maxClaimable, allowedGates.length),
+        }
+      }
+      // Prefer non-held gates on downstream normal batches without ever cross-masking a batch below its claimable budget.
+      const preferred = allowedGates.filter((g) => !heldNormalGates.has(g))
+      const fallback = allowedGates.filter((g) => heldNormalGates.has(g))
+      const ordered = [...preferred, ...fallback]
+      const cappedMax = Math.min(entry.maxClaimable, ordered.length)
+      const visibleGates = preferred.length >= cappedMax ? preferred : ordered
+      return {
+        ...entry,
+        unclaimed: visibleGates,
+        dispatchGates: ordered,
+        maxClaimable: cappedMax,
+      }
+    })
+    .filter((entry) => entry.maxClaimable > 0 && entry.dispatchGates.length > 0)
   const actionableVerify = actionableCandidates[0]
   const heldVerify = candidatesToCheck.find((entry) => entry.hold !== null)
+  const reservedFinalVerify = actionableCandidates.find((entry) => entry.reserveFinalGate)
 
   const mainBlocksWrites = isDirectFleet(direct)
     ? main !== 'passed' && (main !== 'pending' || Boolean(effectivePredecessorFailure))
     : main !== 'passed'
-  const runnableVerifications = actionableCandidates.reduce((sum, entry) => sum + entry.unclaimed.length, 0)
+  const runnableVerifications = actionableCandidates.reduce((sum, entry) => sum + entry.maxClaimable, 0)
   const runnableBuilds =
     !uncertain && authority === 'local-coordinator-only'
       ? !mainBlocksWrites
@@ -7099,10 +7192,12 @@ export function dashboard(
     }
     const planBatches = actionableCandidates.map((entry) => ({
       batch: entry.batch,
-      unclaimed: [...entry.unclaimed],
+      unclaimed: [...entry.dispatchGates],
+      remainingBudget: entry.maxClaimable,
     }))
-    // Pass 1a: Scarce OS gates first across every eligible batch.
+    // Pass 1a: Scarce OS gates first across every eligible batch (strictly respecting per-batch pending budget).
     for (const item of planBatches) {
+      if (item.remainingBudget <= 0) continue
       const ref = item.batch.issues.map((n) => '#' + n).join(', ')
       const verifyReason = item.batch.repair
         ? 'repair_gate_verification'
@@ -7110,6 +7205,7 @@ export function dashboard(
           ? 'speculative_verification_during_main_pending'
           : 'gate_verification'
       for (const gate of [...item.unclaimed]) {
+        if (item.remainingBudget <= 0) break
         if (gate === 'review') continue
         const chosen = pickIdleSlot(
           (s) =>
@@ -7118,6 +7214,7 @@ export function dashboard(
         )
         if (!chosen) continue
         item.unclaimed = item.unclaimed.filter((g) => g !== gate)
+        item.remainingBudget -= 1
         dispatchPlan.push({
           slot: chosen.s.slot.split('@', 1)[0],
           host: chosen.host,
@@ -7129,8 +7226,9 @@ export function dashboard(
         })
       }
     }
-    // Pass 1b: Review gates across remaining idle slots (balanced across hosts).
+    // Pass 1b: Review gates across remaining idle slots (balanced across hosts, strictly respecting per-batch pending budget).
     for (const item of planBatches) {
+      if (item.remainingBudget <= 0) continue
       if (!item.unclaimed.includes('review')) continue
       const ref = item.batch.issues.map((n) => '#' + n).join(', ')
       const verifyReason = item.batch.repair
@@ -7143,6 +7241,7 @@ export function dashboard(
       )
       if (!chosen) continue
       item.unclaimed = item.unclaimed.filter((g) => g !== 'review')
+      item.remainingBudget -= 1
       dispatchPlan.push({
         slot: chosen.s.slot.split('@', 1)[0],
         host: chosen.host,
@@ -7257,10 +7356,6 @@ export function dashboard(
                   : null
 
   const mainPushQueueState = direct?.pushQueue
-  const ownPendingLanding =
-    Boolean(direct?.continuousLanding) &&
-    Boolean(direct?.lastLandedHead) &&
-    direct?.lastLandedHead === delivery.main.sha
   const writerLane: {
     allowed: boolean
     status: 'allowed' | 'repair_only' | 'active_train' | 'held_concurrency' | 'held_main_pending' | 'blocked_main_ci' | 'paused' | 'disabled'
@@ -7306,7 +7401,11 @@ export function dashboard(
                 ? {
                     allowed: false,
                     status: 'held_main_pending',
-                    reason: direct?.continuousLanding ? 'waiting_on_external_main_ci' : 'waiting_on_main_ci',
+                    reason: ownPendingRepairPreverify
+                      ? 'waiting_on_repair_main_ci'
+                      : direct?.continuousLanding
+                        ? 'waiting_on_external_main_ci'
+                        : 'waiting_on_main_ci',
                   }
                 : isDirectFleet(direct) ||
                     Boolean(options?.writerHeartbeat?.heartbeat?.directLanding) ||
@@ -7781,7 +7880,15 @@ export function dashboard(
         (actionableVerify.batch.repair ? 'Priority repair batch: claim ' : 'Claim ') +
         'an unclaimed independent gate (' +
         actionableVerify.unclaimed.join(', ') +
-        ') via bakery_candidate_take; do not duplicate active work.',
+        ') via bakery_candidate_take' +
+        (actionableVerify.reserveFinalGate
+          ? ' (up to ' +
+            actionableVerify.maxClaimable +
+            ' gate(s) claimable now; 1 final gate reserved until ' +
+            delivery.branch +
+            ' CI passes)'
+          : '') +
+        '; do not duplicate active work.',
       readOnly: false,
       ref: actionableVerify.batch.issues.map((n) => '#' + n).join(', '),
     })
@@ -7972,6 +8079,21 @@ export function dashboard(
       readOnly: true,
       ref,
     })
+  } else if (reservedFinalVerify) {
+    const ref = reservedFinalVerify.batch.issues.map((n) => '#' + n).join(', ')
+    nextPermittedActions.push({
+      action: 'wait_main_ci_before_final_gate',
+      reason:
+        '1 final unclaimed gate per normal batch is reserved until ' +
+        delivery.branch +
+        ' CI passes (current state: ' +
+        main +
+        '); up to ' +
+        reservedFinalVerify.maxClaimable +
+        ' preliminary gate(s) remain claimable now.',
+      readOnly: true,
+      ref,
+    })
   }
   const outdatedEntries = (direct?.slots ?? []).filter((s) => !s.revoked && s.outdatedWorker)
   if (outdatedEntries.length) {
@@ -8103,8 +8225,32 @@ export function dashboard(
           }
         : {}),
       batches: (direct?.batches ?? []).map((b) => {
-        const unclaimed = b.missing.filter((g) => !b.checks.some((c) => c.gate === g && c.outcome === 'active'))
-        const holdReason = batchHoldReason(b, unclaimed)
+        const unclaimedAll = b.missing.filter((g) => !b.checks.some((c) => c.gate === g && c.outcome === 'active'))
+        const holdReason = batchHoldReason(b, unclaimedAll)
+        const reproHeld = new Set(b.heldGatesForRepro ?? [])
+        const unclaimed = reproHeld.size ? unclaimedAll.filter((g) => !reproHeld.has(g)) : unclaimedAll
+        const reserveFinalGate =
+          b.state === 'checking' &&
+          !b.blockReason &&
+          chainedBatches.has(b.id) &&
+          holdReason === null &&
+          !b.repair &&
+          main === 'pending' &&
+          !ownPendingLanding &&
+          !ownPendingRepairPreverify &&
+          unclaimedAll.length >= 2
+        const reservedFinalGateCount =
+          holdReason === 'final_gate_awaits_main_ci' ? unclaimedAll.length : reserveFinalGate ? 1 : 0
+        const claimableGatesCount =
+          b.state === 'checking' && !b.blockReason && chainedBatches.has(b.id)
+            ? holdReason === null
+              ? reserveFinalGate
+                ? Math.min(unclaimed.length, Math.max(0, unclaimedAll.length - 1))
+                : unclaimed.length
+              : holdReason === 'predecessor_sha_failed' && !b.repair
+                ? unclaimed.filter((g) => g === 'review').length
+                : 0
+            : 0
         return {
           id: b.id,
           head: b.head,
@@ -8122,6 +8268,10 @@ export function dashboard(
           staleToMain: !chainedBatches.has(b.id),
           heldForMainCi: holdReason !== null,
           ...(holdReason ? { holdReason } : {}),
+          ...(b.state === 'checking' ? { claimableGatesCount } : {}),
+          ...(reservedFinalGateCount > 0
+            ? { reservedFinalGateCount, finalGateHoldReason: 'final_gate_awaits_main_ci' as const }
+            : {}),
         }
       }),
     },

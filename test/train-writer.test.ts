@@ -8649,8 +8649,9 @@ test('bisect reproHint and linear survivor fail-closed edge cases: pending-main 
       [],
       directSnap,
     )
-    // runnableVerifications = 4 gates for clean #1684 + 1 gate (review) for suspect #1686 = 5 (NOT 8!).
-    assert.equal(board.recovery.saturation.runnableVerifications, 5)
+    // runnableVerifications = 3 preliminary gates for clean #1684 (1 final gate reserved under continuousLanding=false pending main)
+    // + 1 repro gate (review) for suspect #1686 = 4 (NOT 5 and NOT 8!).
+    assert.equal(board.recovery.saturation.runnableVerifications, 4)
     const dp = board.recovery.saturation.dispatchPlan ?? []
     assert.equal(
       dp.some((d) => d.ref === '#1686' && d.gate !== 'review'),
@@ -9478,4 +9479,476 @@ test('unique direct-repair idle-PR overlap deadlock breaker (#1695 vs #1359/#136
   const c2 = tJobs.claim([issueNormal as never], 1705, 'w2', '88888888-2222-4222-8222-222222221705', 'rev-1705', issueNormal.scope)
   tTeam.submit('w2', 1705, c2.fence, { number: 1999, issues: [1705], labels: [], head: '8'.repeat(40), base: failingSha }, 'done')
   assert.equal(tJobs.list().length, 0, 'team.recover and team.submit cleanly release without nested-tx crash')
+})
+
+test('own landed repair pending tip allows 4/4 pre-verification while strictly holding normal landing, and non-repair pending caps dispatchPlan/runnableVerifications without cross-batch masking', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { buildQueueMetricsContext, candidates } = await import('../candidates.ts')
+  const { dashboard } = await import('../coordinator.ts')
+  const { integrate } = await import('../landing.ts')
+  const { reservations } = await import('../queue.ts')
+  const { row } = await import('../src/mobileData.ts')
+
+  const repo = 'org/repo'
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+
+  const baseFailedSha = '2295787b00000000000000000000000000000000'
+  const repairTipSha = '04906f5b11111111111111111111111111111111'
+  const head1657 = '4c2d572a22222222222222222222222222222222'
+  const head1688 = '24b04a6c33333333333333333333333333333333'
+  const secondRepairHead = '99906f5b44444444444444444444444444444444'
+  const externalPendingSha = 'ee906f5b55555555555555555555555555555555'
+
+  const q = candidates(db, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+  const jobs = reservations(db, repo)
+  const makeTicket = (number: number, path: string, repairBase?: string) =>
+    row({
+      number,
+      title: `Issue #${number}`,
+      state: 'open',
+      status: { name: 'Todo' },
+      updated_at: 'r1',
+      repository_url: 'https://api.github.com/repos/' + repo,
+      labels: repairBase ? [{ name: 'bakery:ready' }, { name: 'bakery:repair' }] : [{ name: 'bakery:ready' }],
+      assignees: [],
+      sub_issues_summary: { total: 0 },
+      body:
+        '```bakery\n' +
+        JSON.stringify({
+          paths: [path],
+          devices: [],
+          dependsOn: [],
+          ...(repairBase ? { repair: { failingSha: repairBase, repro: 'test', verify: 'test' } } : {}),
+        }) +
+        '\n```',
+    })
+
+  // 1. Land a direct repair batch at repairTipSha (04906f5b).
+  const rIssue = makeTicket(1695, 'src/repair.ts', baseFailedSha)
+  const rClaim = jobs.claim([rIssue], 1695, 'mini-1@u0', 'req-1695', 'r1', rIssue.scope!, undefined, {
+    repairBase: baseFailedSha,
+    delivery: 'direct',
+  })
+  const rCandId = q.submit(rClaim, repairTipSha, baseFailedSha, {
+    core: false,
+    repair: true,
+    repairBase: baseFailedSha,
+    files: ['src/repair.ts'],
+  })
+  const rBatch = q.stageBatch({
+    candidateIds: [rCandId],
+    parent: baseFailedSha,
+    head: repairTipSha,
+    commits: { [rCandId]: repairTipSha },
+    core: false,
+    repair: true,
+    repairBase: baseFailedSha,
+  })
+  for (const [slot, gate] of [
+    ['lin-1@s1', 'linux'],
+    ['air-1@s2', 'macos'],
+    ['win-1@s3', 'windows'],
+    ['air-2@s4', 'review'],
+  ] as const) {
+    const taken = q.take(slot, 'req-r1-' + gate, [gate], undefined, undefined, { targetHead: repairTipSha })
+    assert.ok(taken)
+    q.report(taken.agent, taken.fence, taken.head, 'pass', 1, `${gate} passed`)
+  }
+  q.beginBatch(rBatch.id, baseFailedSha)
+  q.landBatch(rBatch.id, repairTipSha)
+
+  // Verify status() keeps lastLandedHead undefined (never allows continuous landing on repair tip!)
+  // while exposing lastLandedRepairHead === repairTipSha for 4/4 pre-verification only.
+  const statusAfterRepair = q.status()
+  assert.equal(statusAfterRepair.lastLandedHead, undefined, 'landed repair never sets continuousLanding lastLandedHead')
+  assert.equal(statusAfterRepair.lastLandedRepairHead, repairTipSha, 'landed repair sets lastLandedRepairHead')
+
+  // Stage #1657 on repairTipSha and #1688 chained behind #1657.
+  const t1657 = makeTicket(1657, 'src/a.ts')
+  const t1688 = makeTicket(1688, 'src/b.ts')
+  const c1657 = jobs.claim([t1657, t1688], 1657, 'mini-1@u1', 'req-1657', 'r1', t1657.scope!)
+  const c1688 = jobs.claim([t1657, t1688], 1688, 'mini-2@u2', 'req-1688', 'r1', t1688.scope!)
+  const cand1657 = q.submit(c1657, head1657, repairTipSha, { core: false, files: ['src/a.ts'] })
+  const cand1688 = q.submit(c1688, head1688, repairTipSha, { core: false, files: ['src/b.ts'] })
+  const b1657 = q.stageBatch({
+    candidateIds: [cand1657],
+    parent: repairTipSha,
+    head: head1657,
+    commits: { [cand1657]: head1657 },
+    core: false,
+  })
+  const b1688 = q.stageBatch({
+    candidateIds: [cand1688],
+    parent: head1657,
+    head: head1688,
+    commits: { [cand1688]: head1688 },
+    core: false,
+  })
+
+  const idleSlots = [
+    { slot: 'lin-1@s1', roles: ['linux', 'review'], active: 0, revoked: false, lastSeen: Date.now() },
+    { slot: 'air-1@s2', roles: ['macos', 'review'], active: 0, revoked: false, lastSeen: Date.now() },
+    { slot: 'win-1@s3', roles: ['windows', 'review'], active: 0, revoked: false, lastSeen: Date.now() },
+    { slot: 'air-2@s4', roles: ['review'], active: 0, revoked: false, lastSeen: Date.now() },
+    { slot: 'lin-2@s5', roles: ['linux'], active: 0, revoked: false, lastSeen: Date.now() },
+    { slot: 'air-3@s6', roles: ['macos'], active: 0, revoked: false, lastSeen: Date.now() },
+    { slot: 'win-2@s7', roles: ['windows'], active: 0, revoked: false, lastSeen: Date.now() },
+    { slot: 'mini-3@s8', roles: ['review'], active: 0, revoked: false, lastSeen: Date.now() },
+  ]
+  const liveStatus = q.status()
+  const repairPendingDirect = {
+    ...liveStatus,
+    metrics: q.metrics(
+      idleSlots.map((s) => s.roles),
+      buildQueueMetricsContext({
+        batches: q.batches(),
+        records: q.receipts(),
+        gates: ['review', 'linux', 'macos', 'windows'],
+        policy: {},
+        repairMode: 'direct',
+        main: { branch: 'main', sha: repairTipSha, state: 'pending' },
+        lastLandedHead: liveStatus.lastLandedHead,
+        lastLandedRepairHead: liveStatus.lastLandedRepairHead,
+        continuousLanding: true,
+        contextSource: 'live',
+      }),
+    ),
+    slots: idleSlots,
+    continuousLanding: true,
+  } as never
+
+  // 2. Option 1: Own landed repair pending tip (no predecessor failure) plans ALL 4/4 gates for #1657 & #1688,
+  //    while keeping writerLane strictly held (`waiting_on_repair_main_ci`).
+  const repairPendingBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: repairTipSha, state: 'pending', count: 5, problems: [] }, truncated: false, pulls: [] as never },
+    [],
+    [],
+    8,
+    [],
+    null,
+    [],
+    repairPendingDirect,
+  )
+  assert.equal(repairPendingBoard.recovery.saturation.runnableVerifications, 8, 'all 4/4 gates runnable on own landed repair pending tip')
+  const dpRepair = repairPendingBoard.recovery.saturation.dispatchPlan ?? []
+  assert.equal(dpRepair.filter((d) => d.ref === '#1657').length, 4, '#1657 plans all 4 gates including review')
+  assert.equal(dpRepair.filter((d) => d.ref === '#1688').length, 4, '#1688 plans all 4 gates including review')
+  assert.equal(repairPendingBoard.recovery.saturation.laneScopes.writer.allowed, false, 'normal landing remains strictly held while repair CI is pending')
+  assert.equal(repairPendingBoard.recovery.saturation.laneScopes.writer.status, 'held_main_pending')
+  assert.equal(repairPendingBoard.recovery.saturation.laneScopes.writer.reason, 'waiting_on_repair_main_ci')
+  const b1657View = repairPendingBoard.recovery.candidates.batches.find((b) => b.id === b1657.id)!
+  assert.equal(b1657View.heldForMainCi, false)
+  assert.equal(b1657View.claimableGatesCount, 4)
+  assert.equal(b1657View.reservedFinalGateCount, undefined)
+
+  // 2b. Predecessor failure active on repairTipSha MUST disable ownPendingRepairPreverify fail-closed!
+  const predFailBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: repairTipSha, state: 'pending', count: 5, problems: [] }, truncated: false, pulls: [] as never },
+    [],
+    [],
+    8,
+    [],
+    null,
+    [],
+    repairPendingDirect,
+    {
+      predecessorFailure: {
+        sha: baseFailedSha,
+        state: 'failed',
+        failingChecks: ['Apple Host'],
+        suspectIssues: [1695],
+        affectedDescendants: [repairTipSha],
+        detectedAt: Date.now(),
+      },
+    },
+  )
+  const dpPred = predFailBoard.recovery.saturation.dispatchPlan ?? []
+  assert.equal(
+    dpPred.some((d) => d.gate !== 'review'),
+    false,
+    'predecessor failure disables repair-pending 4/4 pre-verification and holds OS gates',
+  )
+  assert.equal(predFailBoard.recovery.saturation.laneScopes.writer.allowed, false)
+
+  // 3. Pass all 4/4 gates on #1657 -> real integrate() MUST STILL HOLD landing on pending repairTipSha,
+  //    and if repairTipSha then FAILS and a new repair lands, #1657's 4/4 passes on repairTipSha are superseded!
+  for (const [slot, gate] of [
+    ['lin-1@s1', 'linux'],
+    ['air-1@s2', 'macos'],
+    ['win-1@s3', 'windows'],
+    ['air-2@s4', 'review'],
+  ] as const) {
+    const taken = q.take(slot, 'req-' + gate, [gate], undefined, undefined, { targetHead: head1657 })
+    assert.ok(taken, `claim ${gate} on #1657`)
+    q.report(taken.agent, taken.fence, taken.head, 'pass', 1, `${gate} passed`)
+  }
+  assert.equal(q.missingFor(b1657).length, 0, '#1657 completed all 4/4 pre-verification gates')
+
+  let liveTip = repairTipSha
+  let advancedCount = 0
+  const fakeGit = {
+    tip: () => liveTip,
+    hasAncestor: (a: string, d: string) => a === d || (a === repairTipSha && d === secondRepairHead),
+    cleanupStaleTmpPacks: () => {},
+    ensureLocalCommit: () => {},
+    anchorTip: () => {},
+    prune: () => {},
+    listCheckRefs: () => [],
+    exclusive: async <T>(fn: () => Promise<T> | T) => fn(),
+    stack: () => {
+      throw Error('unexpected stack')
+    },
+    advance: (_oldTip: string, newHead: string) => {
+      advancedCount += 1
+      liveTip = newHead
+    },
+  } as never
+
+  const heldOnPendingRepair = await integrate(q, fakeGit, async () => {}, {
+    continuousLanding: true,
+    repairMode: 'direct',
+    targetChecks: async () => ({ sha: repairTipSha, state: 'pending' as const }),
+  })
+  assert.equal(heldOnPendingRepair.next, 'wait', '4/4 verified #1657 MUST NOT land while repairTipSha CI is pending')
+  assert.equal('reason' in heldOnPendingRepair ? heldOnPendingRepair.reason : undefined, 'target_ci')
+  assert.equal('state' in heldOnPendingRepair ? heldOnPendingRepair.state : undefined, 'pending')
+  assert.equal(advancedCount, 0, 'git.advance never called while repair CI is pending')
+
+  // Repair tip Apple CI fails -> #1657 stays blocked, second repair on repairTipSha preempts and lands -> #1657 superseded!
+  const heldOnFailedRepair = await integrate(q, fakeGit, async () => {}, {
+    continuousLanding: true,
+    repairMode: 'direct',
+    targetChecks: async () => ({ sha: repairTipSha, state: 'failed' as const }),
+  })
+  assert.equal(heldOnFailedRepair.next, 'wait')
+  assert.equal('state' in heldOnFailedRepair ? heldOnFailedRepair.state : undefined, 'failed')
+  assert.equal(advancedCount, 0)
+
+  const r2Issue = makeTicket(1699, 'src/repair2.ts', repairTipSha)
+  const r2Claim = jobs.claim([r2Issue], 1699, 'mini-4@u9', 'req-1699', 'r1', r2Issue.scope!, undefined, {
+    repairBase: repairTipSha,
+    delivery: 'direct',
+  })
+  const r2CandId = q.submit(r2Claim, secondRepairHead, repairTipSha, {
+    core: false,
+    repair: true,
+    repairBase: repairTipSha,
+    files: ['src/repair2.ts'],
+  })
+  const r2Batch = q.stageBatch({
+    candidateIds: [r2CandId],
+    parent: repairTipSha,
+    head: secondRepairHead,
+    commits: { [r2CandId]: secondRepairHead },
+    core: false,
+    repair: true,
+    repairBase: repairTipSha,
+  })
+  for (const [slot, gate] of [
+    ['lin-1@s1', 'linux'],
+    ['air-1@s2', 'macos'],
+    ['win-1@s3', 'windows'],
+    ['air-2@s4', 'review'],
+  ] as const) {
+    const taken = q.take(slot, 'req-r2-' + gate, [gate], undefined, undefined, { targetHead: secondRepairHead })
+    assert.ok(taken)
+    q.report(taken.agent, taken.fence, taken.head, 'pass', 1, `${gate} passed`)
+  }
+  const landedR2 = await integrate(q, fakeGit, async () => {}, {
+    continuousLanding: true,
+    repairMode: 'direct',
+    targetChecks: async () => ({ sha: repairTipSha, state: 'failed' as const }),
+  })
+  assert.equal(landedR2.next, 'landed')
+  assert.equal(landedR2.head, secondRepairHead)
+  assert.equal(q.batches().find((b) => b.id === b1657.id)?.state, 'superseded', 'failed repair tip invalidates #1657 4/4 passes on old SHA')
+  assert.equal(q.list().find((c) => c.id === cand1657)?.state, 'queued', '#1657 re-queues for fresh verification on new SHA')
+
+  // 4. Option 2: External pending tip (NOT own landed repair, NOT own normal tip) strictly caps dispatchPlan
+  //    & runnableVerifications to (unclaimed - 1) per batch, surfaces hold metadata upfront, and avoids cross-batch masking!
+  const extSingleDirect = {
+    gates: ['review', 'linux', 'macos', 'windows'],
+    batches: [
+      {
+        id: 'b-ext-1657',
+        candidateIds: ['c1'],
+        authors: ['mini-1'],
+        issues: [1657],
+        core: false,
+        parent: externalPendingSha,
+        head: head1657,
+        ref: 'refs/heads/bakery/check/' + head1657,
+        state: 'checking',
+        missing: ['linux', 'macos', 'windows', 'review'],
+        checks: [],
+      },
+    ],
+    staleChecks: [],
+    candidates: [],
+    metrics: q.metrics(idleSlots.map((s) => s.roles)),
+    slots: idleSlots,
+    continuousLanding: true,
+  } as never
+  const extSingleBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: externalPendingSha, state: 'pending', count: 5, problems: [] }, truncated: false, pulls: [] as never },
+    [],
+    [],
+    8,
+    [],
+    null,
+    [],
+    extSingleDirect,
+  )
+  assert.equal(extSingleBoard.recovery.saturation.runnableVerifications, 3, 'external pending caps 4-gate batch to 3 runnable')
+  const dpExtSingle = extSingleBoard.recovery.saturation.dispatchPlan ?? []
+  assert.equal(dpExtSingle.length, 3, 'dispatchPlan never schedules the 4th gate that mainBatchFilter will reject')
+  const extBatchView = extSingleBoard.recovery.candidates.batches[0]
+  assert.equal(extBatchView.heldForMainCi, false)
+  assert.equal(extBatchView.claimableGatesCount, 3)
+  assert.equal(extBatchView.reservedFinalGateCount, 1)
+  assert.equal(extBatchView.finalGateHoldReason, 'final_gate_awaits_main_ci')
+  assert.ok(
+    extSingleBoard.recovery.nextPermittedActions.some((a) => a.action === 'wait_main_ci_before_final_gate'),
+    'upfront hold reason exposed when final gate is reserved',
+  )
+  assert.equal(extSingleBoard.recovery.saturation.laneScopes.writer.reason, 'waiting_on_external_main_ci')
+
+  // 5. Option 2 multi-batch anti-cross-masking:
+  //    #1657 held at 1 gate (`review`), #1688 has all 4 gates (`linux, macos, windows, review`).
+  //    Even when NO `linux` slot is idle (only `macos`, `windows`, `review` idle), #1688 MUST still plan 3 gates (including `review`),
+  //    and when two earlier batches hold `review` + `macos`, #1688 with `['macos', 'review']` MUST still keep 1 runnable gate (not 0!).
+  const noLinuxSlots = [
+    { slot: 'air-1@s2', roles: ['macos'], active: 0, revoked: false, lastSeen: Date.now() },
+    { slot: 'win-1@s3', roles: ['windows'], active: 0, revoked: false, lastSeen: Date.now() },
+    { slot: 'air-2@s4', roles: ['review'], active: 0, revoked: false, lastSeen: Date.now() },
+  ]
+  const multiNoMaskDirect = {
+    gates: ['review', 'linux', 'macos', 'windows'],
+    batches: [
+      {
+        id: 'b-held-1657',
+        candidateIds: ['c1'],
+        authors: ['mini-1'],
+        issues: [1657],
+        core: false,
+        parent: externalPendingSha,
+        head: head1657,
+        ref: 'refs/heads/bakery/check/' + head1657,
+        state: 'checking',
+        missing: ['review'],
+        checks: [],
+      },
+      {
+        id: 'b-next-1688',
+        candidateIds: ['c2'],
+        authors: ['mini-2'],
+        issues: [1688],
+        core: false,
+        parent: head1657,
+        head: head1688,
+        ref: 'refs/heads/bakery/check/' + head1688,
+        state: 'checking',
+        missing: ['linux', 'macos', 'windows', 'review'],
+        checks: [],
+      },
+    ],
+    staleChecks: [],
+    candidates: [],
+    metrics: q.metrics(noLinuxSlots.map((s) => s.roles)),
+    slots: noLinuxSlots,
+    continuousLanding: true,
+  } as never
+  const multiNoMaskBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: externalPendingSha, state: 'pending', count: 5, problems: [] }, truncated: false, pulls: [] as never },
+    [],
+    [],
+    4,
+    [],
+    null,
+    [],
+    multiNoMaskDirect,
+  )
+  assert.equal(multiNoMaskBoard.recovery.saturation.runnableVerifications, 3)
+  const dpMulti = multiNoMaskBoard.recovery.saturation.dispatchPlan ?? []
+  assert.equal(dpMulti.length, 3, '#1688 still fills 3 gates (macos, windows, review) when linux is unavailable')
+  assert.ok(dpMulti.some((d) => d.ref === '#1688' && d.gate === 'review'), '#1657 held review does not starve #1688 review slot')
+  assert.equal(dpMulti.some((d) => d.ref === '#1657'), false, '#1657 remains strictly held at 1 gate')
+  assert.equal(multiNoMaskBoard.recovery.candidates.batches[0].claimableGatesCount, 0)
+  assert.equal(multiNoMaskBoard.recovery.candidates.batches[0].holdReason, 'final_gate_awaits_main_ci')
+  assert.equal(multiNoMaskBoard.recovery.candidates.batches[1].claimableGatesCount, 3)
+  assert.equal(multiNoMaskBoard.recovery.candidates.batches[1].reservedFinalGateCount, 1)
+
+  const twoHeldDirect = {
+    gates: ['review', 'linux', 'macos', 'windows'],
+    batches: [
+      {
+        id: 'b-h1',
+        candidateIds: ['c1'],
+        authors: ['mini-1'],
+        issues: [1657],
+        core: false,
+        parent: externalPendingSha,
+        head: head1657,
+        ref: 'refs/heads/bakery/check/' + head1657,
+        state: 'checking',
+        missing: ['review'],
+        checks: [],
+      },
+      {
+        id: 'b-h2',
+        candidateIds: ['c2'],
+        authors: ['mini-2'],
+        issues: [1658],
+        core: false,
+        parent: head1657,
+        head: '5555555555555555555555555555555555555555',
+        ref: 'refs/heads/bakery/check/' + '5'.repeat(40),
+        state: 'checking',
+        missing: ['macos'],
+        checks: [],
+      },
+      {
+        id: 'b-h3',
+        candidateIds: ['c3'],
+        authors: ['mini-3'],
+        issues: [1688],
+        core: false,
+        parent: '5555555555555555555555555555555555555555',
+        head: head1688,
+        ref: 'refs/heads/bakery/check/' + head1688,
+        state: 'checking',
+        missing: ['macos', 'review'],
+        checks: [],
+      },
+    ],
+    staleChecks: [],
+    candidates: [],
+    metrics: q.metrics(noLinuxSlots.map((s) => s.roles)),
+    slots: noLinuxSlots,
+    continuousLanding: true,
+  } as never
+  const twoHeldBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: externalPendingSha, state: 'pending', count: 5, problems: [] }, truncated: false, pulls: [] as never },
+    [],
+    [],
+    4,
+    [],
+    null,
+    [],
+    twoHeldDirect,
+  )
+  assert.equal(twoHeldBoard.recovery.saturation.runnableVerifications, 1, 'two earlier held gates must NOT drop #1688 below its 1 claimable gate')
+  assert.equal((twoHeldBoard.recovery.saturation.dispatchPlan ?? []).length, 1)
+  assert.equal((twoHeldBoard.recovery.saturation.dispatchPlan ?? [])[0].ref, '#1688')
 })

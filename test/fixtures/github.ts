@@ -176,11 +176,17 @@ export async function api(_, path: string, query = '') {
       }
       return { commit: { sha: state.mainSha } }
     }
-    if (path.includes('/check-runs?'))
+    if (path.includes('/check-runs?')) {
+      const mc = state.mainConclusion ?? 'failure'
       return {
         total_count: 1,
-        check_runs: [{ name: 'CI gate', conclusion: state.mainConclusion ?? 'failure', html_url: 'https://ci/1' }],
+        check_runs: [
+          mc === 'pending'
+            ? { name: 'CI gate', status: 'in_progress', conclusion: null, html_url: 'https://ci/1' }
+            : { name: 'CI gate', status: 'completed', conclusion: mc, html_url: 'https://ci/1' },
+        ],
       }
+    }
     if (path.includes('/status?')) return { total_count: 0, statuses: [] }
     if (path.includes('/actions/runs?')) return { total_count: 0, workflow_runs: [] }
     if (path.includes('/rules/branches/')) return []

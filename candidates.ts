@@ -399,6 +399,8 @@ export function buildQueueMetricsContext(input: {
   }
   pushQueue?: { safeToAdvance: boolean; reason?: string }
   lastLandedHead?: string
+  lastLandedRepairHead?: string
+  predecessorFailureActive?: boolean
   continuousLanding?: boolean
   contextSource: 'live' | 'cached_board' | 'local_queue_only'
   contextStale?: boolean
@@ -430,6 +432,12 @@ export function buildQueueMetricsContext(input: {
   const batchHoldReasons = new Map<string, string>()
   const ownPendingLanding = Boolean(
     input.continuousLanding && input.lastLandedHead && mainSha && input.lastLandedHead === mainSha,
+  )
+  const ownPendingRepairPreverify = Boolean(
+    !input.predecessorFailureActive &&
+      input.lastLandedRepairHead &&
+      mainSha &&
+      input.lastLandedRepairHead === mainSha,
   )
   const consumerRules = input.consumerRules ?? policy.consumerVerificationRules ?? []
   const receiptPassesConsumers = (
@@ -482,7 +490,9 @@ export function buildQueueMetricsContext(input: {
       if (!b.repair) reason = 'main_ci_action_required'
     } else if (mainState === 'pending') {
       if (b.repair) reason = 'final_gate_awaits_main_ci'
-      else if (!ownPendingLanding && unclaimed.length === 1) reason = 'final_gate_awaits_main_ci'
+      else if (input.predecessorFailureActive) reason = 'predecessor_sha_failed'
+      else if (!ownPendingLanding && !ownPendingRepairPreverify && unclaimed.length === 1)
+        reason = 'final_gate_awaits_main_ci'
     } else if (mainState === 'passed' && b.repair) {
       reason = 'repair_not_needed'
     }
@@ -865,6 +875,8 @@ export function candidates(
     const latestLanded = landedBatches.length ? landedBatches[landedBatches.length - 1] : undefined
     // Never treat a landed repair batch as eligible for normal continuous landing until its own main CI passes.
     const lastLandedHead = latestLanded && !latestLanded.repair ? latestLanded.head : undefined
+    // Track exact latest landed repair head separately so pending repair CI can allow 4/4 pre-verification ONLY (never landing).
+    const lastLandedRepairHead = latestLanded && Boolean(latestLanded.repair) ? latestLanded.head : undefined
     const activeCandidates = list().filter((c) => c.state !== 'withdrawn' && c.state !== 'complete')
     const staleChecks = records
       .filter((r) => {
@@ -916,6 +928,7 @@ export function candidates(
       }),
       staleChecks,
       ...(lastLandedHead ? { lastLandedHead } : {}),
+      ...(lastLandedRepairHead ? { lastLandedRepairHead } : {}),
       ...(reworkList().length ? { rework: reworkList() } : {}),
       ...(() => {
         const postMergeAudits = list()

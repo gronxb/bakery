@@ -3131,3 +3131,265 @@ test('live coordinator direct-repair idle-PR overlap path: next, take_build full
   })
   assert.match(out, /LIVE_COORDINATOR_REPAIR_BYPASS_OK/)
 })
+
+test('live coordinator mainBatchFilter: own landed repair pending tip allows 4/4 candidate_take (chained only, blocked on predecessorFailure), while external pending holds 4th gate and skips held front to claim downstream', async (t) => {
+  const { execFileSync } = await import('node:child_process')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { fleetSlots } = await import('../fleet.ts')
+
+  const repo = 'org/repo'
+  const { home } = workspace(t, repo, { directVerify: true, repairMode: 'direct', branch: 'main' })
+  const data = join(
+    home,
+    ...(process.platform === 'win32' ? [] : ['Library', 'Application Support']),
+    'Bakery Preview',
+  )
+  const fleetFile = join(home, 'fleet.json')
+  writeFileSync(
+    fleetFile,
+    JSON.stringify({
+      repo,
+      directory: join(home, 'unused.git'),
+      remote: 'https://github.com/org/repo.git',
+      target: 'main',
+      gates: ['review', 'linux', 'macos', 'windows'],
+      continuousLanding: true,
+    }),
+  )
+  const dbPath = join(data, 'coordination.sqlite')
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const slots = fleetSlots(db, repo)
+  const builder1 = slots.enroll({ name: 'mini-1', roles: ['build', 'macos'] })
+  const lin1 = slots.enroll({ name: 'lin-1', roles: ['linux'] })
+  const air1 = slots.enroll({ name: 'air-1', roles: ['macos'] })
+  const win1 = slots.enroll({ name: 'win-1', roles: ['windows'] })
+  const air2 = slots.enroll({ name: 'air-2', roles: ['review'] })
+
+  const baseSha = '2295787b00000000000000000000000000000000'
+  const repairTipSha = '04906f5b11111111111111111111111111111111'
+  const extTipSha = 'ee906f5b55555555555555555555555555555555'
+  const stateFile = join(home, 'repair-pr.json')
+  writeFileSync(
+    stateFile,
+    JSON.stringify({
+      mainSha: repairTipSha,
+      mainConclusion: 'pending',
+      openPulls: [],
+      issues: [
+        {
+          number: 1657,
+          title: 'Issue #1657',
+          state: 'open',
+          updated_at: 'r1',
+          repository_url: 'https://api.github.com/repos/org/repo',
+          labels: [{ name: 'bakery:ready' }],
+          assignees: [],
+          sub_issues_summary: { total: 0 },
+          body: '```bakery\n{"paths":["src/a.ts"],"devices":[],"dependsOn":[]}\n```',
+        },
+        {
+          number: 1695,
+          title: 'Issue #1695',
+          state: 'closed',
+          updated_at: 'r1',
+          repository_url: 'https://api.github.com/repos/org/repo',
+          labels: [{ name: 'bakery:ready' }, { name: 'bakery:repair' }],
+          assignees: [],
+          sub_issues_summary: { total: 0 },
+          body:
+            '```bakery\n' +
+            JSON.stringify({
+              paths: ['src/repair.ts'],
+              devices: [],
+              dependsOn: [],
+              repair: { failingSha: baseSha, repro: 't', verify: 't' },
+            }) +
+            '\n```',
+        },
+      ],
+    }),
+  )
+
+  const fixtureUrl = new URL('./fixtures/github.ts', import.meta.url).href
+  const coordinatorUrl = new URL('../coordinator.ts', import.meta.url).href
+  const candidatesUrl = new URL('../candidates.ts', import.meta.url).href
+  const queueUrl = new URL('../queue.ts', import.meta.url).href
+  const fleetUrl = new URL('../fleet.ts', import.meta.url).href
+  const mobileDataUrl = new URL('../src/mobileData.ts', import.meta.url).href
+
+  const script = `
+    import assert from 'node:assert/strict'
+    import { randomUUID } from 'node:crypto'
+    import { writeFileSync } from 'node:fs'
+    import { DatabaseSync } from 'node:sqlite'
+    import { coordinate } from ${JSON.stringify(coordinatorUrl)}
+    import { candidates } from ${JSON.stringify(candidatesUrl)}
+    import { reservations } from ${JSON.stringify(queueUrl)}
+    import { recordObservedBoardContext } from ${JSON.stringify(fleetUrl)}
+    import { row } from ${JSON.stringify(mobileDataUrl)}
+
+    const repo = ${JSON.stringify(repo)}
+    const dbPath = ${JSON.stringify(dbPath)}
+    const stateFile = ${JSON.stringify(stateFile)}
+    const baseSha = ${JSON.stringify(baseSha)}
+    const repairTipSha = ${JSON.stringify(repairTipSha)}
+    const extTipSha = ${JSON.stringify(extTipSha)}
+    const builder1 = ${JSON.stringify(builder1.slot)}
+    const lin1 = ${JSON.stringify(lin1.slot)}
+    const air1 = ${JSON.stringify(air1.slot)}
+    const win1 = ${JSON.stringify(win1.slot)}
+    const air2 = ${JSON.stringify(air2.slot)}
+
+    const db = new DatabaseSync(dbPath)
+    const q = candidates(db, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+    const jobs = reservations(db, repo)
+    const makeTicket = (number, path, repairBase) =>
+      row({
+        number,
+        title: 'Issue #' + number,
+        state: 'open',
+        status: { name: 'Todo' },
+        updated_at: 'r1',
+        repository_url: 'https://api.github.com/repos/' + repo,
+        labels: repairBase ? [{ name: 'bakery:ready' }, { name: 'bakery:repair' }] : [{ name: 'bakery:ready' }],
+        assignees: [],
+        sub_issues_summary: { total: 0 },
+        body:
+          '\`\`\`bakery\\n' +
+          JSON.stringify({
+            paths: [path],
+            devices: [],
+            dependsOn: [],
+            ...(repairBase ? { repair: { failingSha: repairBase, repro: 't', verify: 't' } } : {}),
+          }) +
+          '\\n\`\`\`',
+      })
+
+    // Land own direct repair at repairTipSha.
+    const rTicket = makeTicket(1695, 'src/repair.ts', baseSha)
+    const rClaim = jobs.claim([rTicket], 1695, builder1, randomUUID(), 'r1', rTicket.scope, undefined, {
+      repairBase: baseSha,
+      delivery: 'direct',
+    })
+    const rCand = q.submit(rClaim, repairTipSha, baseSha, { core: false, repair: true, repairBase: baseSha, files: ['src/repair.ts'] })
+    const rBatch = q.stageBatch({ candidateIds: [rCand], parent: baseSha, head: repairTipSha, commits: { [rCand]: repairTipSha }, core: false, repair: true, repairBase: baseSha })
+    for (const [slot, gate] of [[lin1, 'linux'], [air1, 'macos'], [win1, 'windows'], [air2, 'review']]) {
+      const rc = q.take(slot, randomUUID(), [gate], undefined, undefined, { targetHead: repairTipSha })
+      q.report(rc.agent, rc.fence, rc.head, 'pass', 1, 'ok')
+    }
+    q.beginBatch(rBatch.id, baseSha)
+    q.landBatch(rBatch.id, repairTipSha)
+
+    // Stage #1657 chained to repairTipSha AND a stale unchained batch on baseSha with only 1 gate remaining.
+    const t1657 = makeTicket(1657, 'src/a.ts')
+    const c1657 = jobs.claim([t1657], 1657, builder1, randomUUID(), 'r1', t1657.scope)
+    const head1657 = '4c2d572a22222222222222222222222222222222'
+    const cand1657 = q.submit(c1657, head1657, repairTipSha, { core: false, files: ['src/a.ts'] })
+    q.stageBatch({ candidateIds: [cand1657], parent: repairTipSha, head: head1657, commits: { [cand1657]: head1657 }, core: false })
+
+    // 1. Own landed repair pending tip: ALL 4/4 gates of #1657 claim cleanly via live coordinator candidate_take (no 25s wait on 4th review!).
+    const gLin = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1657 }, lin1)
+    const gMac = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1657 }, air1)
+    const gWin = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1657 }, win1)
+    const gRev = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1657 }, air2)
+    assert.equal(gLin.check?.gate, 'linux')
+    assert.equal(gMac.check?.gate, 'macos')
+    assert.equal(gWin.check?.gate, 'windows')
+    assert.equal(gRev.check?.gate, 'review', '4th final gate (review) is claimable on own landed repair pending tip')
+
+    // Release active checks on #1657 to test predecessorFailure fail-closed guard.
+    for (const res of [gLin, gMac, gWin, gRev]) {
+      q.report(res.check.agent, res.check.fence, res.check.head, 'released', 0, 'test release')
+    }
+
+    // 2. Active predecessorFailure on repairTipSha MUST block OS gates even on own landed repair pending tip
+    //    across live candidate_take, live next, AND cached next({ mode: 'cache' })!
+    // Prime local SQLite cache first via live next, then inject predecessorFailure and verify cached board parity.
+    const liveWarmBoard = await coordinate('next', { repo })
+    assert.equal(liveWarmBoard.stale, false, 'live warm next must succeed: ' + JSON.stringify(liveWarmBoard.error))
+    recordObservedBoardContext(db, repo, {
+      branch: 'main',
+      mainSha: repairTipSha,
+      mainState: 'pending',
+      predecessorFailure: {
+        sha: baseSha,
+        state: 'failed',
+        failingChecks: ['Apple Host'],
+        suspectIssues: [1695],
+        affectedDescendants: [repairTipSha],
+        detectedAt: Date.now(),
+      },
+    })
+    const cachedPredBoard = await coordinate('next', { repo, mode: 'cache' })
+    assert.equal(cachedPredBoard.cached, true)
+    const cachedB1657 = cachedPredBoard.recovery.candidates.batches.find((b) => b.head === head1657)
+    assert.equal(cachedB1657?.heldForMainCi, true, 'cached board holds #1657 on predecessor_sha_failed')
+    assert.equal(cachedB1657?.holdReason, 'predecessor_sha_failed')
+    assert.equal(cachedB1657?.claimableGatesCount, 1, 'cached board allows only review during predecessor_sha_failed')
+    assert.equal(
+      (cachedPredBoard.recovery.saturation.dispatchPlan ?? []).some((d) => d.gate !== 'review'),
+      false,
+      'cached board dispatchPlan never schedules OS gates during predecessor_sha_failed',
+    )
+    assert.equal(cachedPredBoard.recovery.saturation.laneScopes.writer.allowed, false)
+    assert.equal(cachedPredBoard.recovery.saturation.laneScopes.writer.status, 'blocked_main_ci')
+
+    const blockedLin = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1657 }, lin1)
+    assert.equal(blockedLin.next, 'wait', 'predecessorFailure blocks linux gate on repair pending tip')
+    const allowedRev = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1657 }, air2)
+    assert.equal(allowedRev.check?.gate, 'review', 'predecessorFailure still allows independent review')
+    q.report(allowedRev.check.agent, allowedRev.check.fence, allowedRev.check.head, 'released', 0, 'test release')
+    recordObservedBoardContext(db, repo, { branch: 'main', mainSha: repairTipSha, mainState: 'pending', predecessorFailure: null })
+
+    // 3. Unchained stale batch (parent=baseSha, 1 gate left) MUST NOT get ownPendingRepairPreverify bypass!
+    const tStale = makeTicket(1656, 'src/stale.ts')
+    const cStale = jobs.claim([tStale], 1656, builder1, randomUUID(), 'r1', tStale.scope)
+    const headStale = '5555555555555555555555555555555555555555'
+    const candStale = q.submit(cStale, headStale, baseSha, { core: false, files: ['src/stale.ts'] })
+    q.stageBatch({ candidateIds: [candStale], parent: baseSha, head: headStale, commits: { [candStale]: headStale }, core: false })
+    for (const [slot, gate] of [[lin1, 'linux'], [air1, 'macos'], [win1, 'windows']]) {
+      const c = q.take(slot, randomUUID(), [gate], undefined, undefined, { targetHead: headStale })
+      q.report(c.agent, c.fence, c.head, 'pass', 1, 'ok')
+    }
+    const staleRevWait = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: headStale }, air2)
+    assert.equal(staleRevWait.next, 'wait', 'unchained stale batch is NOT granted repair-pending 4/4 bypass')
+
+    // 4. External pending tip (NOT latestLanded.head): holds 4th gate on #1657 AND skips #1657 to claim #1688 review!
+    writeFileSync(stateFile, JSON.stringify({ mainSha: extTipSha, mainConclusion: 'pending', openPulls: [], issues: [] }))
+    const t1688 = makeTicket(1688, 'src/b.ts')
+    const c1688 = jobs.claim([t1688], 1688, builder1, randomUUID(), 'r1', t1688.scope)
+    const head1688 = '24b04a6c33333333333333333333333333333333'
+    const cand1688 = q.submit(c1688, head1688, head1657, { core: false, files: ['src/b.ts'] })
+    q.stageBatch({ candidateIds: [cand1688], parent: head1657, head: head1688, commits: { [cand1688]: head1688 }, core: false })
+    // Take 3 gates on #1657 under external pending tip.
+    const e1 = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1657 }, lin1)
+    const e2 = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1657 }, air1)
+    const e3 = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1657 }, win1)
+    assert.equal(e1.check?.gate, 'linux')
+    assert.equal(e2.check?.gate, 'macos')
+    assert.equal(e3.check?.gate, 'windows')
+    // 4th gate on #1657 MUST wait under external pending tip!
+    const e4Wait = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1657 }, air2)
+    assert.equal(e4Wait.next, 'wait', 'external pending tip strictly holds 4th final gate of #1657')
+    // Unpinned review worker skips held #1657 and claims #1688 review cleanly!
+    const e1688Rev = await coordinate('candidate_take', { repo, requestId: randomUUID() }, air2)
+    assert.equal(e1688Rev.check?.head, head1688, 'review worker skips held #1657 and claims downstream #1688')
+    assert.equal(e1688Rev.check?.gate, 'review')
+
+    db.close()
+    console.log('LIVE_MAIN_BATCH_FILTER_REPAIR_PENDING_OK')
+  `
+
+  const out = execFileSync(process.execPath, ['--import', fixtureUrl, '--input-type=module', '-e', script], {
+    env: {
+      ...process.env,
+      HOME: home,
+      LOCALAPPDATA: home,
+      BAKERY_COORDINATOR: repo,
+      BAKERY_FLEET_FILE: fleetFile,
+    },
+    encoding: 'utf8',
+  })
+  assert.match(out, /LIVE_MAIN_BATCH_FILTER_REPAIR_PENDING_OK/)
+})
