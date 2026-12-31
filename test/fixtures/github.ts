@@ -182,6 +182,8 @@ export async function api(_, path: string, query = '') {
         check_runs: [{ name: 'CI gate', conclusion: state.mainConclusion ?? 'failure', html_url: 'https://ci/1' }],
       }
     if (path.includes('/status?')) return { total_count: 0, statuses: [] }
+    if (path.includes('/actions/runs?')) return { total_count: 0, workflow_runs: [] }
+    if (path.includes('/rules/branches/')) return []
     if (path.includes('/pulls?state=open')) return state.openPulls ?? []
     const prFilesMatch = path.match(/\/pulls\/(\d+)\/files/)
     if (prFilesMatch) {
@@ -193,6 +195,9 @@ export async function api(_, path: string, query = '') {
     const prDetailMatch = path.match(/\/pulls\/(\d+)$/)
     if (prDetailMatch) {
       const num = Number(prDetailMatch[1])
+      if (state.failPullDetail?.[num]) {
+        throw Error(String(state.failPullDetail[num]))
+      }
       if (state.toctouPrAfter && existsSync(mutateToctouFile)) {
         return state.toctouPrAfter
       }
@@ -223,16 +228,48 @@ export async function api(_, path: string, query = '') {
           repository: {
             pullRequests: {
               pageInfo: { hasNextPage: false },
-              nodes: (state.openPulls ?? []).map((p: any) => ({
-                number: p.number,
-                headRefOid: p.head?.sha ?? 'd'.repeat(40),
-                baseRefOid: p.base?.sha ?? state.mainSha,
-                baseRefName: 'main',
-                baseRef: { target: { oid: state.mainSha } },
-                changedFiles: 0,
-                files: { nodes: [], pageInfo: { hasNextPage: false } },
-                closingIssuesReferences: { pageInfo: { hasNextPage: false }, nodes: [] },
-              })),
+              nodes: (state.openPulls ?? []).map((p: any) => {
+                const filePaths: string[] = Array.isArray(p.filePaths) ? p.filePaths : []
+                const labelNodes = Array.isArray(p.labels)
+                  ? p.labels.map((l: any) => ({ name: typeof l === 'string' ? l : String(l?.name ?? '') }))
+                  : []
+                return {
+                  number: p.number,
+                  title: p.title ?? `PR #${p.number}`,
+                  url: p.html_url ?? `https://github.com/${repo}/pull/${p.number}`,
+                  author: { login: p.user?.login ?? 'org' },
+                  isDraft: Boolean(p.draft),
+                  headRefOid: p.head?.sha ?? 'd'.repeat(40),
+                  baseRefOid: p.base?.sha ?? state.mainSha,
+                  baseRefName: p.base?.ref ?? 'main',
+                  headRefName: p.head?.ref ?? `feat/pr-${p.number}`,
+                  isCrossRepository: false,
+                  labels: { nodes: labelNodes },
+                  reviewDecision: 'REVIEW_REQUIRED',
+                  baseRef: { target: { oid: state.mainSha } },
+                  mergeable: p.mergeable === false ? 'CONFLICTING' : 'MERGEABLE',
+                  additions: 10,
+                  deletions: 2,
+                  updatedAt: '2026-12-31T00:00:00Z',
+                  changedFiles: filePaths.length,
+                  files: {
+                    nodes: filePaths.map((fp) => ({ path: fp })),
+                    pageInfo: { hasNextPage: false },
+                  },
+                  closingIssuesReferences: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  commits: {
+                    nodes: [
+                      {
+                        commit: {
+                          oid: p.head?.sha ?? 'd'.repeat(40),
+                          committedDate: '2026-12-31T00:00:00Z',
+                          statusCheckRollup: { state: 'SUCCESS', contexts: { pageInfo: { hasPreviousPage: false }, nodes: [] } },
+                        },
+                      },
+                    ],
+                  },
+                }
+              }),
             },
           },
         },

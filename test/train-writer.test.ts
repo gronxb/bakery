@@ -8953,3 +8953,529 @@ test('bisect reproHint and linear survivor fail-closed edge cases: pending-main 
     )
   }
 })
+
+test('unique direct-repair idle-PR overlap deadlock breaker (#1695 vs #1359/#1360): fail-closed guards, atomic race recheck, reverse lock, and post-repair PR re-verification', async (t) => {
+  const { dashboard } = await import('../coordinator.ts')
+  const { inspections } = await import('../inspection.ts')
+  const { evaluateBakeryPullAuthority, recordPullVerdict } = await import('../pullAuthority.ts')
+  const { effectiveLinksForUniqueDirectRepair, pullLinks, reservations } = await import('../queue.ts')
+
+  const repo = 'acme/widget'
+  const failingSha = '2295787b11111111111111111111111111111111'
+  const healedMainSha = '9995787b22222222222222222222222222222222'
+  const pr1360Head = 'e9deb8e753a2a48f6b8006a0a05c77cf2eaa9153'
+  const pr1359Head = 'bc4f62063725c915d96e2a8f6a8e880802fd515a'
+  const sharedPath = 'native/uikit-tests/HiddenBarBackSwipeTests.swift'
+
+  const makeRepairIssue = (number: number, sha = failingSha, overrides?: Record<string, unknown>) => ({
+    repo,
+    number,
+    url: `https://github.com/${repo}/issues/${number}`,
+    title: `Repair failing iOS assertions #${number}`,
+    revision: `rev-${number}`,
+    stage: 'Todo',
+    githubStatus: 'Todo',
+    stateReason: null,
+    workflow: 'ready' as const,
+    assign: null,
+    scope: {
+      paths: [sharedPath],
+      devices: [],
+      dependsOn: [],
+      repair: {
+        failingSha: sha,
+        repro: 'xcodebuild test HiddenBarBackSwipeTests',
+        verify: 'xcodebuild test HiddenBarBackSwipeTests',
+      },
+    },
+    group: 'Open' as const,
+    labels: ['bakery:ready', 'bakery:repair'],
+    priority: 'P0',
+    owners: [],
+    parent: null,
+    children: 0,
+    ...overrides,
+  })
+
+  const pr1359 = {
+    number: 1359,
+    title: 'fix: swipe back',
+    url: `https://github.com/${repo}/pull/1359`,
+    author: 'dev1',
+    draft: false,
+    head: pr1359Head,
+    base: failingSha,
+    target: 'main',
+    source: 'feat/1359',
+    labels: [] as string[],
+    files: [sharedPath],
+    issues: [] as number[],
+    ci: 'SUCCESS',
+    review: 'REVIEW_REQUIRED',
+    failedChecks: [] as string[],
+  }
+  const pr1360 = {
+    number: 1360,
+    title: 'feat: stack nav',
+    url: `https://github.com/${repo}/pull/1360`,
+    author: 'dev2',
+    draft: false,
+    head: pr1360Head,
+    base: failingSha,
+    target: 'main',
+    source: 'feat/1360',
+    labels: [] as string[],
+    files: [sharedPath, 'native/ios/Sources/Screen1360.swift'],
+    issues: [] as number[],
+    ci: 'FAILURE',
+    review: 'REVIEW_REQUIRED',
+    failedChecks: ['CI'],
+  }
+
+  const issue1695 = makeRepairIssue(1695)
+  const pullsByNum = new Map([
+    [1359, { labels: pr1359.labels, labelsVerified: true }],
+    [1360, { labels: pr1360.labels, labelsVerified: true }],
+  ])
+  const linked = pullLinks([pr1359, pr1360], [issue1695 as never])
+  assert.deepEqual(linked.get(1695), { direct: [], possible: [1359, 1360] })
+
+  const baseInput = () => ({
+    rows: [issue1695 as never],
+    linked,
+    pullsByNumber: pullsByNum,
+    mainFailed: true,
+    failingSha,
+    repairMode: 'direct' as 'direct' | 'pull_request',
+    openRepairPullsCount: 0,
+    activeTrain: false,
+    claims: [] as never[],
+    activePullEditLocks: [] as { number: number; paths: string[] }[],
+    activePullInspectionNumbers: new Set<number>(),
+    activeSlicePullNumbers: new Set<number>(),
+    activeCandidateChecksOnOtherBatches: false,
+    isRepairEligible: (r: { labels: string[]; scope?: { paths: string[]; repair?: { failingSha: string; repro?: string; verify?: string } } }, sha: string) =>
+      r.labels.includes('bakery:repair') &&
+      Boolean(r.scope?.paths.length) &&
+      r.scope?.repair?.failingSha.toLowerCase() === sha.toLowerCase() &&
+      Boolean(r.scope?.repair?.repro && r.scope?.repair?.verify),
+    isRepairPullLabels: (labels: readonly string[]) => labels.some((l) => l === 'bakery:repair' || l === 'queue: repair'),
+  })
+
+  // 1. Happy path: sole failingSha-bound direct repair bypasses idle non-repair PR `possible` overlap (#1359, #1360).
+  const ok = effectiveLinksForUniqueDirectRepair(baseInput())
+  assert.equal(ok.linked.has(1695), false)
+  assert.deepEqual(ok.bypassed, {
+    issue: 1695,
+    failingSha,
+    idleOverlapPulls: [1359, 1360],
+    reverifyPullsAfterLanding: true,
+  })
+
+  // 2. Every single fail-closed precondition MUST block the bypass!
+  const failCases: [string, Partial<ReturnType<typeof baseInput>>][] = [
+    ['main not failed', { mainFailed: false }],
+    ['repairMode pull_request', { repairMode: 'pull_request' }],
+    ['open repair PR exists', { openRepairPullsCount: 1 }],
+    ['active train running', { activeTrain: true }],
+    ['active check on another batch', { activeCandidateChecksOnOtherBatches: true }],
+    ['two competing repair issues (non-unique)', { rows: [issue1695 as never, makeRepairIssue(1696) as never] }],
+    ['wrong failingSha', { rows: [makeRepairIssue(1695, '0'.repeat(40)) as never] }],
+    ['direct closing-link PR exists', { linked: new Map([[1695, { direct: [1360], possible: [1359] }]]) }],
+    ['overlapping PR carries repair label', { pullsByNumber: new Map([[1359, { labels: [], labelsVerified: true }], [1360, { labels: ['bakery:repair'], labelsVerified: true }]]) }],
+    ['overlapping PR labels unverified', { pullsByNumber: new Map([[1359, { labels: [], labelsVerified: true }], [1360, { labels: [], labelsVerified: false }]]) }],
+    ['active pull_edit on #1360', { activePullEditLocks: [{ number: 1360, paths: [sharedPath] }] }],
+    ['active pull_edit on unrelated PR touching same path', { activePullEditLocks: [{ number: 1701, paths: [sharedPath] }] }],
+    ['active inspection on #1360', { activePullInspectionNumbers: new Set([1360]) }],
+    ['active verification slice on #1360', { activeSlicePullNumbers: new Set([1360]) }],
+    ['another active issue reservation exists', { claims: [{ number: 1700, fence: 'f1', owner: 'w1', expires: Date.now() + 60000, scope: { paths: ['other.ts'], devices: [], dependsOn: [] } } as never] }],
+    ['another queued candidate exists', { claims: [{ number: 1700, candidate: 'c1', candidateState: 'queued', fence: 'f1', owner: 'w1', expires: Date.now() + 60000, scope: { paths: ['other.ts'], devices: [], dependsOn: [] } } as never] }],
+  ]
+  for (const [label, patch] of failCases) {
+    const res = effectiveLinksForUniqueDirectRepair({ ...baseInput(), ...patch } as never)
+    assert.equal(res.bypassed, null, `fail-closed case must block bypass: ${label}`)
+    assert.equal(res.linked.has(1695), true, `linked entry preserved for fail-closed case: ${label}`)
+  }
+
+  // 3. Dashboard end-to-end: main='failed' unblocks #1695 into ready + dispatchPlan + recovery.repairIdlePullOverlapBypass,
+  //    while main='unknown'/'pending'/incomplete/truncated keeps #1695 strictly held!
+  const directSnap = {
+    batches: [],
+    staleChecks: [],
+    candidates: [],
+    pendingBisects: 0,
+    slots: [
+      { slot: 'macmini-1@u1', roles: ['build', 'review', 'macos'], active: 0, revoked: false, lastSeen: Date.now() },
+      { slot: 'win-sgkang-1@u2', roles: ['build', 'review', 'windows'], active: 0, revoked: false, lastSeen: Date.now() },
+    ],
+    metrics: {
+      queuedCandidates: 0,
+      blockedCandidates: 0,
+      gates: {},
+      heldVerifications: { batches: 0, totalChecks: 0, byGate: {}, reasons: [] },
+      bottleneck: 'idle',
+      blockers: [],
+    },
+  } as never
+  const makeBoard = (mainState: string, extra?: { incomplete?: boolean; truncated?: boolean; claims?: never[]; records?: never[] }) =>
+    dashboard(
+      repo,
+      'local-coordinator-only',
+      {
+        branch: 'main',
+        main: { sha: failingSha, state: mainState, count: 1, problems: [], ...(extra?.incomplete ? { incomplete: true } : {}) } as never,
+        truncated: Boolean(extra?.truncated),
+        pulls: [pr1359, pr1360] as never,
+      },
+      [issue1695 as never],
+      extra?.claims ?? [],
+      4,
+      extra?.records ?? [],
+      null,
+      [],
+      directSnap,
+    )
+
+  const redBoard = makeBoard('failed')
+  assert.equal(redBoard.ready.some((r) => r.number === 1695), true, '#1695 unblocked into ready on failed main')
+  assert.deepEqual(
+    (redBoard.recovery as { repairIdlePullOverlapBypass?: { issue: number; idleOverlapPulls: number[]; reverifyPullsAfterLanding: boolean } }).repairIdlePullOverlapBypass,
+    { issue: 1695, failingSha, idleOverlapPulls: [1359, 1360], reverifyPullsAfterLanding: true },
+  )
+  assert.ok(
+    redBoard.recovery.saturation.dispatchPlan?.some((d) => d.action === 'build' && d.ref === '#1695' && d.reason === 'isolated_repair_build'),
+    'dispatchPlan schedules sole direct repair #1695',
+  )
+
+  for (const [desc, state, extra] of [
+    ['unknown main', 'unknown', {}],
+    ['pending main', 'pending', {}],
+    ['incomplete main checks', 'failed', { incomplete: true }],
+    ['truncated board', 'failed', { truncated: true }],
+  ] as const) {
+    const b = makeBoard(state, extra)
+    assert.equal(b.ready.some((r) => r.number === 1695), false, `${desc} must keep #1695 held`)
+  }
+
+  // 4. SQLite claim + atomic race check + reverse write-lock blocking #1360 edit + post-repair PR invalidation!
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const jobs = reservations(db, repo)
+  const ledger = inspections(db, repo)
+
+  // Prior inspection on #1360 at failingSha (completed before repair)
+  const priorInspect = ledger.claim(
+    { number: 1360, head: pr1360Head, base: failingSha, owner: 'reviewer-1', requestId: '11111111-1111-4111-8111-111111111360' },
+    { number: 1360, head: pr1360Head, base: failingSha, target: 'main' },
+  )
+  ledger.finish(
+    { number: 1360, fence: priorInspect.fence, stopped: true, outcome: 'inspected', evidence: 'pre-repair review' },
+    { number: 1360, head: pr1360Head, base: failingSha, target: 'main' },
+  )
+
+  // Prior Bakery independent approval on #1360 at failingSha (with worker provenance on #1360)
+  const prevEdit = ledger.claim(
+    { number: 1360, head: pr1360Head, base: failingSha, owner: 'macmini-1@u1', requestId: '22222222-2222-4222-8222-222222221360', mode: 'edit', headRef: 'feat/1360', author: 'dev2', paths: [sharedPath] },
+    { number: 1360, head: pr1360Head, base: failingSha, target: 'main', headRef: 'feat/1360', author: 'dev2' },
+  )
+  ledger.finish(
+    { number: 1360, fence: prevEdit.fence, stopped: true, outcome: 'released', evidence: 'stopped before repair' },
+    { number: 1360, head: pr1360Head, base: failingSha, target: 'main' },
+  )
+  const enrolled = [
+    { slot: 'macmini-1@u1', roles: ['build', 'review'], device: 'dev-mac', revoked: false },
+    { slot: 'win-sgkang-1@u2', roles: ['build', 'review'], device: 'dev-win', revoked: false },
+  ]
+  const pr1360GreenPreRepair = {
+    ...pr1360,
+    ci: 'passed',
+    mergeable: 'MERGEABLE',
+    failedChecks: [] as string[],
+    train: { fast: 'passed', scope: 'full', deferred: false, complete: true, policyGateCount: 0, previousFailure: null },
+  }
+  recordPullVerdict({
+    db,
+    repo,
+    authenticatedSlot: enrolled[1],
+    allSlots: enrolled,
+    policy: { trainPolicy: true, trainApprovalMode: 'independent_subagent' },
+    main: { branch: 'main', sha: failingSha, state: 'failed' },
+    pr: pr1360GreenPreRepair as never,
+    args: {
+      requestId: '33333333-3333-4333-8333-333333331360',
+      number: 1360,
+      kind: 'approve',
+      verdict: 'pass',
+      head: pr1360Head,
+      base: failingSha,
+      target: 'main',
+      summary: 'Independent verification of #1360 against failingSha before repair landed.',
+      verifiedFiles: [sharedPath],
+      checksObserved: ['CI'],
+      stopped: true,
+    },
+  })
+  const authBefore = evaluateBakeryPullAuthority(db, repo, [pr1360GreenPreRepair as never], { trainApprovalMode: 'independent_subagent' }, enrolled)
+  assert.equal(authBefore.approvals.length, 1, 'approval valid on pre-repair base')
+
+  // Claim #1695 using bypassed links; once active, dashboard does NOT mark it conflicted, AND #1360 edit is blocked!
+  const repairClaim = jobs.claim(
+    [issue1695 as never],
+    1695,
+    'macmini-1@u1',
+    '44444444-4444-4444-8444-444444441695',
+    'rev-1695',
+    issue1695.scope,
+    ok.linked,
+    { repairBase: failingSha, delivery: 'direct' },
+  )
+  const activeBoard = makeBoard('failed', { claims: [repairClaim] as never[] })
+  assert.equal(activeBoard.reservations[0].conflicted, false, 'own active repair reservation is NOT falsely marked conflicted')
+  assert.throws(
+    () =>
+      ledger.claim(
+        {
+          number: 1360,
+          head: pr1360Head,
+          base: failingSha,
+          owner: 'win-sgkang-1@u2',
+          requestId: '55555555-5555-4555-8555-555555551360',
+          mode: 'edit',
+          headRef: 'feat/1360',
+          author: 'dev2',
+          paths: [sharedPath],
+        },
+        { number: 1360, head: pr1360Head, base: failingSha, target: 'main', headRef: 'feat/1360', author: 'dev2' },
+      ),
+    /overlaps active issue #1695 reservation/i,
+    'reverse lock blocks #1360 edit while #1695 direct repair is active',
+  )
+
+  // Atomic race check rejects claim if assertAtomicPreconditions fails inside BEGIN IMMEDIATE!
+  assert.throws(
+    () =>
+      jobs.claim(
+        [issue1695 as never],
+        1695,
+        'win-sgkang-1@u2',
+        '66666666-6666-4666-8666-666666661695',
+        'rev-1695',
+        issue1695.scope,
+        ok.linked,
+        {
+          repairBase: failingSha,
+          delivery: 'direct',
+          assertAtomicPreconditions: () => {
+            throw Error('Concurrent work or PR activity invalidated direct-repair idle-PR overlap bypass.')
+          },
+        },
+      ),
+    /Concurrent work or PR activity invalidated/,
+  )
+
+  // After #1695 lands on main (advancing main to healedMainSha), #1360's prior inspection & approval are BOTH invalidated!
+  const pr1360AfterRepair = { ...pr1360, base: healedMainSha }
+  const authAfter = evaluateBakeryPullAuthority(db, repo, [pr1360AfterRepair as never], { trainApprovalMode: 'independent_subagent' }, enrolled)
+  assert.equal(authAfter.approvals.length, 0, 'direct repair landing invalidates prior approval on #1360 (must re-verify on healedMainSha)')
+  const freshInspect = ledger.claim(
+    { number: 1360, head: pr1360Head, base: healedMainSha, owner: 'reviewer-1', requestId: '77777777-7777-4777-8777-777777771360' },
+    { number: 1360, head: pr1360Head, base: healedMainSha, target: 'main' },
+  )
+  assert.equal(freshInspect.outcome, 'active', '#1360 reopens for fresh inspection after repair advances main')
+
+  // 5. Additional Finding #1/#2/#5/#7/#8 regressions:
+  //    - linksOnly dashboard NEVER spoofs labelsVerified=true
+  //    - expired reservation, staleSession, staleChecks, blockedSameRev sibling repair, overlapping blocked candidate,
+  //      and unrelated active pull_edit all fail closed
+  //    - started (In Progress / running) own repair reservation reports conflicted=false
+  //    - concurrent idempotent claim replay passes existing claim into assertAtomicPreconditions
+  //    - nested-transaction safety: candidates.submit(), team.submit(), team.recover() all succeed with jobs.finish(..., true)
+  const linksOnlyBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    {
+      branch: 'main',
+      main: { sha: failingSha, state: 'failed', count: 1, problems: [] } as never,
+      truncated: false,
+      linksOnly: true,
+      pulls: [pr1359, pr1360] as never,
+    } as never,
+    [issue1695 as never],
+    [],
+    4,
+    [],
+    null,
+    [],
+    directSnap,
+  )
+  assert.equal(linksOnlyBoard.ready.some((r) => r.number === 1695), false, 'linksOnly board must NEVER bypass PR overlap')
+
+  const staleSessionBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: failingSha, state: 'failed', count: 1, problems: [] } as never, truncated: false, pulls: [pr1359, pr1360] as never },
+    [issue1695 as never],
+    [],
+    4,
+    [],
+    null,
+    [],
+    directSnap,
+    { runtime: { version: '0.1.5', protocolVersion: 3, buildId: 'old', installedBuildId: 'new', staleSession: true } as never },
+  )
+  assert.equal(staleSessionBoard.ready.some((r) => r.number === 1695), false, 'staleSession blocks bypass')
+
+  const staleCheckSnap = {
+    ...(directSnap as Record<string, unknown>),
+    staleChecks: [{ id: 'b-old', head: '1'.repeat(40), gate: 'macos', agent: 'macmini-2@u2', expires: Date.now() + 60000, issues: [999], outcome: 'active' }],
+  } as never
+  const staleCheckBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: failingSha, state: 'failed', count: 1, problems: [] } as never, truncated: false, pulls: [pr1359, pr1360] as never },
+    [issue1695 as never],
+    [],
+    4,
+    [],
+    null,
+    [],
+    staleCheckSnap,
+  )
+  assert.equal(staleCheckBoard.ready.some((r) => r.number === 1695), false, 'direct.staleChecks blocks bypass (board/claim parity)')
+
+  const expiredOtherClaim = {
+    number: 1700,
+    fence: 'expired-fence',
+    owner: 'other@u9',
+    revision: 'rev-1700',
+    generation: 1,
+    parentUrl: null,
+    assignment: null,
+    expires: Date.now() - 10_000,
+    scope: { paths: ['unrelated.ts'], devices: [], dependsOn: [] },
+  }
+  const expiredBoard = makeBoard('failed', { claims: [expiredOtherClaim] as never[] })
+  assert.equal(expiredBoard.ready.some((r) => r.number === 1695), false, 'expired active reservation blocks bypass')
+
+  const unrelatedEditRes = effectiveLinksForUniqueDirectRepair({
+    ...baseInput(),
+    activePullEditLocks: [{ number: 1800, paths: ['totally-unrelated.ts'] }],
+  })
+  assert.equal(unrelatedEditRes.bypassed, null, 'unrelated repo-wide active PR edit blocks bypass')
+
+  // Two eligible repairs where #1696 is candidate_blocked_same_revision -> still non-unique (blocks bypass, board/claim parity)!
+  const blockedSiblingSnap = {
+    ...(directSnap as Record<string, unknown>),
+    candidates: [{ id: 'c-1696', number: 1696, revision: 'rev-1696', state: 'blocked', source: 'b', base: failingSha, core: false }],
+  } as never
+  const twoRepairBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: failingSha, state: 'failed', count: 1, problems: [] } as never, truncated: false, pulls: [pr1359, pr1360] as never },
+    [issue1695 as never, makeRepairIssue(1696) as never],
+    [],
+    4,
+    [],
+    null,
+    [],
+    blockedSiblingSnap,
+  )
+  assert.equal(twoRepairBoard.ready.some((r) => r.number === 1695), false, 'blocked sibling repair keeps uniqueness count = 2 (blocks bypass)')
+
+  // Overlapping blocked candidate #1700 keeps #1695 held in plan() AND omits recovery.repairIdlePullOverlapBypass!
+  const blockedOverlapClaim = {
+    number: 1700,
+    candidate: 'c-1700',
+    candidateState: 'blocked' as const,
+    fence: 'candidate/c-1700',
+    owner: 'other@u9',
+    revision: 'rev-1700',
+    generation: 1,
+    parentUrl: null,
+    assignment: null,
+    expires: Date.now() + 60_000,
+    scope: { paths: [sharedPath], devices: [], dependsOn: [] },
+  }
+  const blockedOverlapBoard = makeBoard('failed', { claims: [blockedOverlapClaim] as never[] })
+  assert.equal(blockedOverlapBoard.ready.some((r) => r.number === 1695), false, 'overlapping blocked candidate keeps #1695 held')
+  assert.equal(
+    'repairIdlePullOverlapBypass' in blockedOverlapBoard.recovery,
+    false,
+    'recovery omits repairIdlePullOverlapBypass when plan() still held #1695',
+  )
+
+  // Active started (#1695 In Progress / running) reservation reports conflicted=false!
+  const startedIssue1695 = makeRepairIssue(1695, failingSha, { group: 'Active', stage: 'In Progress', workflow: 'running' })
+  const startedClaim = { ...repairClaim, started: true }
+  const startedBoard = dashboard(
+    repo,
+    'local-coordinator-only',
+    { branch: 'main', main: { sha: failingSha, state: 'failed', count: 1, problems: [] } as never, truncated: false, pulls: [pr1359, pr1360] as never },
+    [startedIssue1695 as never],
+    [startedClaim as never],
+    4,
+    [],
+    null,
+    [],
+    directSnap,
+  )
+  assert.equal(startedBoard.reservations[0].conflicted, false, 'started In Progress/running repair reservation reports conflicted=false')
+
+  // Concurrent idempotent claim replay passes `existing` into assertAtomicPreconditions!
+  const replayed = jobs.claim(
+    [issue1695 as never],
+    1695,
+    'macmini-1@u1',
+    '44444444-4444-4444-8444-444444441695',
+    'rev-1695',
+    issue1695.scope,
+    ok.linked,
+    {
+      repairBase: failingSha,
+      delivery: 'direct',
+      assertAtomicPreconditions: (existing) => {
+        assert.ok(existing, 'idempotent replay receives existing claim inside BEGIN IMMEDIATE')
+        const check = effectiveLinksForUniqueDirectRepair({
+          ...baseInput(),
+          claims: jobs.list(),
+          self: { number: existing.number, fence: existing.fence },
+        })
+        assert.ok(check.bypassed)
+      },
+    },
+  )
+  assert.equal(replayed.fence, repairClaim.fence)
+
+  // Nested-transaction safety: candidates.submit (calls jobs.finish(..., true) inside atomic) succeeds cleanly,
+  // and live renew (jobs.finish(..., false)) rejects atomically when assertAtomicPreconditions throws!
+  const { candidates: makeCandQueue } = await import('../candidates.ts')
+  const { team: makeTeam } = await import('../team.ts')
+  assert.throws(
+    () =>
+      jobs.finish(1695, repairClaim.fence, false, [issue1695 as never], ok.linked, undefined, null, () => {
+        throw Error('Concurrent PR edit invalidated renew')
+      }),
+    /Concurrent PR edit invalidated renew/,
+  )
+  const candQueue = makeCandQueue(db, repo)
+  const repairCandId = candQueue.submit(repairClaim, '7'.repeat(40), failingSha, {
+    core: false,
+    repair: true,
+    repairBase: failingSha,
+    files: [sharedPath],
+  })
+  assert.ok(repairCandId, 'candidates.submit succeeds without nested-transaction crash')
+
+  // team.submit and team.recover also succeed without nested-transaction crash!
+  const dbTeam = new DatabaseSync(':memory:')
+  t.after(() => dbTeam.close())
+  const tJobs = reservations(dbTeam, repo)
+  const tTeam = makeTeam(dbTeam, repo)
+  const issueNormal = makeRepairIssue(1705, failingSha, { labels: ['bakery:ready'], scope: { paths: ['src/x.ts'], devices: [], dependsOn: [] } })
+  const c1 = tJobs.claim([issueNormal as never], 1705, 'w1', '88888888-1111-4111-8111-111111111705', 'rev-1705', issueNormal.scope)
+  assert.ok(c1.fence)
+  tTeam.recover('w1', '88888888-1111-4111-8111-111111111705', 'issue')
+  const c2 = tJobs.claim([issueNormal as never], 1705, 'w2', '88888888-2222-4222-8222-222222221705', 'rev-1705', issueNormal.scope)
+  tTeam.submit('w2', 1705, c2.fence, { number: 1999, issues: [1705], labels: [], head: '8'.repeat(40), base: failingSha }, 'done')
+  assert.equal(tJobs.list().length, 0, 'team.recover and team.submit cleanly release without nested-tx crash')
+})

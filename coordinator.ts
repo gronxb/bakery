@@ -104,6 +104,7 @@ import {
   applyLandedWriteLockSeparation,
   classifyLeaseLiveness,
   diagnoseInvalidClaim,
+  effectiveLinksForUniqueDirectRepair,
   plan,
   reservations,
   pullLinks,
@@ -115,9 +116,11 @@ import {
   pathWithinScope,
   progressReportSchema,
   type Claim,
+  type DirectRepairIdlePullOverlapBypass,
   type LandedWriteLockContext,
   type LeaseLiveness,
   type LeaseProgress,
+  type Links,
   type ProgressInput,
   type PullOverlapDetail,
   type ReservationConflictReason,
@@ -3563,7 +3566,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         throw Error('Reconcile the prior assignment.')
       if (checkReceipts.some((r) => r.agent === agent && r.outcome === 'active'))
         throw Error('Finish active work first.')
-      const board = await loadBoard(undefined, { linksOnly: true })
+      let board = await loadBoard(undefined, { linksOnly: true })
       if (args.signal?.aborted) {
         return {
           next: 'wait' as const,
@@ -3596,6 +3599,28 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         hasOpenRepairPull: hasOpenRepairPrOnBoard,
         directRepairAfterShaLineage: takeBuildLineage,
       })
+      if (!current && (board.main.state === 'failed' || board.main.state === 'cancelled') && repairMode === 'direct') {
+        const failedMainSha = board.main.sha
+        const heldOnlyByPrOverlap =
+          !board.ready.some((r) => isEligibleRepairIssue(r, failedMainSha, 'direct')) &&
+          board.held.some(
+            (h) =>
+              typeof h.reason === 'string' &&
+              h.reason.startsWith('Check overlap with PR ') &&
+              isEligibleRepairIssue(h as unknown as Ticket, failedMainSha, 'direct'),
+          )
+        if (heldOnlyByPrOverlap) {
+          // Reload full board with verified PR labels so direct-repair idle-PR overlap bypass never runs on linksOnly.
+          const fullBoard = await loadBoard()
+          if (fullBoard.stale === true) {
+            if (fullBoard.rateLimited) throw new GitHubRateLimitError(fullBoard.error, fullBoard.retryAfterSec)
+            if (fullBoard.transient) throw new GitHubTransientError(fullBoard.error, fullBoard.retryAfterSec)
+            throw Error('Refresh before taking work.')
+          }
+          if (fullBoard.truncated || !fullBoard.team) throw Error('Refresh before taking work.')
+          board = fullBoard
+        }
+      }
       if (!current && board.main.state === 'action_required') {
         return {
           next: 'wait',
@@ -4702,13 +4727,229 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       githubCompare: { get, root },
     })
   }
+  const shouldInspectPushRuns = () =>
+    Boolean(
+      policy.requiredMainWorkflows?.length ||
+        policy.serialMainWorkflows?.length ||
+        policy.directVerify ||
+        policy.requireMainChecks ||
+        policy.workflowLifecycle ||
+        hasLocalDirectFleet(db, repo, directLanding),
+    )
+  const resolveLiveDirectRepairLinks = async (opts: {
+    issue: Ticket
+    allClaims: readonly Claim[]
+    knownTip?: string
+    expectedRepairBase?: string
+    knownTipChecks?: Awaited<ReturnType<typeof mainChecks>>
+    self?: { number: number; fence?: string; candidateId?: string; batchId?: string }
+  }): Promise<{
+    linked: Links
+    bypassed: DirectRepairIdlePullOverlapBypass | null
+    indeterminate?: string
+    assertAtomicPreconditions?: (existing?: Claim) => void
+  }> => {
+    const entry = linked.get(opts.issue.number)
+    if (!entry || entry.direct.length > 0 || entry.possible.length === 0 || !isRepairLabels(opts.issue.labels)) {
+      return { linked, bypassed: null }
+    }
+    const targetBranch = policy.branch ?? (await get(root)).default_branch
+    const tip = opts.knownTip ?? (await branchTip(get, root, targetBranch))
+    if (opts.expectedRepairBase && tip.toLowerCase() !== opts.expectedRepairBase.toLowerCase()) {
+      return { linked, bypassed: null }
+    }
+    const tipChecks =
+      opts.knownTipChecks ??
+      (await mainChecks(get, root, tip, repo, targetBranch, {
+        requiredMainWorkflows: policy.requiredMainWorkflows,
+        requiredMainChecks: policy.requiredMainChecks,
+        serialMainWorkflows: policy.serialMainWorkflows,
+        ...(shouldInspectPushRuns() ? { inspectPushRuns: true } : {}),
+      }))
+    const mainDefinitivelyFailed =
+      tipChecks.sha === tip &&
+      !tipChecks.incomplete &&
+      (tipChecks.state === 'failed' || tipChecks.state === 'cancelled')
+    if (!mainDefinitivelyFailed) return { linked, bypassed: null }
+
+    const openRepairPr = await findOpenRepairPull(get, root)
+    if (openRepairPr) return { linked, bypassed: null }
+
+    const lineage = await verifyDirectRepairAfterShaLineage(get, root, policy, tip)
+    if (policy.directRepairAfterSha && lineage === 'unknown') {
+      return {
+        linked,
+        bypassed: null,
+        indeterminate:
+          'Unable to verify directRepairAfterSha lineage for ' + tip.slice(0, 7) + '; retry before continuing.',
+      }
+    }
+    const repairModeNow = effectiveRepairMode(policy, hasLocalDirectFleet(db, repo, directLanding), {
+      failingSha: tip,
+      hasOpenRepairPull: false,
+      directRepairAfterShaLineage: lineage,
+    })
+    if (repairModeNow !== 'direct') return { linked, bypassed: null }
+
+    // Live REST check of every overlapping PR in `possible` to verify labels & open state fail-closed.
+    const pullsByNumber = new Map<number, { labels: readonly string[]; labelsVerified: boolean }>()
+    for (const prNum of entry.possible) {
+      let prObj: any
+      try {
+        prObj = await get(root + '/pulls/' + prNum)
+      } catch (error) {
+        return {
+          linked,
+          bypassed: null,
+          indeterminate:
+            'Unable to verify overlapping PR #' +
+            prNum +
+            ' state/labels (' +
+            (error instanceof Error ? error.message : 'network error') +
+            '); retry before continuing.',
+        }
+      }
+      if (!prObj || prObj.number !== prNum || prObj.state !== 'open' || !Array.isArray(prObj.labels)) {
+        return { linked, bypassed: null }
+      }
+      const labels = prObj.labels.map((l: { name?: unknown }) => String(l?.name ?? ''))
+      pullsByNumber.set(prNum, { labels, labelsVerified: true })
+    }
+
+    const readLiveSqliteConflicts = () => {
+      const hasTable = (name: string) =>
+        Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name))
+      const pullEditLocks = inspections(db, repo).activeEdits()
+      const activePullInspectionNumbers = new Set(
+        inspections(db, repo)
+          .list()
+          .filter((r) => r.outcome === 'active')
+          .map((r) => r.number),
+      )
+      const activeSlicePullNumbers = new Set<number>()
+      if (hasTable('slices')) {
+        const sliceRows = db
+          .prepare(
+            "SELECT DISTINCT CAST(json_extract(payload,'$.number') AS INTEGER) AS num FROM slices WHERE repo=? AND json_extract(payload,'$.outcome')='active'",
+          )
+          .all(repo) as { num: number }[]
+        for (const r of sliceRows) if (Number.isInteger(r.num) && r.num > 0) activeSlicePullNumbers.add(r.num)
+      }
+      const activeTrain = Boolean(activeTrainRun(db, repo))
+      let activeCandidateChecksOnOtherBatches = false
+      if (hasTable('candidate_checks')) {
+        const checkRows = db
+          .prepare(
+            "SELECT json_extract(payload,'$.id') AS bid FROM candidate_checks WHERE repo=? AND json_extract(payload,'$.outcome')='active'",
+          )
+          .all(repo) as { bid: string }[]
+        activeCandidateChecksOnOtherBatches = checkRows.some(
+          (r) => !(opts.self?.batchId && r.bid === opts.self.batchId),
+        )
+      }
+      return {
+        pullEditLocks,
+        activePullInspectionNumbers,
+        activeSlicePullNumbers,
+        activeTrain,
+        activeCandidateChecksOnOtherBatches,
+      }
+    }
+
+    const snap = readLiveSqliteConflicts()
+    const resolved = effectiveLinksForUniqueDirectRepair({
+      rows,
+      linked,
+      pullsByNumber,
+      mainFailed: mainDefinitivelyFailed,
+      failingSha: tip,
+      repairMode: repairModeNow,
+      openRepairPullsCount: 0,
+      activeTrain: snap.activeTrain,
+      claims: opts.allClaims,
+      activePullEditLocks: snap.pullEditLocks,
+      activePullInspectionNumbers: snap.activePullInspectionNumbers,
+      activeSlicePullNumbers: snap.activeSlicePullNumbers,
+      activeCandidateChecksOnOtherBatches: snap.activeCandidateChecksOnOtherBatches,
+      isRepairEligible: (r, sha) => isEligibleRepairIssue(r, sha, 'direct'),
+      isRepairPullLabels: isRepairLabels,
+      ...(opts.self ? { self: { number: opts.self.number, fence: opts.self.fence, candidateId: opts.self.candidateId } } : {}),
+    })
+    if (!resolved.bypassed) return resolved
+
+    const assertAtomicPreconditions = (existing?: Claim) => {
+      const liveNow = readLiveSqliteConflicts()
+      const liveClaims = local.list()
+      const atomicSelf = existing
+        ? { number: existing.number, fence: existing.fence }
+        : opts.self
+          ? { number: opts.self.number, fence: opts.self.fence, candidateId: opts.self.candidateId }
+          : undefined
+      const recheck = effectiveLinksForUniqueDirectRepair({
+        rows,
+        linked,
+        pullsByNumber,
+        mainFailed: mainDefinitivelyFailed,
+        failingSha: tip,
+        repairMode: repairModeNow,
+        openRepairPullsCount: 0,
+        activeTrain: liveNow.activeTrain,
+        claims: liveClaims,
+        activePullEditLocks: liveNow.pullEditLocks,
+        activePullInspectionNumbers: liveNow.activePullInspectionNumbers,
+        activeSlicePullNumbers: liveNow.activeSlicePullNumbers,
+        activeCandidateChecksOnOtherBatches: liveNow.activeCandidateChecksOnOtherBatches,
+        isRepairEligible: (r, sha) => isEligibleRepairIssue(r, sha, 'direct'),
+        isRepairPullLabels: isRepairLabels,
+        ...(atomicSelf ? { self: atomicSelf } : {}),
+      })
+      if (!recheck.bypassed) {
+        throw Error('Concurrent work or PR activity invalidated direct-repair idle-PR overlap bypass. Reconcile before retrying.')
+      }
+    }
+    return { ...resolved, assertAtomicPreconditions }
+  }
   if (action === 'validate_candidate') {
     const current = local.list()
     const claim = current.find(c => c.number === args.number && c.candidate === args.candidate)
     const pullEditLocks = inspections(db, repo).activeEdits()
     const landedLockCtx = await resolveLandedLockCtx(current)
     const effectiveCurrent = applyLandedWriteLockSeparation(current, landedLockCtx)
-    if (!claim || !validClaim(rows, claim, effectiveCurrent.filter(c => c.fence !== claim.fence), linked, pullEditLocks)) {
+    const repairBase = args.repairBase ?? claim?.repairBase
+    let validateLinked = linked
+    if (claim && repairBase) {
+      const selfCandidateId = claim.fence.startsWith('candidate/')
+        ? claim.fence.slice('candidate/'.length)
+        : undefined
+      let selfBatchId: string | undefined
+      if (selfCandidateId) {
+        try {
+          const candRow = db
+            .prepare('SELECT payload FROM candidates WHERE repo=? AND id=?')
+            .get(repo, selfCandidateId) as { payload?: string } | undefined
+          if (candRow?.payload) selfBatchId = JSON.parse(String(candRow.payload)).batchId
+        } catch {
+          // Ignore malformed legacy row.
+        }
+      }
+      const repairLinkRes = await resolveLiveDirectRepairLinks({
+        issue: live,
+        allClaims: effectiveCurrent,
+        expectedRepairBase: repairBase,
+        self: {
+          number: claim.number,
+          fence: claim.fence,
+          ...(selfCandidateId ? { candidateId: selfCandidateId } : {}),
+          ...(selfBatchId ? { batchId: selfBatchId } : {}),
+        },
+      })
+      if (repairLinkRes.indeterminate) {
+        // Transient outage must abort landing fail-closed without destructively blocking/pruning the verified repair batch.
+        throw Error(repairLinkRes.indeterminate)
+      }
+      validateLinked = repairLinkRes.linked
+    }
+    if (!claim || !validClaim(rows, claim, effectiveCurrent.filter(c => c.fence !== claim.fence), validateLinked, pullEditLocks)) {
       if (claim && landedLockCtx?.indeterminate) {
         throw Error(
           'Unable to verify landed main ancestry for ' +
@@ -4718,7 +4959,6 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       }
       throw new CandidateInvalidError('Candidate scope or issue changed. Reconcile before landing.')
     }
-    const repairBase = args.repairBase ?? claim.repairBase
     if (repairBase) {
       // Re-verify ALL open repair PRs on GitHub + directRepairAfterSha + repair contract right before landing a direct repair.
       const openRepairPr = await findOpenRepairPull(get, root)
@@ -4775,14 +5015,15 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     const pullEditLocks = inspections(db, repo).activeEdits()
     const landedLockCtx = await resolveLandedLockCtx(current)
     const effectiveCurrent = applyLandedWriteLockSeparation(current, landedLockCtx)
-    if (!claim || claim.expires <= Date.now() || !validClaim(rows, claim, effectiveCurrent, linked, pullEditLocks))
-      throw Error('Reservation changed before start.')
-    if (claim.repairBase) {
+    let startLinked = linked
+    if (claim?.repairBase) {
       const targetBranch = policy.branch ?? (await get(root)).default_branch
       const tip = await branchTip(get, root, targetBranch)
       const tipChecks = await mainChecks(get, root, tip, repo, targetBranch, {
         requiredMainWorkflows: policy.requiredMainWorkflows,
         requiredMainChecks: policy.requiredMainChecks,
+        serialMainWorkflows: policy.serialMainWorkflows,
+        ...(shouldInspectPushRuns() ? { inspectPushRuns: true } : {}),
       })
       const { readObservedBoardContext: readObsForStart } = await import('./fleet.ts')
       const obsStart = readObsForStart(db, repo)
@@ -4807,7 +5048,19 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       })
       if (claim.delivery && claim.delivery !== currentMode)
         throw Error('Repository repairMode changed. Stop repair worker and reconcile.')
+      const startLinkRes = await resolveLiveDirectRepairLinks({
+        issue: live,
+        allClaims: effectiveCurrent,
+        knownTip: tip,
+        knownTipChecks: tipChecks,
+        self: { number: claim.number, fence: claim.fence },
+      })
+      if (startLinkRes.indeterminate) throw Error(startLinkRes.indeterminate)
+      startLinkRes.assertAtomicPreconditions?.()
+      startLinked = startLinkRes.linked
     }
+    if (!claim || claim.expires <= Date.now() || !validClaim(rows, claim, effectiveCurrent, startLinked, pullEditLocks))
+      throw Error('Reservation changed before start.')
     return claim
   }
   if (action === 'renew') {
@@ -4815,13 +5068,19 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     if (!own || own.revision !== args.revision)
       throw Error('Reservation conflicted. Stop work and reconcile.')
     let renewKnown: { branch?: string; tip?: string; state?: string; incomplete?: boolean } | undefined
+    let renewTip: string | undefined
+    let renewTipChecks: Awaited<ReturnType<typeof mainChecks>> | undefined
     if (own.repairBase) {
       const targetBranch = policy.branch ?? (await get(root)).default_branch
       const tip = await branchTip(get, root, targetBranch)
       const tipChecks = await mainChecks(get, root, tip, repo, targetBranch, {
         requiredMainWorkflows: policy.requiredMainWorkflows,
         requiredMainChecks: policy.requiredMainChecks,
+        serialMainWorkflows: policy.serialMainWorkflows,
+        ...(shouldInspectPushRuns() ? { inspectPushRuns: true } : {}),
       })
+      renewTip = tip
+      renewTipChecks = tipChecks
       renewKnown = {
         branch: targetBranch,
         tip,
@@ -4852,8 +5111,35 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       if (own.delivery && own.delivery !== currentMode)
         throw Error('Repository repairMode changed. Stop repair worker and reconcile.')
     }
-    const landedLockCtx = await resolveLandedLockCtx(local.list(), renewKnown)
-    return local.finish(args.number, args.fence, false, rows, linked, args.progress, landedLockCtx)
+    const renewClaims = local.list()
+    const landedLockCtx = await resolveLandedLockCtx(renewClaims, renewKnown)
+    let renewLinked = linked
+    let renewAtomicAssert: (() => void) | undefined
+    if (own.repairBase) {
+      const effectiveRenewClaims = applyLandedWriteLockSeparation(renewClaims, landedLockCtx)
+      const renewLinkRes = await resolveLiveDirectRepairLinks({
+        issue: live,
+        allClaims: effectiveRenewClaims,
+        knownTip: renewTip,
+        knownTipChecks: renewTipChecks,
+        self: { number: own.number, fence: own.fence },
+      })
+      if (renewLinkRes.indeterminate) throw Error(renewLinkRes.indeterminate)
+      renewLinked = renewLinkRes.linked
+      renewAtomicAssert = renewLinkRes.assertAtomicPreconditions
+        ? () => renewLinkRes.assertAtomicPreconditions!(own)
+        : undefined
+    }
+    return local.finish(
+      args.number,
+      args.fence,
+      false,
+      rows,
+      renewLinked,
+      args.progress,
+      landedLockCtx,
+      renewAtomicAssert,
+    )
   }
   if (action !== 'claim') throw Error('Unknown operation')
   let verifiedRepairBase: string | undefined
@@ -4949,22 +5235,42 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       // Best-effort observed green main watermark recording.
     }
   }
-  const landedLockCtx = await resolveLandedLockCtx(local.list(), {
+  const preClaimList = local.list()
+  const landedLockCtx = await resolveLandedLockCtx(preClaimList, {
     branch: targetBranch,
     tip,
     state: tipChecks.sha === tip ? tipChecks.state : undefined,
     incomplete: tipChecks.incomplete,
   })
+  const existingReplay = local.request(args.owner, args.requestId, {
+    allowRenewed: Boolean(slot && args.owner === slot),
+  })
+  const effectivePreClaimList = applyLandedWriteLockSeparation(preClaimList, landedLockCtx)
+  const claimLinkRes =
+    verifiedDelivery === 'direct' && verifiedRepairBase === tip
+      ? await resolveLiveDirectRepairLinks({
+          issue: live,
+          allClaims: effectivePreClaimList,
+          knownTip: tip,
+          knownTipChecks: tipChecks,
+          ...(existingReplay ? { self: { number: existingReplay.number, fence: existingReplay.fence } } : {}),
+        })
+      : { linked, bypassed: null, indeterminate: undefined, assertAtomicPreconditions: undefined }
+  if (claimLinkRes.indeterminate) throw Error(claimLinkRes.indeterminate)
   const { clampDispatchWaitMs, ensureTelemetryTable, recordEvent } = await import('./telemetry.ts')
   ensureTelemetryTable(db)
   return {
     authority,
     ...(readOnly && !directLanding ? implementationStep(true) : {}),
-    ...local.claim(rows, args.number, args.owner, args.requestId, args.revision, args.scope, linked, {
+    ...(claimLinkRes.bypassed ? { repairBypassedIdlePullOverlap: claimLinkRes.bypassed } : {}),
+    ...local.claim(rows, args.number, args.owner, args.requestId, args.revision, args.scope, claimLinkRes.linked, {
       allowRenewed: Boolean(slot && args.owner === slot),
       ...(verifiedRepairBase ? { repairBase: verifiedRepairBase } : {}),
       ...(verifiedDelivery ? { delivery: verifiedDelivery } : {}),
       landedWriteLockContext: landedLockCtx,
+      ...(claimLinkRes.assertAtomicPreconditions
+        ? { assertAtomicPreconditions: claimLinkRes.assertAtomicPreconditions }
+        : {}),
       onCreated: (created) => {
         const claimedAt = Date.now()
         const dispatchWaitMs = clampDispatchWaitMs(claimedAt, args.dispatchedAt)
@@ -5777,6 +6083,34 @@ export function dashboard(
         r.paths.length > 0,
     )
     .map((r) => ({ number: r.number, paths: r.paths! }))
+  const activePullInspectionNumbers = new Set(records.filter((r) => r.outcome === 'active').map((r) => r.number))
+  const activeSlicePullNumbers = new Set(
+    (roster?.checks ?? []).filter((c) => c.outcome === 'active').map((c) => c.number),
+  )
+  const pullsHaveVerifiedLabels = !('linksOnly' in delivery && delivery.linksOnly)
+  const pullsByNumberForRepair = new Map(
+    delivery.pulls.map((p) => [
+      p.number,
+      { labels: p.labels ?? [], labelsVerified: pullsHaveVerifiedLabels && Array.isArray(p.labels) },
+    ]),
+  )
+  const openRepairPullCountForPlan = pulls.filter((p) => isRepairLabels(p.labels)).length
+  const planRepairMode = effectiveRepairMode(policyForRepo, isDirectFleet(direct), {
+    failingSha: delivery.main.sha,
+    hasOpenRepairPull: openRepairPullCountForPlan > 0,
+    directRepairAfterShaLineage: options?.directRepairAfterShaLineage,
+  })
+  const boardMainDefinitivelyFailed =
+    !staleSession &&
+    !delivery.truncated &&
+    !delivery.main.incomplete &&
+    pullsHaveVerifiedLabels &&
+    (delivery.main.state === 'failed' || delivery.main.state === 'cancelled')
+  const boardActiveChecks = Boolean(
+    direct?.batches.some((b) => b.checks.some((c) => c.outcome === 'active')) ||
+      (direct?.staleChecks?.length ?? 0) > 0 ||
+      (roster?.activeCandidateChecks ?? 0) > 0,
+  )
   const blockedCandidateKeys = new Set<string>()
   const blockedCandidateRevisions = new Map<number, string>()
   for (const cand of direct?.candidates ?? []) {
@@ -5794,13 +6128,40 @@ export function dashboard(
   )
   const blockedSameRevNums = new Set(blockedSameRevRows.map((r) => r.number))
   const planRows = blockedSameRevNums.size ? rows.filter((r) => !blockedSameRevNums.has(r.number)) : rows
+  const rawRepairBypassForPlan = effectiveLinksForUniqueDirectRepair({
+    rows,
+    linked,
+    pullsByNumber: pullsByNumberForRepair,
+    mainFailed: boardMainDefinitivelyFailed,
+    failingSha: delivery.main.sha,
+    repairMode: planRepairMode,
+    openRepairPullsCount: openRepairPullCountForPlan,
+    activeTrain: Boolean(options?.activeTrain),
+    claims,
+    activePullEditLocks,
+    activePullInspectionNumbers,
+    activeSlicePullNumbers,
+    activeCandidateChecksOnOtherBatches: boardActiveChecks,
+    isRepairEligible: (r, sha) => isEligibleRepairIssue(r, sha, 'direct'),
+    isRepairPullLabels: isRepairLabels,
+  })
+  const repairBypassForPlan =
+    rawRepairBypassForPlan.bypassed && !blockedSameRevNums.has(rawRepairBypassForPlan.bypassed.issue)
+      ? rawRepairBypassForPlan
+      : { linked, bypassed: null }
   const { ready: candidates, held: waiting } = plan(
     planRows,
     claims,
     delivery.truncated ? 0 : limit,
-    linked,
+    repairBypassForPlan.linked,
     activePullEditLocks,
   )
+  const effectiveRepairBypass =
+    repairBypassForPlan.bypassed &&
+    (candidates.some((c) => c.number === repairBypassForPlan.bypassed!.issue) ||
+      waiting.some((w) => w.number === repairBypassForPlan.bypassed!.issue && w.reason === 'capacity'))
+      ? repairBypassForPlan.bypassed
+      : null
   const suppressedUnchangedBlockedIssues = blockedSameRevRows.length
   for (const r of blockedSameRevRows) {
     waiting.push({ number: r.number, reason: 'candidate_blocked_same_revision', owner: undefined })
@@ -5944,6 +6305,9 @@ export function dashboard(
     return {
       ...i,
       track: issueTrack(i),
+      ...(effectiveRepairBypass?.issue === i.number
+        ? { repairBypassedIdlePullOverlap: effectiveRepairBypass }
+        : {}),
       ...(scopeWarnings.length ? { scopeWarnings } : {}),
       ...(consumerReq.consumers.length ? { requiredConsumers: consumerReq.consumers } : {}),
       ...(consumerReq.requiredTests.length ? { requiredConsumerTests: consumerReq.requiredTests } : {}),
@@ -6047,9 +6411,33 @@ export function dashboard(
   const reservationChecks = claims.map((claim) => {
     const { fence, ...visible } = claim
     const leaseExpired = claim.expires <= now
+    const claimLinked =
+      !claim.candidate &&
+      claim.repairBase &&
+      claim.repairBase.toLowerCase() === delivery.main.sha.toLowerCase() &&
+      claim.delivery === 'direct'
+        ? effectiveLinksForUniqueDirectRepair({
+            rows,
+            linked,
+            pullsByNumber: pullsByNumberForRepair,
+            mainFailed: boardMainDefinitivelyFailed,
+            failingSha: delivery.main.sha,
+            repairMode: planRepairMode,
+            openRepairPullsCount: openRepairPullCountForPlan,
+            activeTrain: Boolean(options?.activeTrain),
+            claims,
+            activePullEditLocks,
+            activePullInspectionNumbers,
+            activeSlicePullNumbers,
+            activeCandidateChecksOnOtherBatches: boardActiveChecks,
+            isRepairEligible: (r, sha) => isEligibleRepairIssue(r, sha, 'direct'),
+            isRepairPullLabels: isRepairLabels,
+            self: { number: claim.number, fence: claim.fence },
+          }).linked
+        : linked
     const rawConflictDetail = claim.candidate
       ? null
-      : diagnoseInvalidClaim(rows, claim, claims, linked, activePullEditLocks)
+      : diagnoseInvalidClaim(rows, claim, claims, claimLinked, activePullEditLocks)
     const rawConflicted = rawConflictDetail !== null
     const conflicted = delivery.truncated || rawConflicted
     const conflictReason: ReservationConflictReason | undefined = !conflicted
@@ -7694,6 +8082,7 @@ export function dashboard(
       ...(cancelledMainShas.length ? { cancelledMainShas } : {}),
     },
     ...(guardReasons.length ? { guardReasons } : {}),
+    ...(effectiveRepairBypass ? { repairIdlePullOverlapBypass: effectiveRepairBypass } : {}),
     candidates: {
       queued: direct?.metrics.queuedCandidates ?? 0,
       batched: direct?.candidates.filter((c) => c.state === 'batched').length ?? 0,

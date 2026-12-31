@@ -2813,3 +2813,321 @@ test('stale-base boundary & #1359 squash-conflict recovery: 300-file boundary, r
   assert.equal(done.requiresFreshCi, true)
   assert.equal(done.requiresIndependentReview, true)
 })
+
+test('live coordinator direct-repair idle-PR overlap path: next, take_build full-label reload, claim replay, validate_start, renew, validate_candidate selfBatchId/502/edit-lock/moved-main', async (t) => {
+  const { execFileSync } = await import('node:child_process')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { fleetSlots } = await import('../fleet.ts')
+
+  const repo = 'org/repo'
+  const { home } = workspace(t, repo, { directVerify: true, repairMode: 'direct', branch: 'main' })
+  const data = join(
+    home,
+    ...(process.platform === 'win32' ? [] : ['Library', 'Application Support']),
+    'Bakery Preview',
+  )
+  const fleetFile = join(home, 'fleet.json')
+  writeFileSync(
+    fleetFile,
+    JSON.stringify({
+      repo,
+      directory: join(home, 'unused.git'),
+      remote: 'https://github.com/org/repo.git',
+      target: 'main',
+      gates: ['review', 'linux', 'macos', 'windows'],
+    }),
+  )
+  const dbPath = join(data, 'coordination.sqlite')
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const slots = fleetSlots(db, repo)
+  const builderSlot = slots.enroll({ name: 'macmini-1', roles: ['build', 'review', 'macos'] })
+  const verifierSlot = slots.enroll({ name: 'win-sgkang-1', roles: ['review', 'windows'] })
+
+  const failingSha = '2295787b11111111111111111111111111111111'
+  const movedMainSha = '9995787b22222222222222222222222222222222'
+  const sharedPath = 'native/uikit-tests/HiddenBarBackSwipeTests.swift'
+  const repairContract = {
+    failingSha,
+    repro: 'xcodebuild test HiddenBarBackSwipeTests',
+    verify: 'xcodebuild test HiddenBarBackSwipeTests',
+  }
+  const makeGhIssue = (number: number, path: string, labels: string[], repair?: typeof repairContract) => ({
+    number,
+    title: `Repair #${number}`,
+    state: 'open',
+    updated_at: 'r1',
+    repository_url: 'https://api.github.com/repos/org/repo',
+    assignees: [],
+    sub_issues_summary: { total: 0 },
+    labels: labels.map((name) => ({ name })),
+    body:
+      '```bakery\n' +
+      JSON.stringify({ paths: [path], devices: [], dependsOn: [], ...(repair ? { repair } : {}) }) +
+      '\n```\n',
+  })
+  const stateFile = join(home, 'repair-pr.json')
+  const baseOpenPulls = [
+    {
+      number: 1359,
+      state: 'open',
+      draft: false,
+      user: { login: 'org' },
+      head: { sha: 'bc4f62063725c915d96e2a8f6a8e880802fd515a', ref: 'feat/1359' },
+      base: { ref: 'main', sha: failingSha },
+      labels: [],
+      filePaths: [sharedPath],
+    },
+    {
+      number: 1360,
+      state: 'open',
+      draft: false,
+      user: { login: 'org' },
+      head: { sha: 'e9deb8e753a2a48f6b8006a0a05c77cf2eaa9153', ref: 'feat/1360' },
+      base: { ref: 'main', sha: failingSha },
+      labels: [],
+      filePaths: [sharedPath, 'native/ios/Sources/Screen1360.swift'],
+    },
+  ]
+  const writeState = (patch?: Record<string, unknown>) =>
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        mainSha: failingSha,
+        mainConclusion: 'failure',
+        openPulls: baseOpenPulls,
+        issues: [makeGhIssue(1695, sharedPath, ['bakery:ready', 'bakery:repair'], repairContract)],
+        ...patch,
+      }),
+    )
+  writeState()
+
+  const fixtureUrl = new URL('./fixtures/github.ts', import.meta.url).href
+  const coordinatorUrl = new URL('../coordinator.ts', import.meta.url).href
+  const candidatesUrl = new URL('../candidates.ts', import.meta.url).href
+  const inspectionsUrl = new URL('../inspection.ts', import.meta.url).href
+
+  const script = `
+    import assert from 'node:assert/strict'
+    import { randomUUID } from 'node:crypto'
+    import { writeFileSync, readFileSync } from 'node:fs'
+    import { DatabaseSync } from 'node:sqlite'
+    import { coordinate } from ${JSON.stringify(coordinatorUrl)}
+    import { candidates as makeQueue, CandidateInvalidError } from ${JSON.stringify(candidatesUrl)}
+    import { inspections } from ${JSON.stringify(inspectionsUrl)}
+
+    const repo = ${JSON.stringify(repo)}
+    const builderSlot = ${JSON.stringify(builderSlot.slot)}
+    const verifierSlot = ${JSON.stringify(verifierSlot.slot)}
+    const dbPath = ${JSON.stringify(dbPath)}
+    const stateFile = ${JSON.stringify(stateFile)}
+    const failingSha = ${JSON.stringify(failingSha)}
+    const movedMainSha = ${JSON.stringify(movedMainSha)}
+    const sharedPath = ${JSON.stringify(sharedPath)}
+    const baseState = JSON.parse(readFileSync(stateFile, 'utf8'))
+    const setState = (patch = {}) => writeFileSync(stateFile, JSON.stringify({ ...baseState, ...patch }))
+    await coordinate('register', { repo, name: 'macmini-1', role: 'implement', capabilities: ['build'] }, builderSlot)
+
+    // 1. Live dashboard ('next') exposes #1695 as ready with recovery.repairIdlePullOverlapBypass.
+    const board = await coordinate('next', { repo })
+    assert.equal(board.ready.some((r) => r.number === 1695), true, 'next surfaces #1695 as ready')
+    assert.deepEqual(board.recovery?.repairIdlePullOverlapBypass, {
+      issue: 1695,
+      failingSha,
+      idleOverlapPulls: [1359, 1360],
+      reverifyPullsAfterLanding: true,
+    })
+
+    // 2. Overlapping PR carrying bakery:repair keeps take_build in wait (linksOnly never spoofs labelsVerified).
+    setState({
+      openPulls: [
+        {
+          ...baseState.openPulls[1],
+          labels: [{ name: 'bakery:repair' }],
+        },
+      ],
+    })
+    const waitRes = await coordinate('take_build', { repo, requestId: randomUUID() }, builderSlot)
+    assert.equal(waitRes.next, 'wait', 'open repair PR keeps take_build blocked')
+
+    // 3. Idle ordinary PRs #1359/#1360: take_build reloads full labels and claims sole direct repair #1695.
+    setState()
+    const takeReqId = randomUUID()
+    const taken = await coordinate('take_build', { repo, requestId: takeReqId }, builderSlot)
+    assert.equal(taken.next, 'implement', 'take_build reloads full labels and claims #1695')
+    assert.equal(taken.issue.number, 1695)
+    assert.equal(taken.claim.repairBase, failingSha)
+    assert.equal(taken.claim.delivery, 'direct')
+
+    // 4. Idempotent replay of the exact same claim requestId succeeds cleanly (Finding #5).
+    const replayed = await coordinate(
+      'claim',
+      {
+        repo,
+        number: 1695,
+        owner: builderSlot,
+        requestId: takeReqId,
+        revision: taken.issue.revision,
+        scope: taken.issue.scope,
+      },
+      builderSlot,
+    )
+    assert.equal(replayed.fence, taken.claim.fence, 'idempotent claim replay succeeds')
+
+    // 5. validate_start and renew both pass while preconditions hold.
+    const started = await coordinate('validate_start', {
+      repo,
+      number: 1695,
+      fence: taken.claim.fence,
+      revision: taken.issue.revision,
+    })
+    assert.equal(started.fence, taken.claim.fence)
+    const renewed = await coordinate('renew', {
+      repo,
+      number: 1695,
+      fence: taken.claim.fence,
+      revision: taken.issue.revision,
+    })
+    assert.notEqual(renewed.fence, taken.claim.fence)
+
+    // 6. Submit repair candidate -> stage batch -> own active review check does NOT self-block validate_candidate (Finding #4).
+    const db = new DatabaseSync(dbPath)
+    const q = makeQueue(db, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+    const repairHead = '7'.repeat(40)
+    const candId = q.submit(
+      renewed,
+      repairHead,
+      failingSha,
+      { core: false, repair: true, repairBase: failingSha, files: [sharedPath] },
+    )
+    const repairBatch = q.stageBatch({
+      candidateIds: [candId],
+      parent: failingSha,
+      head: repairHead,
+      commits: { [candId]: repairHead },
+      core: false,
+      repair: true,
+      repairBase: failingSha,
+    })
+    assert.ok(repairBatch.id)
+    const ownReviewCheck = q.take(verifierSlot, randomUUID(), ['review'])
+    assert.ok(ownReviewCheck)
+
+    const validated = await coordinate('validate_candidate', {
+      repo,
+      number: 1695,
+      candidate: repairHead,
+      revision: taken.issue.revision,
+      repairBase: failingSha,
+    })
+    assert.equal(validated.number, 1695, 'own batch active check does not self-block validate_candidate')
+
+    // 7. Transient REST 502 on /pulls/1360 during validate_candidate throws retryable Error (NOT CandidateInvalidError, Finding #6).
+    setState({ failPullDetail: { 1360: 'HTTP 502 Bad Gateway' } })
+    let transientErr
+    try {
+      await coordinate('validate_candidate', {
+        repo,
+        number: 1695,
+        candidate: repairHead,
+        revision: taken.issue.revision,
+        repairBase: failingSha,
+      })
+    } catch (err) {
+      transientErr = err
+    }
+    assert.ok(transientErr instanceof Error, 'transient REST error aborts validate_candidate')
+    assert.equal(
+      transientErr instanceof CandidateInvalidError,
+      false,
+      'transient REST error must NOT be destructive CandidateInvalidError',
+    )
+
+    // 8a. Reverse lock blocks editing overlapping PR #1360 while #1695 candidate is active!
+    setState()
+    const ins = inspections(db, repo)
+    const pr1360Live = {
+      number: 1360,
+      head: baseState.openPulls[1].head.sha,
+      base: failingSha,
+      target: 'main',
+      headRef: baseState.openPulls[1].head.ref,
+      author: 'org',
+    }
+    assert.throws(
+      () =>
+        ins.claim(
+          {
+            ...pr1360Live,
+            owner: 'other-editor@33333333-3333-4333-8333-333333333333',
+            requestId: randomUUID(),
+            mode: 'edit',
+            paths: [sharedPath],
+          },
+          pr1360Live,
+        ),
+      /PR edit scope overlaps active candidate #1695/,
+      'reverse lock blocks overlapping PR edit while #1695 is active',
+    )
+    // 8b. Even an UNRELATED active edit_pull lock repo-wide fails validate_candidate with CandidateInvalidError (Finding #8)!
+    const pr1370Live = {
+      number: 1370,
+      head: 'c'.repeat(40),
+      base: failingSha,
+      target: 'main',
+      headRef: 'feat/unrelated-1370',
+      author: 'org',
+    }
+    ins.claim(
+      {
+        ...pr1370Live,
+        owner: 'other-editor@33333333-3333-4333-8333-333333333333',
+        requestId: randomUUID(),
+        mode: 'edit',
+        paths: ['native/ios/Sources/Unrelated1370.swift'],
+      },
+      pr1370Live,
+    )
+    await assert.rejects(
+      coordinate('validate_candidate', {
+        repo,
+        number: 1695,
+        candidate: repairHead,
+        revision: taken.issue.revision,
+        repairBase: failingSha,
+      }),
+      (err) => err instanceof CandidateInvalidError,
+      'any active edit_pull lock repo-wide fails validate_candidate fail-closed',
+    )
+    db.prepare('DELETE FROM inspections WHERE repo=?').run(repo)
+
+    // 9. Moved live main tip fails validate_candidate with CandidateInvalidError (Finding #3).
+    setState({ mainSha: movedMainSha, mainConclusion: 'success' })
+    await assert.rejects(
+      coordinate('validate_candidate', {
+        repo,
+        number: 1695,
+        candidate: repairHead,
+        revision: taken.issue.revision,
+        repairBase: failingSha,
+      }),
+      (err) => err instanceof CandidateInvalidError,
+      'moved main tip fails validate_candidate fail-closed',
+    )
+    db.close()
+    console.log('LIVE_COORDINATOR_REPAIR_BYPASS_OK')
+  `
+
+  const out = execFileSync(process.execPath, ['--import', fixtureUrl, '--input-type=module', '-e', script], {
+    env: {
+      ...process.env,
+      HOME: home,
+      LOCALAPPDATA: home,
+      BAKERY_COORDINATOR: repo,
+      BAKERY_FLEET_FILE: fleetFile,
+      BAKERY_FLEET_SLOT: builderSlot.slot,
+    },
+    encoding: 'utf8',
+  })
+  assert.match(out, /LIVE_COORDINATOR_REPAIR_BYPASS_OK/)
+})

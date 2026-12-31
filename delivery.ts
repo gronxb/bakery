@@ -2960,6 +2960,7 @@ export async function overview(
     branch,
     main,
     truncated: pulls.truncated,
+    ...(options?.linksOnly ? { linksOnly: true as const } : {}),
     pulls: orderPulls(summaries, branch, trainEnabled ? main.sha : undefined, policy, repo),
   }
 }

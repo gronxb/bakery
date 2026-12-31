@@ -329,7 +329,132 @@ export function describePullOverlaps(
   return details.map((d, idx) => ({ ...d, resolutionOrder: idx + 1 }))
 }
 
-type Links = Map<number, { direct: number[]; possible: number[] }>
+export type Links = Map<number, { direct: number[]; possible: number[] }>
+
+export type DirectRepairIdlePullOverlapBypass = {
+  issue: number
+  failingSha: string
+  idleOverlapPulls: number[]
+  reverifyPullsAfterLanding: true
+}
+
+// Fail-closed unique direct-repair deadlock breaker:
+// When main is definitively failed/cancelled, effectiveRepairMode is 'direct', zero open repair PRs exist,
+// and there is strictly ONE eligible repair issue matching the exact failing SHA with zero active writes/edits/
+// reservations/slices/trains/direct PR links, allow that sole repair issue to bypass `possible` file overlaps
+// from idle ordinary (non-repair) open PRs so main can heal. Every precondition is re-checked atomically at
+// claim, start, renew, and pre-land validation, and landing advances main (invalidating prior PR inspections/approvals).
+export function effectiveLinksForUniqueDirectRepair(input: {
+  rows: readonly Ticket[]
+  linked: Links
+  pullsByNumber: ReadonlyMap<number, { labels: readonly string[]; labelsVerified: boolean }>
+  mainFailed: boolean
+  failingSha: string | null | undefined
+  repairMode: 'direct' | 'pull_request'
+  openRepairPullsCount: number
+  activeTrain: boolean
+  claims: readonly Claim[]
+  activePullEditLocks: readonly PullEditLock[]
+  activePullInspectionNumbers: ReadonlySet<number>
+  activeSlicePullNumbers: ReadonlySet<number>
+  activeCandidateChecksOnOtherBatches: boolean
+  isRepairEligible: (row: Ticket, failingSha: string) => boolean
+  isRepairPullLabels: (labels: readonly string[]) => boolean
+  self?: { number: number; fence?: string; candidateId?: string }
+}): { linked: Links; bypassed: DirectRepairIdlePullOverlapBypass | null } {
+  const { linked } = input
+  const sha = input.failingSha?.trim() ?? ''
+  if (
+    !input.mainFailed ||
+    !sha40QueueRe.test(sha) ||
+    input.repairMode !== 'direct' ||
+    input.openRepairPullsCount > 0 ||
+    input.activeTrain ||
+    input.activeCandidateChecksOnOtherBatches
+  ) {
+    return { linked, bypassed: null }
+  }
+  const hasOtherActiveReservation = input.claims.some(
+    (c) =>
+      !c.candidate &&
+      !(input.self && c.number === input.self.number && (!input.self.fence || c.fence === input.self.fence)),
+  )
+  if (hasOtherActiveReservation) return { linked, bypassed: null }
+  const hasOtherActiveCandidate = input.claims.some(
+    (c) =>
+      Boolean(c.candidate) &&
+      (c.candidateState === 'queued' || c.candidateState === 'batched') &&
+      !(
+        input.self &&
+        ((input.self.fence && c.fence === input.self.fence) ||
+          (input.self.candidateId &&
+            (c.fence === 'candidate/' + input.self.candidateId || c.candidate === input.self.candidateId)))
+      ),
+  )
+  if (hasOtherActiveCandidate) return { linked, bypassed: null }
+
+  // Zero active PR edit/replace leases anywhere in the repository while red-main bypass runs.
+  if (input.activePullEditLocks.length > 0) return { linked, bypassed: null }
+
+  const matchingRepairs = input.rows.filter(
+    (r) => r.group !== 'Closed' && input.isRepairEligible(r, sha),
+  )
+  if (matchingRepairs.length !== 1) return { linked, bypassed: null }
+  const repair = matchingRepairs[0]
+  if (input.self && repair.number !== input.self.number) return { linked, bypassed: null }
+  if (
+    !repair.scope?.paths.length ||
+    repair.children ||
+    repair.owners.length ||
+    repair.priority?.includes(' / ')
+  ) {
+    return { linked, bypassed: null }
+  }
+  const stageOk = input.self
+    ? (repair.group === 'Open' && repair.stage === 'Todo' && repair.workflow === 'ready') ||
+      (repair.stage === 'In Progress' && (repair.workflow === 'ready' || repair.workflow === 'running'))
+    : repair.group === 'Open' && repair.stage === 'Todo' && repair.workflow === 'ready'
+  if (!stageOk) return { linked, bypassed: null }
+
+  const issuesByNumber = new Map(input.rows.map((r) => [r.number, r]))
+  const unmetDep = repair.scope.dependsOn.some((depNum) => {
+    const dep = issuesByNumber.get(depNum)
+    return (
+      dep?.workflow !== 'verified' ||
+      dep?.group !== 'Closed' ||
+      ['Not planned', 'Duplicate'].includes(dep?.stage ?? '')
+    )
+  })
+  if (unmetDep) return { linked, bypassed: null }
+
+  const entry = linked.get(repair.number)
+  if (!entry || entry.direct.length > 0 || entry.possible.length === 0) {
+    return { linked, bypassed: null }
+  }
+
+  // Every PR in `possible` must be a verified-label, idle, ordinary (non-repair) PR with zero active edit/inspect/slice.
+  for (const prNum of entry.possible) {
+    const prInfo = input.pullsByNumber.get(prNum)
+    if (!prInfo || !prInfo.labelsVerified) return { linked, bypassed: null }
+    if (input.isRepairPullLabels(prInfo.labels)) return { linked, bypassed: null }
+    if (input.activePullEditLocks.some((e) => e.number === prNum)) return { linked, bypassed: null }
+    if (input.activePullInspectionNumbers.has(prNum)) return { linked, bypassed: null }
+    if (input.activeSlicePullNumbers.has(prNum)) return { linked, bypassed: null }
+  }
+
+  const adjusted: Links = new Map(linked)
+  adjusted.delete(repair.number)
+  return {
+    linked: adjusted,
+    bypassed: {
+      issue: repair.number,
+      failingSha: sha,
+      idleOverlapPulls: [...new Set(entry.possible)].sort((a, b) => a - b),
+      reverifyPullsAfterLanding: true,
+    },
+  }
+}
+
 export function pullLinks(pulls: { number: number; issues: number[]; files?: string[] }[], rows: Ticket[]) {
   const linked: Links = new Map()
   for (const pull of pulls) {
@@ -525,6 +650,7 @@ export function reservations(db: DatabaseSync, repository: string) {
     linked: Links = new Map(),
     options?: {
       onCreated?: (claim: Claim) => void
+      assertAtomicPreconditions?: (existing?: Claim) => void
       allowRenewed?: boolean
       repairBase?: string
       delivery?: 'pull_request' | 'direct'
@@ -550,8 +676,10 @@ export function reservations(db: DatabaseSync, repository: string) {
           value.expires <= Date.now()
         )
           throw Error('Spent or mismatched request. Reconcile the previous worker.')
+        options?.assertAtomicPreconditions?.(value)
         validate(rows, value, linked, options?.landedWriteLockContext)
       } else {
+        options?.assertAtomicPreconditions?.(undefined)
         const active = applyLandedWriteLockSeparation(list(), options?.landedWriteLockContext)
         if (owner.includes('@') && active.some((c) => c.owner === owner))
           throw Error('Finish the current assignment first.')
@@ -614,29 +742,42 @@ export function reservations(db: DatabaseSync, repository: string) {
     linked: Links = new Map(),
     progress?: ProgressInput,
     landedWriteLockContext?: LandedWriteLockContext | null,
+    assertAtomicPreconditions?: () => void,
   ) {
-    const current = list().find((c) => c.number === number && c.fence === fence)
-    const now = Date.now()
-    if (!current || current.candidate || (!stopped && current.expires <= now)) throw Error('Stale reservation')
-    if (!stopped) {
-      if (!rows) throw Error('Refresh required')
-      validate(rows, current, linked, landedWriteLockContext)
+    // Only open a SQLite transaction on live renew (`!stopped`); `stopped === true` is invoked from
+    // inside outer `atomic(...)` transactions (candidates.submit, team.submit, team.recover) and uses
+    // a single CAS UPDATE statement.
+    const ownTx = !stopped
+    if (ownTx) db.exec('BEGIN IMMEDIATE')
+    try {
+      if (!stopped) assertAtomicPreconditions?.()
+      const current = list().find((c) => c.number === number && c.fence === fence)
+      const now = Date.now()
+      if (!current || current.candidate || (!stopped && current.expires <= now)) throw Error('Stale reservation')
+      if (!stopped) {
+        if (!rows) throw Error('Refresh required')
+        validate(rows, current, linked, landedWriteLockContext)
+      }
+      const nextProgress = !stopped ? mergeLeaseProgress(current.progress, progress, now) : current.progress
+      const next: Claim = {
+        ...current,
+        generation: current.generation + 1,
+        expires: now + 900000,
+        fence: randomUUID(),
+        ...(nextProgress ? { progress: nextProgress } : {}),
+      }
+      const changed = db
+        .prepare(
+          'UPDATE reservations SET released=?,payload=? WHERE repo=? AND number=? AND payload=? AND released=0',
+        )
+        .run(Number(stopped), JSON.stringify(next), repo, number, JSON.stringify(current))
+      if (!changed.changes) throw Error('Reservation changed')
+      if (ownTx) db.exec('COMMIT')
+      return stopped ? { released: true } : next
+    } catch (error) {
+      if (ownTx) db.exec('ROLLBACK')
+      throw error
     }
-    const nextProgress = !stopped ? mergeLeaseProgress(current.progress, progress, now) : current.progress
-    const next: Claim = {
-      ...current,
-      generation: current.generation + 1,
-      expires: now + 900000,
-      fence: randomUUID(),
-      ...(nextProgress ? { progress: nextProgress } : {}),
-    }
-    const changed = db
-      .prepare(
-        'UPDATE reservations SET released=?,payload=? WHERE repo=? AND number=? AND payload=? AND released=0',
-      )
-      .run(Number(stopped), JSON.stringify(next), repo, number, JSON.stringify(current))
-    if (!changed.changes) throw Error('Reservation changed')
-    return stopped ? { released: true } : next
   }
   function request(owner: string, requestId: string, options?: { allowRenewed?: boolean }): Claim | undefined {
     const item = db
