@@ -122,6 +122,9 @@ export function matchesTask(ticket: Ticket, expected: TaskIdentity) {
 }
 export type Claim = TaskIdentity & {
   candidate?: string
+  candidateState?: 'queued' | 'batched' | 'blocked' | 'landed'
+  landedSha?: string
+  writeLockReleased?: boolean
   starting?: boolean
   started?: boolean
   repairBase?: string
@@ -132,6 +135,55 @@ export type Claim = TaskIdentity & {
   expires: number
   revision: string
   progress?: LeaseProgress
+}
+
+export type LandedWriteLockContext = {
+  liveMainTip: string
+  verifiedGreenMainSha?: string
+  activeBatchCandidateIds?: ReadonlySet<string>
+  gitHasAncestor: (ancestor: string, descendant: string) => boolean
+  indeterminate?: boolean
+}
+
+const sha40QueueRe = /^[a-f0-9]{40}$/i
+
+// Separate post-land write-path locks from verification, dependency blocking, and same-issue deduplication.
+// Strictly fail-closed: only releases the overlapping path/device write lock of a `landed` candidate when
+// real git ancestry proves `landedSha` is already incorporated into a verified green `main` commit AND that
+// green commit is still an ancestor of the live remote `main` tip (zero active build/batch/PR/rollback).
+// Same-issue dedupe (`claim.candidate`), `dependsOn` blocking, and unverified/post-merge audit state stay intact.
+export function applyLandedWriteLockSeparation(
+  claims: readonly Claim[],
+  context?: LandedWriteLockContext | null,
+): Claim[] {
+  if (!context) return [...claims]
+  const liveTip = context.liveMainTip?.trim().toLowerCase() ?? ''
+  const greenSha = context.verifiedGreenMainSha?.trim().toLowerCase() ?? ''
+  if (!sha40QueueRe.test(liveTip) || !sha40QueueRe.test(greenSha)) return [...claims]
+  let greenOnLiveTip = false
+  try {
+    greenOnLiveTip = Boolean(context.gitHasAncestor(greenSha, liveTip))
+  } catch {
+    return [...claims]
+  }
+  if (!greenOnLiveTip) return [...claims]
+
+  const activeNonCandidateNumbers = new Set(claims.filter((c) => !c.candidate).map((c) => c.number))
+  return claims.map((claim) => {
+    if (!claim.candidate || claim.candidateState !== 'landed') return claim
+    const landedSha = claim.landedSha?.trim().toLowerCase() ?? ''
+    if (!sha40QueueRe.test(landedSha)) return claim
+    if (activeNonCandidateNumbers.has(claim.number)) return claim
+    const candidateId = claim.fence.startsWith('candidate/') ? claim.fence.slice('candidate/'.length) : ''
+    if (candidateId && context.activeBatchCandidateIds?.has(candidateId)) return claim
+    let landedOnGreen = false
+    try {
+      landedOnGreen = Boolean(context.gitHasAncestor(landedSha, greenSha))
+    } catch {
+      landedOnGreen = false
+    }
+    return landedOnGreen ? { ...claim, writeLockReleased: true } : claim
+  })
 }
 const normalize = (s: string) => s.normalize().toLowerCase()
 export function pathMatches(a: string, b: string) {
@@ -314,7 +366,7 @@ export function plan(
         ['running', 'review', 'train', 'verify', 'conflict'].includes(r.workflow) ||
         r.owners.length > 0),
   )
-  const locks = [...busy, ...claims]
+  const locks = [...busy, ...claims.filter((c) => !c.writeLockReleased)]
   const ready: Ticket[] = []
   const held: { number: number; reason: string; owner?: string }[] = []
   const open = rows.filter((r) => r.group !== 'Closed')
@@ -419,8 +471,16 @@ export function reservations(db: DatabaseSync, repository: string) {
       .map((r) => JSON.parse(String(r.payload))),
     ...db.prepare("SELECT payload FROM candidates WHERE repo=? AND json_extract(payload,'$.state') NOT IN ('withdrawn','complete')")
       .all(repo).map(row => {
-        const { id, claim, head } = JSON.parse(String(row.payload))
-        return { ...claim, fence: 'candidate/' + id, owner: 'candidate/' + id, candidate: head, expires: Number.MAX_SAFE_INTEGER }
+        const { id, claim, head, state, landedSha } = JSON.parse(String(row.payload))
+        return {
+          ...claim,
+          fence: 'candidate/' + id,
+          owner: 'candidate/' + id,
+          candidate: head,
+          ...(typeof state === 'string' ? { candidateState: state } : {}),
+          ...(typeof landedSha === 'string' ? { landedSha } : {}),
+          expires: Number.MAX_SAFE_INTEGER,
+        }
       }),
   ]
   function reconcileClosed(rows: Ticket[]) {
@@ -446,8 +506,13 @@ export function reservations(db: DatabaseSync, repository: string) {
       )
       .map((item) => ({ number: item.number!, paths: item.paths! }))
   }
-  function validate(rows: Ticket[], own: Claim, linked: Links) {
-    if (!validClaim(rows, own, list(), linked, activePullEdits()))
+  function validate(
+    rows: Ticket[],
+    own: Claim,
+    linked: Links,
+    landedWriteLockContext?: LandedWriteLockContext | null,
+  ) {
+    if (!validClaim(rows, own, applyLandedWriteLockSeparation(list(), landedWriteLockContext), linked, activePullEdits()))
       throw Error('Reservation conflicted. Stop the worker and reconcile.')
   }
   function claim(
@@ -463,6 +528,7 @@ export function reservations(db: DatabaseSync, repository: string) {
       allowRenewed?: boolean
       repairBase?: string
       delivery?: 'pull_request' | 'direct'
+      landedWriteLockContext?: LandedWriteLockContext | null
     },
   ) {
     db.exec('BEGIN IMMEDIATE')
@@ -484,9 +550,9 @@ export function reservations(db: DatabaseSync, repository: string) {
           value.expires <= Date.now()
         )
           throw Error('Spent or mismatched request. Reconcile the previous worker.')
-        validate(rows, value, linked)
+        validate(rows, value, linked, options?.landedWriteLockContext)
       } else {
-        const active = list()
+        const active = applyLandedWriteLockSeparation(list(), options?.landedWriteLockContext)
         if (owner.includes('@') && active.some((c) => c.owner === owner))
           throw Error('Finish the current assignment first.')
         // Atomic single-repair guarantee: at most one active failing-SHA repair reservation OR
@@ -547,13 +613,14 @@ export function reservations(db: DatabaseSync, repository: string) {
     rows?: Ticket[],
     linked: Links = new Map(),
     progress?: ProgressInput,
+    landedWriteLockContext?: LandedWriteLockContext | null,
   ) {
     const current = list().find((c) => c.number === number && c.fence === fence)
     const now = Date.now()
     if (!current || current.candidate || (!stopped && current.expires <= now)) throw Error('Stale reservation')
     if (!stopped) {
       if (!rows) throw Error('Refresh required')
-      validate(rows, current, linked)
+      validate(rows, current, linked, landedWriteLockContext)
     }
     const nextProgress = !stopped ? mergeLeaseProgress(current.progress, progress, now) : current.progress
     const next: Claim = {

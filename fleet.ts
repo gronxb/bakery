@@ -457,6 +457,8 @@ export type ObservedBoardContext = {
   mainSha: string
   mainState: string
   observedAt: number
+  lastPassedMainSha?: string
+  lastPassedMainAt?: number
   repairPulls?: ObservedRepairPull[]
   directRepairAfterSha?: string
   directRepairAfterShaLineage?: RepairAfterShaLineage
@@ -600,12 +602,25 @@ export function recordObservedBoardContext(
     newPredecessorFailure = Boolean(
       predecessorFailure && prior.context?.predecessorFailure?.sha !== predecessorFailure.sha,
     )
+    const priorSameBranch = prior.context?.branch === branch
+    const priorPassedSha = priorSameBranch
+      ? prior.context?.lastPassedMainSha ??
+        (prior.context?.mainState === 'passed' ? prior.context.mainSha : undefined)
+      : undefined
+    const priorPassedAt = priorSameBranch
+      ? prior.context?.lastPassedMainAt ??
+        (prior.context?.mainState === 'passed' ? prior.context.observedAt : undefined)
+      : undefined
+    const lastPassedMainSha = mainState === 'passed' ? mainSha : priorPassedSha
+    const lastPassedMainAt = mainState === 'passed' ? now : priorPassedAt
     context = {
       repo,
       branch,
       mainSha,
       mainState,
       observedAt: now,
+      ...(lastPassedMainSha ? { lastPassedMainSha } : {}),
+      ...(lastPassedMainAt !== undefined ? { lastPassedMainAt } : {}),
       ...(repairPulls?.length ? { repairPulls } : {}),
       ...(directRepairAfterSha && directRepairAfterShaLineage
         ? { directRepairAfterSha, directRepairAfterShaLineage }
@@ -798,6 +813,18 @@ export function readObservedBoardContext(
         ? (parsed.directRepairAfterShaLineage as RepairAfterShaLineage)
         : undefined
     const predecessorFailure = sanitizeObservedPredecessorFailure(parsed.predecessorFailure)
+    const lastPassedMainSha =
+      typeof parsed.lastPassedMainSha === 'string' && safeShaRe.test(parsed.lastPassedMainSha.trim())
+        ? parsed.lastPassedMainSha.trim().toLowerCase()
+        : parsed.mainState === 'passed'
+          ? parsed.mainSha.toLowerCase()
+          : undefined
+    const lastPassedMainAt =
+      typeof parsed.lastPassedMainAt === 'number' && Number.isFinite(parsed.lastPassedMainAt)
+        ? parsed.lastPassedMainAt
+        : parsed.mainState === 'passed'
+          ? parsed.observedAt
+          : undefined
     return {
       context: {
         repo,
@@ -805,6 +832,8 @@ export function readObservedBoardContext(
         mainSha: parsed.mainSha.toLowerCase(),
         mainState: parsed.mainState,
         observedAt: parsed.observedAt,
+        ...(lastPassedMainSha ? { lastPassedMainSha } : {}),
+        ...(lastPassedMainAt !== undefined ? { lastPassedMainAt } : {}),
         ...(repairPulls?.length ? { repairPulls } : {}),
         ...(directRepairAfterSha && directRepairAfterShaLineage
           ? { directRepairAfterSha, directRepairAfterShaLineage }

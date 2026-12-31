@@ -12,6 +12,7 @@ import {
 } from './triage.ts'
 import { capacityFull, team, type Member } from './team.ts'
 import {
+  classifyCompareLineage,
   effectiveRepairMode,
   isExcludedPull,
   isProtectedPullBranch,
@@ -61,6 +62,7 @@ import {
   type InstallationPermissionsReport,
   type ReviewerAttestationLabel,
 } from './installation.ts'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
@@ -97,6 +99,7 @@ import { WORKER_FEATURES } from './worker.ts'
 import { database } from './engine.ts'
 import { dataDir } from './paths.ts'
 import {
+  applyLandedWriteLockSeparation,
   classifyLeaseLiveness,
   diagnoseInvalidClaim,
   plan,
@@ -106,9 +109,11 @@ import {
   validClaim,
   matchesTask,
   normalizeEditPaths,
+  pathMatches,
   pathWithinScope,
   progressReportSchema,
   type Claim,
+  type LandedWriteLockContext,
   type LeaseLiveness,
   type LeaseProgress,
   type ProgressInput,
@@ -1611,12 +1616,26 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       : null
     const enrolledDefault = direct ? direct.slots.filter((s) => !s.revoked).length : 0
     const inspLedger = useLocal ? inspections(db, repo) : null
+    const rawCacheClaims = useLocal ? configured.list() : []
+    const cacheLandedLockCtx =
+      useLocal && !cacheStale && !cache.data.delivery.truncated && cache.data.delivery.main?.sha
+        ? await buildLandedWriteLockContext({
+            db,
+            repo,
+            branch: cache.data.delivery.branch,
+            liveMainTip: cache.data.delivery.main.sha,
+            liveMainState: cache.data.delivery.main.state,
+            liveMainIncomplete: cache.data.delivery.main.incomplete,
+            claims: rawCacheClaims,
+          })
+        : null
+    const cacheBoardClaims = applyLandedWriteLockSeparation(rawCacheClaims, cacheLandedLockCtx)
     const board = dashboard(
       repo,
       useLocal ? 'local-coordinator-only' : 'recommendation-only',
       cache.data.delivery,
       cache.data.rows,
-      useLocal ? configured.list() : [],
+      cacheBoardClaims,
       args.limit ?? (enrolledDefault > 8 ? Math.min(32, enrolledDefault) : 8),
       inspLedger ? inspLedger.list() : [],
       useLocal ? team(db, repo).summary(cache.data.delivery.pulls) : null,
@@ -1771,7 +1790,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         recordObservedBoardContext(db, repo, {
           branch: snapshot.delivery.branch,
           mainSha: snapshot.delivery.main.sha,
-          mainState: snapshot.delivery.main.state,
+          mainState: snapshot.delivery.main.incomplete ? 'unknown' : snapshot.delivery.main.state,
           repairPulls: liveRepairPulls,
           ...(boardEffectivePolicy.directRepairAfterSha && boardRepairLineage
             ? {
@@ -1815,12 +1834,27 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       !observedForBoard.stale && snapshot.delivery.main.state === 'pending'
         ? observedForBoard.context?.predecessorFailure ?? null
         : null
+    const rawBoardClaims = local?.list() ?? []
+    const boardLandedLockCtx =
+      local && !snapshot.delivery.truncated && snapshot.delivery.main.sha
+        ? await buildLandedWriteLockContext({
+            db,
+            repo,
+            branch: snapshot.delivery.branch,
+            liveMainTip: snapshot.delivery.main.sha,
+            liveMainState: snapshot.delivery.main.state,
+            liveMainIncomplete: snapshot.delivery.main.incomplete,
+            claims: rawBoardClaims,
+            githubCompare: { get, root },
+          })
+        : null
+    const boardClaims = applyLandedWriteLockSeparation(rawBoardClaims, boardLandedLockCtx)
     const board = dashboard(
       repo,
       local ? 'local-coordinator-only' : 'recommendation-only',
       snapshot.delivery,
       snapshot.rows,
-      local?.list() ?? [],
+      boardClaims,
       action === 'take'
         ? snapshot.rows.length
         : (args.limit ?? (enrolledDefault > 8 ? Math.min(32, enrolledDefault) : 8)),
@@ -2202,7 +2236,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
                   recordObservedBoardContext(db, repo, {
                     branch: ov.branch,
                     mainSha: ov.main.sha,
-                    mainState: ov.main.state,
+                    mainState: ov.main.incomplete ? 'unknown' : ov.main.state,
                     preserveRepairPullsOnSameSha: true,
                   })
                 } catch {
@@ -2395,7 +2429,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
                       recordObservedBoardContext(db, repo, {
                         branch: config.target,
                         mainSha: checked.sha,
-                        mainState: checked.state,
+                        mainState: checked.incomplete ? 'unknown' : checked.state,
                         preserveRepairPullsOnSameSha: true,
                         ...(fleetPolicy.directRepairAfterSha && checkedLineage
                           ? {
@@ -2455,7 +2489,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
                   recordObservedBoardContext(db, repo, {
                     branch: ov.branch,
                     mainSha: ov.main.sha,
-                    mainState: ov.main.state,
+                    mainState: ov.main.incomplete ? 'unknown' : ov.main.state,
                     preserveRepairPullsOnSameSha: true,
                   })
                 } catch {
@@ -2822,6 +2856,27 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     await git.anchorTipIfNewerAsync(tip)
     const inspectedFiles = await git.inspectAsync(args.head, claim, args.base)
     await git.isAncestorAsync(args.base, tip)
+    await verifySubmittedBaseAfterLandedOverlaps({
+      landedCandidates: queue.list(),
+      claimNumber: claim.number,
+      claimPaths: claim.scope.paths,
+      claimDevices: claim.scope.devices,
+      inspectedFiles,
+      baseSha: args.base,
+      tipSha: tip,
+      targetBranch: config.target,
+      hasAncestorAsync: async (a, d) => {
+        try {
+          await git.isAncestorAsync(a, d)
+          return true
+        } catch (err) {
+          if (err && typeof err === 'object' && (err as { name?: string }).name === 'GitTransientError') {
+            throw err
+          }
+          return false
+        }
+      },
+    })
     const liveIssue = row(await get(root + '/issues/' + args.number))
     const repairLabel = isRepairLabels(liveIssue.labels)
     if (args.repair && !repairLabel)
@@ -4248,12 +4303,40 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
   const linked = pullLinks(pulls.rows, rows)
   if ((await auth('status')).id !== id) throw Error('Account changed')
   if (!(await designated(repo, get, coordinatorLabel()))) throw Error('Coordinator changed')
+  const resolveLandedLockCtx = async (
+    rawClaims: readonly Claim[],
+    known?: { branch?: string; tip?: string; state?: string; incomplete?: boolean },
+  ): Promise<LandedWriteLockContext | null> => {
+    if (!rawClaims.some((c) => c.candidate && c.candidateState === 'landed' && c.landedSha)) return null
+    const branch = known?.branch ?? policy.branch ?? (await get(root)).default_branch
+    const tip = known?.tip ?? (await branchTip(get, root, branch))
+    return buildLandedWriteLockContext({
+      db,
+      repo,
+      branch,
+      liveMainTip: tip,
+      liveMainState: known?.state,
+      liveMainIncomplete: known?.incomplete,
+      claims: rawClaims,
+      githubCompare: { get, root },
+    })
+  }
   if (action === 'validate_candidate') {
     const current = local.list()
     const claim = current.find(c => c.number === args.number && c.candidate === args.candidate)
     const pullEditLocks = inspections(db, repo).activeEdits()
-    if (!claim || !validClaim(rows, claim, current.filter(c => c !== claim), linked, pullEditLocks))
+    const landedLockCtx = await resolveLandedLockCtx(current)
+    const effectiveCurrent = applyLandedWriteLockSeparation(current, landedLockCtx)
+    if (!claim || !validClaim(rows, claim, effectiveCurrent.filter(c => c.fence !== claim.fence), linked, pullEditLocks)) {
+      if (claim && landedLockCtx?.indeterminate) {
+        throw Error(
+          'Unable to verify landed main ancestry for ' +
+            landedLockCtx.liveMainTip.slice(0, 7) +
+            '; retry before landing.',
+        )
+      }
       throw new CandidateInvalidError('Candidate scope or issue changed. Reconcile before landing.')
+    }
     const repairBase = args.repairBase ?? claim.repairBase
     if (repairBase) {
       // Re-verify ALL open repair PRs on GitHub + directRepairAfterSha + repair contract right before landing a direct repair.
@@ -4309,7 +4392,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     const current = local.list()
     const claim = current.find((c) => c.number === args.number && c.fence === args.fence)
     const pullEditLocks = inspections(db, repo).activeEdits()
-    if (!claim || claim.expires <= Date.now() || !validClaim(rows, claim, current, linked, pullEditLocks))
+    const landedLockCtx = await resolveLandedLockCtx(current)
+    const effectiveCurrent = applyLandedWriteLockSeparation(current, landedLockCtx)
+    if (!claim || claim.expires <= Date.now() || !validClaim(rows, claim, effectiveCurrent, linked, pullEditLocks))
       throw Error('Reservation changed before start.')
     if (claim.repairBase) {
       const targetBranch = policy.branch ?? (await get(root)).default_branch
@@ -4348,6 +4433,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
     const own = claims.find((c) => c.number === args.number && c.fence === args.fence)
     if (!own || own.revision !== args.revision)
       throw Error('Reservation conflicted. Stop work and reconcile.')
+    let renewKnown: { branch?: string; tip?: string; state?: string; incomplete?: boolean } | undefined
     if (own.repairBase) {
       const targetBranch = policy.branch ?? (await get(root)).default_branch
       const tip = await branchTip(get, root, targetBranch)
@@ -4355,6 +4441,12 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         requiredMainWorkflows: policy.requiredMainWorkflows,
         requiredMainChecks: policy.requiredMainChecks,
       })
+      renewKnown = {
+        branch: targetBranch,
+        tip,
+        state: tipChecks.sha === tip ? tipChecks.state : undefined,
+        incomplete: tipChecks.incomplete,
+      }
       const { readObservedBoardContext: readObsForRenew } = await import('./fleet.ts')
       const obsRenew = readObsForRenew(db, repo)
       const activePredRenew =
@@ -4379,16 +4471,27 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       if (own.delivery && own.delivery !== currentMode)
         throw Error('Repository repairMode changed. Stop repair worker and reconcile.')
     }
-    return local.finish(args.number, args.fence, false, rows, linked, args.progress)
+    const landedLockCtx = await resolveLandedLockCtx(local.list(), renewKnown)
+    return local.finish(args.number, args.fence, false, rows, linked, args.progress, landedLockCtx)
   }
   if (action !== 'claim') throw Error('Unknown operation')
   let verifiedRepairBase: string | undefined
   let verifiedDelivery: RepairMode | undefined
   const targetBranch = policy.branch ?? (await get(root)).default_branch
   const tip = await branchTip(get, root, targetBranch)
+  const claimInspectsPushRuns = Boolean(
+    policy.requiredMainWorkflows?.length ||
+      policy.serialMainWorkflows?.length ||
+      policy.directVerify ||
+      policy.requireMainChecks ||
+      policy.workflowLifecycle ||
+      hasLocalDirectFleet(db, repo, directLanding),
+  )
   const tipChecks = await mainChecks(get, root, tip, repo, targetBranch, {
     requiredMainWorkflows: policy.requiredMainWorkflows,
     requiredMainChecks: policy.requiredMainChecks,
+    serialMainWorkflows: policy.serialMainWorkflows,
+    ...(claimInspectsPushRuns ? { inspectPushRuns: true } : {}),
   })
   if (tipChecks.sha === tip && tipChecks.state === 'action_required') {
     throw Error(
@@ -4452,6 +4555,25 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
   } else if (args.repairBase) {
     throw Error('Main CI is not failing; repair reservation rejected.')
   }
+  if (claimInspectsPushRuns && tipChecks.sha === tip && tipChecks.state === 'passed' && !tipChecks.incomplete) {
+    try {
+      const { recordObservedBoardContext } = await import('./fleet.ts')
+      recordObservedBoardContext(db, repo, {
+        branch: targetBranch,
+        mainSha: tip,
+        mainState: 'passed',
+        preserveRepairPullsOnSameSha: true,
+      })
+    } catch {
+      // Best-effort observed green main watermark recording.
+    }
+  }
+  const landedLockCtx = await resolveLandedLockCtx(local.list(), {
+    branch: targetBranch,
+    tip,
+    state: tipChecks.sha === tip ? tipChecks.state : undefined,
+    incomplete: tipChecks.incomplete,
+  })
   const { clampDispatchWaitMs, ensureTelemetryTable, recordEvent } = await import('./telemetry.ts')
   ensureTelemetryTable(db)
   return {
@@ -4461,6 +4583,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       allowRenewed: Boolean(slot && args.owner === slot),
       ...(verifiedRepairBase ? { repairBase: verifiedRepairBase } : {}),
       ...(verifiedDelivery ? { delivery: verifiedDelivery } : {}),
+      landedWriteLockContext: landedLockCtx,
       onCreated: (created) => {
         const claimedAt = Date.now()
         const dispatchWaitMs = clampDispatchWaitMs(claimedAt, args.dispatchedAt)
@@ -4489,6 +4612,228 @@ export type DirectSnapshot = ReturnType<ReturnType<typeof createCandidates>['sta
 }
 
 export { isDirectFleet }
+
+// Build a read-only, fail-closed context for separating landed write-path locks from verification,
+// dependency tracking, and same-issue deduplication. Never mutates git or SQLite.
+// Uses the local bare git mirror first (zero API calls when objects exist locally); if a commit is
+// absent locally (e.g. an external main advance before integrate fetches it) and a live GitHub read
+// handle is supplied, falls back to read-only `/compare/{anc}...{desc}?per_page=1` with strict
+// `classifyCompareLineage` verification and marks `indeterminate=true` on transient lookup failures.
+export async function buildLandedWriteLockContext(input: {
+  db: DatabaseSync
+  repo: string
+  branch: string
+  liveMainTip: string
+  liveMainState?: string
+  liveMainIncomplete?: boolean
+  claims: readonly Claim[]
+  gitHasAncestor?: (ancestor: string, descendant: string) => boolean
+  githubCompare?: { get: (path: string) => Promise<any>; root: string }
+}): Promise<LandedWriteLockContext | null> {
+  const landedClaims = input.claims.filter((c) => c.candidate && c.candidateState === 'landed' && c.landedSha)
+  if (!landedClaims.length) {
+    return null
+  }
+  const liveTip = input.liveMainTip.trim().toLowerCase()
+  if (!/^[a-f0-9]{40}$/.test(liveTip)) return null
+
+  let verifiedGreenMainSha: string | undefined
+  if (input.liveMainState === 'passed' && !input.liveMainIncomplete) {
+    verifiedGreenMainSha = liveTip
+  } else {
+    const { readObservedBoardContext } = await import('./fleet.ts')
+    const obs = readObservedBoardContext(input.db, input.repo)
+    if (obs.context?.branch === input.branch && obs.context.lastPassedMainSha) {
+      verifiedGreenMainSha = obs.context.lastPassedMainSha
+    }
+  }
+  if (!verifiedGreenMainSha || !/^[a-f0-9]{40}$/.test(verifiedGreenMainSha)) return null
+
+  const activeBatchCandidateIds = new Set<string>()
+  const hasBatchesTable = Boolean(
+    input.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_batches'").get(),
+  )
+  if (hasBatchesTable) {
+    const batchRows = input.db
+      .prepare('SELECT payload FROM candidate_batches WHERE lower(repo)=?')
+      .all(input.repo.toLowerCase()) as { payload: string }[]
+    for (const r of batchRows) {
+      try {
+        const b = JSON.parse(String(r.payload)) as { state?: string; candidateIds?: string[] }
+        if ((b.state === 'checking' || b.state === 'publishing') && Array.isArray(b.candidateIds)) {
+          for (const cid of b.candidateIds) activeBatchCandidateIds.add(cid)
+        }
+      } catch {
+        // Ignore malformed legacy row.
+      }
+    }
+  }
+
+  if (input.gitHasAncestor) {
+    return {
+      liveMainTip: liveTip,
+      verifiedGreenMainSha,
+      activeBatchCandidateIds,
+      gitHasAncestor: input.gitHasAncestor,
+    }
+  }
+
+  const { fleetConfig } = await import('./landing.ts')
+  let gitDir: string | null = null
+  try {
+    const cfg = fleetConfig(input.repo)
+    if (cfg && existsSync(cfg.directory)) gitDir = cfg.directory
+  } catch {
+    gitDir = null
+  }
+  if (!gitDir && !input.githubCompare) return null
+
+  const commitExistsLocal = (shaHex: string): boolean => {
+    if (!gitDir) return false
+    try {
+      execFileSync('git', ['--git-dir', gitDir, '--no-replace-objects', 'cat-file', '-e', shaHex + '^{commit}'], {
+        stdio: 'ignore',
+        timeout: 3000,
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const resolvedPairs = new Map<string, boolean>()
+  let indeterminate = false
+  const verifyPair = async (ancRaw: string, descRaw: string): Promise<boolean> => {
+    const a = ancRaw.trim().toLowerCase()
+    const d = descRaw.trim().toLowerCase()
+    if (!/^[a-f0-9]{40}$/.test(a) || !/^[a-f0-9]{40}$/.test(d)) return false
+    const key = `${a}:${d}`
+    const hit = resolvedPairs.get(key)
+    if (hit !== undefined) return hit
+    if (gitDir && commitExistsLocal(a) && commitExistsLocal(d)) {
+      let ok = false
+      try {
+        execFileSync('git', ['--git-dir', gitDir, '--no-replace-objects', 'merge-base', '--is-ancestor', a, d], {
+          stdio: 'ignore',
+          timeout: 3000,
+        })
+        ok = true
+      } catch {
+        ok = false
+      }
+      resolvedPairs.set(key, ok)
+      return ok
+    }
+    if (!input.githubCompare) {
+      indeterminate = true
+      resolvedPairs.set(key, false)
+      return false
+    }
+    try {
+      const comparison = await input.githubCompare.get(
+        `${input.githubCompare.root}/compare/${a}...${d}?per_page=1`,
+      )
+      if (!comparison || typeof comparison !== 'object' || Array.isArray(comparison)) {
+        indeterminate = true
+        resolvedPairs.set(key, false)
+        return false
+      }
+      if (a === d) {
+        const status = typeof (comparison as { status?: unknown }).status === 'string'
+          ? (comparison as { status: string }).status
+          : ''
+        const ok = status === 'identical'
+        if (!ok) indeterminate = true
+        resolvedPairs.set(key, ok)
+        return ok
+      }
+      const lineage = classifyCompareLineage(a, d, comparison)
+      if (lineage === 'descendant') {
+        resolvedPairs.set(key, true)
+        return true
+      }
+      if (lineage === 'ancestor' || lineage === 'diverged') {
+        resolvedPairs.set(key, false)
+        return false
+      }
+      indeterminate = true
+      resolvedPairs.set(key, false)
+      return false
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      // Definitive 404/422 means commit/lineage does not exist on remote; network/5xx/rate-limit is indeterminate.
+      if (!/\b(?:404|422)\b/.test(msg)) indeterminate = true
+      resolvedPairs.set(key, false)
+      return false
+    }
+  }
+
+  const greenOnLive = await verifyPair(verifiedGreenMainSha, liveTip)
+  if (greenOnLive) {
+    for (const c of landedClaims) {
+      if (c.landedSha) await verifyPair(c.landedSha, verifiedGreenMainSha)
+    }
+  }
+
+  return {
+    liveMainTip: liveTip,
+    verifiedGreenMainSha,
+    activeBatchCandidateIds,
+    indeterminate,
+    gitHasAncestor: (ancestor: string, descendant: string) =>
+      resolvedPairs.get(`${ancestor.trim().toLowerCase()}:${descendant.trim().toLowerCase()}`) === true,
+  }
+}
+
+// Fail-closed base guard at candidate_submit: if a new candidate touches paths or devices overlapping
+// any still-unverified `landed` candidate, require its `base` commit to descend from that landed SHA
+// so stale pre-landing checkouts cannot overwrite or omit landed changes.
+export async function verifySubmittedBaseAfterLandedOverlaps(input: {
+  landedCandidates: readonly {
+    state: string
+    landedSha?: string
+    files?: readonly string[]
+    claim: { number: number; scope: { paths: readonly string[]; devices: readonly string[] } }
+  }[]
+  claimNumber: number
+  claimPaths: readonly string[]
+  claimDevices: readonly string[]
+  inspectedFiles: readonly string[]
+  baseSha: string
+  tipSha: string
+  targetBranch: string
+  hasAncestorAsync: (ancestor: string, descendant: string) => Promise<boolean>
+}): Promise<void> {
+  const claimDevicesLc = new Set(input.claimDevices.map((d) => d.trim().toLowerCase()))
+  for (const landedCand of input.landedCandidates) {
+    if (
+      landedCand.state !== 'landed' ||
+      !landedCand.landedSha ||
+      !/^[a-f0-9]{40}$/i.test(landedCand.landedSha) ||
+      landedCand.claim.number === input.claimNumber
+    ) {
+      continue
+    }
+    // Union both declared scope paths and inspected files so scope-directory overlaps (e.g. `tools` vs `tools/gate.ts`)
+    // cannot slip past when `landedCand.files` only contains specific touched files.
+    const landedPaths = [...landedCand.claim.scope.paths, ...(landedCand.files ?? [])]
+    const touchesSamePath = landedPaths.some(
+      (p) =>
+        input.inspectedFiles.some((f) => pathMatches(p, f)) ||
+        input.claimPaths.some((f) => pathMatches(p, f)),
+    )
+    const touchesSameDevice = landedCand.claim.scope.devices.some((d) =>
+      claimDevicesLc.has(d.trim().toLowerCase()),
+    )
+    if (!touchesSamePath && !touchesSameDevice) continue
+    const baseIncludesLanded = Boolean(await input.hasAncestorAsync(landedCand.landedSha, input.baseSha))
+    if (!baseIncludesLanded) {
+      throw Error(
+        `Candidate base ${input.baseSha.slice(0, 7)} predates landed overlapping issue #${landedCand.claim.number} (${landedCand.landedSha.slice(0, 7)}); rebase onto latest ${input.targetBranch} (${input.tipSha.slice(0, 7)}) and re-verify before submitting.`,
+      )
+    }
+  }
+}
 
 export type Dashboard =
   | ReturnType<typeof dashboard>

@@ -6297,3 +6297,446 @@ test('declarative consumer requiredTests enforcement, immediate predecessor-SHA 
   )
   assert.deepEqual(checkedOrder, [externalPrRepairSha], 'must check immediate parent R1 first and stop immediately')
 })
+
+test('landed write-path lock separation: unblocks overlapping ready issues after verified green main ancestry while preserving same-issue dedupe, dependsOn, unverified status, and stale-base guard', async (t) => {
+  const {
+    buildLandedWriteLockContext,
+    verifySubmittedBaseAfterLandedOverlaps,
+  } = await import('../coordinator.ts')
+  const { candidates: makeCandidates } = await import('../candidates.ts')
+  const { readObservedBoardContext, recordObservedBoardContext } = await import('../fleet.ts')
+  const { applyLandedWriteLockSeparation, plan: planQueue, reservations } = await import('../queue.ts')
+
+  const repo = 'acme/widget'
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const jobs = reservations(db, repo)
+  const queue = makeCandidates(db, repo, { gates: ['review'] })
+
+  // Real bare git history: preSha -> sha1659 (jobs=0 cancelled) -> greenSha (main CI passed) -> pendingSha1676 (pending)
+  const tmp = mkdtempSync(join(tmpdir(), 'bakery-landed-lock-'))
+  t.after(() => rmSync(tmp, { recursive: true, force: true }))
+  const bare = join(tmp, 'remote.git')
+  const run = (args: string[], input?: string) =>
+    execFileSync('git', args, { cwd: bare, env: gitEnv, input, encoding: 'utf8', stdio: 'pipe' }).trim()
+  execFileSync('git', ['init', '--bare', '--initial-branch=main', bare], { env: gitEnv, stdio: 'pipe' })
+  const commit = (files: Record<string, string>, parent?: string) => {
+    const entries = Object.entries(files)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, content]) => `100644 blob ${run(['hash-object', '-w', '--stdin'], content)}\t${name}`)
+      .join('\n')
+    const tree = run(['mktree'], entries + '\n')
+    return run(['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', 'commit'])
+  }
+  const preSha = commit({ 'ci.yml': 'v0\n' })
+  const sha1659 = commit({ 'ci.yml': 'v1-1659\n' }, preSha)
+  const greenSha = commit({ 'ci.yml': 'v1-1659\n', 'other.ts': 'ok\n' }, sha1659)
+  const pendingSha1676 = commit({ 'ci.yml': 'v1-1659\n', 'other.ts': 'ok2\n', 'new.ts': '1\n' }, greenSha)
+  const rolledBackSha = commit({ 'ci.yml': 'rollback\n' }, preSha)
+  const realGitHasAncestor = (anc: string, desc: string) => {
+    try {
+      execFileSync('git', ['--git-dir', bare, '--no-replace-objects', 'merge-base', '--is-ancestor', anc, desc], {
+        stdio: 'ignore',
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const makeTicket = (number: number, paths: string[], dependsOn: number[] = [], extra: Record<string, unknown> = {}) => ({
+    repo,
+    number,
+    url: `https://github.com/${repo}/issues/${number}`,
+    title: `Issue #${number}`,
+    revision: `rev-${number}`,
+    stage: 'Todo',
+    githubStatus: 'Todo',
+    stateReason: null,
+    workflow: 'ready' as const,
+    assign: null,
+    scope: { paths, devices: [], dependsOn },
+    group: 'Open' as const,
+    labels: ['bakery:ready'],
+    priority: 'P1',
+    owners: [],
+    parent: null,
+    children: 0,
+    ...extra,
+  })
+
+  const t1659 = makeTicket(1659, ['.github/workflows/ci.yml', 'tools/gate.test.ts'])
+  const t1676 = makeTicket(1676, ['new.ts'])
+  const t1678 = makeTicket(1678, ['.github/workflows/ci.yml', 'tools/gate.ts'])
+  const t1685Dep = makeTicket(1685, ['docs/followup.md'], [1659])
+  const t1686Compete = makeTicket(1686, ['.github/workflows/ci.yml'])
+  const t1687OverlapPending = makeTicket(1687, ['new.ts'])
+
+  // 1. Land #1659 at sha1659 (remains state='landed', NOT verified/closed because original push was jobs=0 cancelled)
+  const c1659 = jobs.claim([t1659 as never], 1659, 'mini-1@u1', '11111111-1111-4111-8111-111111111659', 'rev-1659', t1659.scope)
+  const id1659 = queue.submit(c1659, sha1659, preSha)
+  const b1659 = queue.stageBatch({ candidateIds: [id1659], parent: preSha, head: sha1659, commits: { [id1659]: sha1659 }, core: true })
+  const r1659 = queue.take('air-1@u2', '22222222-2222-4222-8222-222222221659', ['review'])
+  assert.ok(r1659)
+  queue.report('air-1@u2', r1659.fence, b1659.head, 'pass', 1, 'ok')
+  queue.beginBatch(b1659.id, preSha)
+  queue.landBatch(b1659.id, sha1659)
+
+  // Also land #1676 at pendingSha1676 (its own main CI has NOT yet passed!)
+  const c1676 = jobs.claim([t1676 as never], 1676, 'mini-2@u3', '11111111-1111-4111-8111-111111111676', 'rev-1676', t1676.scope)
+  const id1676 = queue.submit(c1676, pendingSha1676, greenSha)
+  const b1676 = queue.stageBatch({ candidateIds: [id1676], parent: greenSha, head: pendingSha1676, commits: { [id1676]: pendingSha1676 }, core: false })
+  const r1676 = queue.take('air-1@u2', '22222222-2222-4222-8222-222222221676', ['review'])
+  assert.ok(r1676)
+  queue.report('air-1@u2', r1676.fence, b1676.head, 'pass', 1, 'ok')
+  queue.beginBatch(b1676.id, greenSha)
+  queue.landBatch(b1676.id, pendingSha1676)
+
+  const allRows = [t1659, t1676, t1678, t1685Dep, t1686Compete, t1687OverlapPending] as never[]
+
+  // 2. Before any green main observation (fresh/offline): fail closed — #1678 stays held on scope #1659!
+  const noGreenCtx = await buildLandedWriteLockContext({
+    db,
+    repo,
+    branch: 'main',
+    liveMainTip: pendingSha1676,
+    liveMainState: 'pending',
+    claims: jobs.list(),
+    gitHasAncestor: realGitHasAncestor,
+  })
+  assert.equal(noGreenCtx, null, 'missing green main watermark must fail closed')
+  const beforePlan = planQueue(allRows, applyLandedWriteLockSeparation(jobs.list(), noGreenCtx), 10)
+  assert.equal(beforePlan.held.find((h) => h.number === 1678)?.reason, 'scope #1659')
+
+  // 3. Record green main observation at greenSha, then subsequent pending landing at pendingSha1676.
+  //    Verify lastPassedMainSha is preserved monotonically even across pending -> failed -> stale TTL!
+  const t0 = Date.now() - 30 * 60_000
+  recordObservedBoardContext(db, repo, { branch: 'main', mainSha: greenSha, mainState: 'passed', now: t0 })
+  recordObservedBoardContext(db, repo, { branch: 'main', mainSha: pendingSha1676, mainState: 'pending', now: t0 + 60_000 })
+  const obsAfterPending = readObservedBoardContext(db, repo)
+  assert.equal(obsAfterPending.stale, true, 'ephemeral board context is stale after 30m')
+  assert.equal(obsAfterPending.context?.lastPassedMainSha, greenSha, 'immutable lastPassedMainSha is preserved')
+
+  // 4. With real git ancestry (sha1659 <= greenSha <= pendingSha1676):
+  //    - #1659 write lock separates, so #1678 becomes READY!
+  //    - #1659 ITSELF stays held as 'candidate ...' (same-issue dedupe preserved) AND remains state='landed'!
+  //    - #1685 (dependsOn: [1659]) stays held on 'dependency #1659'!
+  //    - #1676 (pendingSha1676 > greenSha) KEEPS its write lock, so #1687 stays held on 'scope #1676'!
+  const liveCtx = await buildLandedWriteLockContext({
+    db,
+    repo,
+    branch: 'main',
+    liveMainTip: pendingSha1676,
+    liveMainState: 'pending',
+    claims: jobs.list(),
+    gitHasAncestor: realGitHasAncestor,
+  })
+  assert.ok(liveCtx)
+  const separated = applyLandedWriteLockSeparation(jobs.list(), liveCtx)
+  assert.equal(separated.find((c) => c.number === 1659)?.writeLockReleased, true)
+  assert.equal(separated.find((c) => c.number === 1676)?.writeLockReleased, undefined)
+  assert.equal(queue.list().find((c) => c.claim.number === 1659)?.state, 'landed', '#1659 never marked verified/complete')
+
+  const afterPlan = planQueue(allRows, separated, 10)
+  assert.ok(afterPlan.ready.some((r) => r.number === 1678), '#1678 must unblock once #1659 is on verified green main')
+  assert.ok(
+    afterPlan.held.find((h) => h.number === 1659)?.reason.startsWith('candidate '),
+    '#1659 itself must remain blocked from duplicate claiming',
+  )
+  assert.equal(
+    afterPlan.held.find((h) => h.number === 1685)?.reason,
+    'dependency #1659',
+    'dependsOn #1659 must stay blocked until #1659 is actually verified and closed',
+  )
+  assert.equal(
+    afterPlan.held.find((h) => h.number === 1687)?.reason,
+    'scope #1676',
+    'unverified pending landed #1676 must keep its write-path lock',
+  )
+
+  // 5. Claiming #1678 succeeds atomically, renews cleanly under pending main, and blocks competing #1686!
+  const c1678 = jobs.claim(
+    allRows,
+    1678,
+    'mini-3@u4',
+    '33333333-3333-4333-8333-333333331678',
+    'rev-1678',
+    t1678.scope,
+    new Map(),
+    { landedWriteLockContext: liveCtx },
+  )
+  assert.equal(c1678.number, 1678)
+  const renewed1678 = jobs.finish(1678, c1678.fence, false, allRows, new Map(), undefined, liveCtx)
+  assert.ok('fence' in renewed1678 && renewed1678.generation === 2)
+  assert.throws(
+    () =>
+      jobs.claim(
+        allRows,
+        1686,
+        'mini-4@u5',
+        '33333333-3333-4333-8333-333333331686',
+        'rev-1686',
+        t1686Compete.scope,
+        new Map(),
+        { landedWriteLockContext: liveCtx },
+      ),
+    /Work is stale or unavailable/,
+    'competing #1686 must still be serialized against active #1678',
+  )
+  // #1659 itself STILL cannot be claimed!
+  assert.throws(
+    () =>
+      jobs.claim(
+        allRows,
+        1659,
+        'mini-4@u5',
+        '33333333-3333-4333-8333-333333331659',
+        'rev-1659',
+        t1659.scope,
+        new Map(),
+        { landedWriteLockContext: liveCtx },
+      ),
+    /Work is stale or unavailable/,
+  )
+  jobs.finish(1678, (renewed1678 as { fence: string }).fence, true)
+
+  // 6. Fail-closed on force-push/rollback where liveMainTip no longer descends from greenSha!
+  const rollbackCtx = await buildLandedWriteLockContext({
+    db,
+    repo,
+    branch: 'main',
+    liveMainTip: rolledBackSha,
+    liveMainState: 'pending',
+    claims: jobs.list(),
+    gitHasAncestor: realGitHasAncestor,
+  })
+  const rollbackSep = applyLandedWriteLockSeparation(jobs.list(), rollbackCtx)
+  assert.equal(rollbackSep.find((c) => c.number === 1659)?.writeLockReleased, undefined, 'rollback must fail closed')
+
+  // 7. Stale-base guard at candidate_submit rejects pre-1659 base and accepts post-1659 base!
+  await assert.rejects(
+    () =>
+      verifySubmittedBaseAfterLandedOverlaps({
+        landedCandidates: queue.list(),
+        claimNumber: 1678,
+        claimPaths: t1678.scope.paths,
+        claimDevices: [],
+        inspectedFiles: ['.github/workflows/ci.yml'],
+        baseSha: preSha,
+        tipSha: pendingSha1676,
+        targetBranch: 'main',
+        hasAncestorAsync: async (a, d) => realGitHasAncestor(a, d),
+      }),
+    /predates landed overlapping issue #1659/,
+  )
+  await verifySubmittedBaseAfterLandedOverlaps({
+    landedCandidates: queue.list(),
+    claimNumber: 1678,
+    claimPaths: t1678.scope.paths,
+    claimDevices: [],
+    inspectedFiles: ['.github/workflows/ci.yml'],
+    baseSha: pendingSha1676,
+    tipSha: pendingSha1676,
+    targetBranch: 'main',
+    hasAncestorAsync: async (a, d) => realGitHasAncestor(a, d),
+  })
+
+  // 8. Blocker 1 regression: GitHub-owned active state (In Progress, verify workflow, open PR, or GitHub owner)
+  //    on #1659 MUST continue holding scope #1659 in plan() even when writeLockReleased=true!
+  const { pullLinks } = await import('../queue.ts')
+  for (const [label, override, linkedMap] of [
+    ['In Progress', { group: 'Active', stage: 'In Progress' }, new Map()],
+    ['workflow=verify', { workflow: 'verify' }, new Map()],
+    ['GitHub owner', { owners: ['alice'] }, new Map()],
+    [
+      'open linked PR',
+      {},
+      pullLinks([{ number: 999, issues: [1659], files: ['.github/workflows/ci.yml'] }], allRows as never),
+    ],
+  ] as const) {
+    const mutatedRows = allRows.map((r: any) => (r.number === 1659 ? { ...r, ...override } : r)) as never[]
+    const p = planQueue(mutatedRows, separated, 10, linkedMap)
+    assert.ok(
+      !p.ready.some((r) => r.number === 1678),
+      `#1678 must stay held when GitHub marks #1659 as ${label}`,
+    )
+  }
+
+  // 9. Blocker 2 regression: un-fetched external main tip falls back cleanly to read-only GitHub /compare,
+  //    while transient 502 sets indeterminate=true (fail-closed, retryable) and diverged sets indeterminate=false.
+  const extRemoteSha = 'd'.repeat(40)
+  const compareCalls: string[] = []
+  const compareOkCtx = await buildLandedWriteLockContext({
+    db,
+    repo,
+    branch: 'main',
+    liveMainTip: extRemoteSha,
+    liveMainState: 'pending',
+    claims: jobs.list(),
+    githubCompare: {
+      root: `/repos/${repo}`,
+      get: async (path: string) => {
+        compareCalls.push(path)
+        if (path.includes(`${greenSha}...${extRemoteSha}`)) {
+          return { status: 'ahead', ahead_by: 1, behind_by: 0, merge_base_commit: { sha: greenSha } }
+        }
+        if (path.includes(`${sha1659}...${greenSha}`)) {
+          return { status: 'ahead', ahead_by: 1, behind_by: 0, merge_base_commit: { sha: sha1659 } }
+        }
+        return { status: 'behind', ahead_by: 0, behind_by: 1, merge_base_commit: { sha: greenSha } }
+      },
+    },
+  })
+  assert.ok(compareOkCtx)
+  assert.equal(compareOkCtx.indeterminate, false)
+  assert.ok(compareCalls.some((p) => p.includes(`/compare/${greenSha}...${extRemoteSha}?per_page=1`)))
+  const extSeparated = applyLandedWriteLockSeparation(jobs.list(), compareOkCtx)
+  assert.equal(extSeparated.find((c) => c.number === 1659)?.writeLockReleased, true)
+  assert.equal(extSeparated.find((c) => c.number === 1676)?.writeLockReleased, undefined)
+
+  const compareTransientCtx = await buildLandedWriteLockContext({
+    db,
+    repo,
+    branch: 'main',
+    liveMainTip: extRemoteSha,
+    liveMainState: 'pending',
+    claims: jobs.list(),
+    githubCompare: {
+      root: `/repos/${repo}`,
+      get: async () => {
+        throw Error('GitHub 502 Bad Gateway')
+      },
+    },
+  })
+  assert.ok(compareTransientCtx)
+  assert.equal(compareTransientCtx.indeterminate, true, 'transient 502 must flag indeterminate for non-destructive retry')
+  assert.equal(
+    applyLandedWriteLockSeparation(jobs.list(), compareTransientCtx).find((c) => c.number === 1659)?.writeLockReleased,
+    undefined,
+  )
+
+  const compareDivergedCtx = await buildLandedWriteLockContext({
+    db,
+    repo,
+    branch: 'main',
+    liveMainTip: extRemoteSha,
+    liveMainState: 'pending',
+    claims: jobs.list(),
+    githubCompare: {
+      root: `/repos/${repo}`,
+      get: async () => ({ status: 'diverged', ahead_by: 1, behind_by: 2, merge_base_commit: { sha: preSha } }),
+    },
+  })
+  assert.ok(compareDivergedCtx)
+  assert.equal(compareDivergedCtx.indeterminate, false, 'confirmed diverged history is definitive, not indeterminate')
+  assert.equal(
+    applyLandedWriteLockSeparation(jobs.list(), compareDivergedCtx).find((c) => c.number === 1659)?.writeLockReleased,
+    undefined,
+  )
+
+  // 10. Failed unrepaired landed SHA (#1647) stays locked until a later repair SHA passes green main CI!
+  const sha1647Failed = commit({ 'broken.ts': 'bad\n' }, greenSha)
+  const sha1647RepairedGreen = commit({ 'broken.ts': 'fixed\n' }, sha1647Failed)
+  const t1647 = makeTicket(1647, ['broken.ts'])
+  const t1690Overlap1647 = makeTicket(1690, ['broken.ts'])
+  const t1691Dep1647 = makeTicket(1691, ['other-dep.ts'], [1647])
+  const c1647 = jobs.claim([t1647 as never], 1647, 'mini-5@u6', '11111111-1111-4111-8111-111111111647', 'rev-1647', t1647.scope)
+  const id1647 = queue.submit(c1647, sha1647Failed, greenSha)
+  const b1647 = queue.stageBatch({ candidateIds: [id1647], parent: greenSha, head: sha1647Failed, commits: { [id1647]: sha1647Failed }, core: false })
+  const r1647 = queue.take('air-1@u2', '22222222-2222-4222-8222-222222221647', ['review'])
+  assert.ok(r1647)
+  queue.report('air-1@u2', r1647.fence, b1647.head, 'pass', 1, 'ok')
+  queue.beginBatch(b1647.id, greenSha)
+  queue.landBatch(b1647.id, sha1647Failed)
+  // Before repair passes green (lastPassedMainSha is still greenSha < sha1647Failed): #1647 stays locked!
+  const beforeRepCtx = await buildLandedWriteLockContext({
+    db,
+    repo,
+    branch: 'main',
+    liveMainTip: sha1647Failed,
+    liveMainState: 'failed',
+    claims: jobs.list(),
+    gitHasAncestor: realGitHasAncestor,
+  })
+  const planBeforeRep = planQueue(
+    [t1647, t1690Overlap1647, t1691Dep1647] as never[],
+    applyLandedWriteLockSeparation(jobs.list(), beforeRepCtx),
+    10,
+  )
+  assert.equal(planBeforeRep.held.find((h) => h.number === 1690)?.reason, 'scope #1647')
+  // After repair passes green at sha1647RepairedGreen: #1690 unblocks while #1647 dedupe & #1691 dependsOn stay held!
+  const afterRepCtx = await buildLandedWriteLockContext({
+    db,
+    repo,
+    branch: 'main',
+    liveMainTip: sha1647RepairedGreen,
+    liveMainState: 'passed',
+    claims: jobs.list(),
+    gitHasAncestor: realGitHasAncestor,
+  })
+  const planAfterRep = planQueue(
+    [t1647, t1690Overlap1647, t1691Dep1647] as never[],
+    applyLandedWriteLockSeparation(jobs.list(), afterRepCtx),
+    10,
+  )
+  assert.ok(planAfterRep.ready.some((r) => r.number === 1690))
+  assert.equal(planAfterRep.held.find((h) => h.number === 1691)?.reason, 'dependency #1647')
+  assert.equal(queue.list().find((c) => c.claim.number === 1647)?.state, 'landed')
+
+  // 11. Blocker 4 regression: stale-base guard checks union of landed scope.paths AND files,
+  //     and propagates GitTransientError instead of turning it into a rebase message.
+  const { GitTransientError } = await import('../landing.ts')
+  await assert.rejects(
+    () =>
+      verifySubmittedBaseAfterLandedOverlaps({
+        landedCandidates: [
+          {
+            state: 'landed',
+            landedSha: sha1659,
+            files: ['tools/helper.ts'],
+            claim: { number: 1659, scope: { paths: ['tools'], devices: [] } },
+          },
+        ],
+        claimNumber: 1678,
+        claimPaths: ['tools/gate.ts'],
+        claimDevices: [],
+        inspectedFiles: ['tools/gate.ts'],
+        baseSha: preSha,
+        tipSha: pendingSha1676,
+        targetBranch: 'main',
+        hasAncestorAsync: async (a, d) => realGitHasAncestor(a, d),
+      }),
+    /predates landed overlapping issue #1659/,
+    'directory scope overlap (tools vs tools/gate.ts) must still enforce post-land base',
+  )
+  await assert.rejects(
+    () =>
+      verifySubmittedBaseAfterLandedOverlaps({
+        landedCandidates: [
+          {
+            state: 'landed',
+            landedSha: sha1659,
+            files: ['tools/gate.ts'],
+            claim: { number: 1659, scope: { paths: ['tools/gate.ts'], devices: [] } },
+          },
+        ],
+        claimNumber: 1678,
+        claimPaths: ['tools/gate.ts'],
+        claimDevices: [],
+        inspectedFiles: ['tools/gate.ts'],
+        baseSha: pendingSha1676,
+        tipSha: pendingSha1676,
+        targetBranch: 'main',
+        hasAncestorAsync: async () => {
+          throw new GitTransientError({
+            stage: 'inspect_commit',
+            code: 'git_timeout',
+            message: 'git timeout',
+            retryableSameRequest: true,
+          })
+        },
+      }),
+    (err: unknown) => err instanceof GitTransientError,
+    'GitTransientError must propagate instead of becoming a misleading rebase error',
+  )
+})
