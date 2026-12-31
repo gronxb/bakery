@@ -51,11 +51,15 @@ import {
   type TrainRun,
 } from './trainWriter.ts'
 import {
+  collectPullImplementerProvenance,
   evaluateBakeryPullAuthority,
+  listPullVerdicts,
   readEffectiveTrainAuthority,
   readEnrolledSlotsReadOnly,
   recordPullVerdict,
+  resolveAutomatedPullProvenanceMap,
   summarizeIndependentSlotAuthority,
+  verifyAutomatedPullProvenance,
   type PullVerdictInput,
 } from './pullAuthority.ts'
 import {
@@ -1261,6 +1265,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       pulls,
       effectivePolicy,
       trainSlots,
+      { query: repository(repo, id) },
     )
     const activeTrains = localConf ? activeTrainRuns(db, repo) : []
     const activeTrain = activeTrains[0] ?? null
@@ -1891,6 +1896,30 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         } else {
           const { classifyObservedPullSupply } = await import('./train.ts')
           const defaultBranchPulls = snapshot.delivery.pulls.filter((p) => p.target === snapshot.delivery.branch)
+          const boardSlots =
+            boardEffectivePolicy.trainPolicy && boardEffectivePolicy.trainApprovalMode === 'independent_subagent'
+              ? readEnrolledSlotsReadOnly(db, repo, fleetCfgForBoard)
+              : []
+          const boardPullsWithVerdicts =
+            boardEffectivePolicy.trainPolicy &&
+            boardEffectivePolicy.trainApprovalMode === 'independent_subagent' &&
+            boardEffectivePolicy.trustedAutomatedPullRules?.length
+              ? defaultBranchPulls.filter(
+                  (p) => listPullVerdicts(db, repo.toLowerCase(), { number: p.number }).length > 0,
+                )
+              : []
+          const boardAutoProv = boardPullsWithVerdicts.length
+            ? await resolveAutomatedPullProvenanceMap(
+                db,
+                get,
+                'repos/' + repo,
+                repo,
+                boardPullsWithVerdicts,
+                boardEffectivePolicy,
+                boardSlots,
+                repository(repo, id),
+              )
+            : undefined
           const subagentAuth =
             boardEffectivePolicy.trainPolicy && boardEffectivePolicy.trainApprovalMode === 'independent_subagent'
               ? evaluateBakeryPullAuthority(
@@ -1898,7 +1927,8 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
                   repo,
                   defaultBranchPulls,
                   boardEffectivePolicy,
-                  readEnrolledSlotsReadOnly(db, repo, fleetCfgForBoard),
+                  boardSlots,
+                  boardAutoProv,
                 )
               : undefined
           const supplyCounts = classifyObservedPullSupply(snapshot.delivery.pulls, {
@@ -2401,7 +2431,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             },
             readHeadChecks: (headSha) => checks(get, root, headSha),
             readAuthority: (pulls) =>
-              readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config)),
+              readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config), {
+                query: repository(repo, id),
+              }),
             pendingAdvanceCheck,
             predecessorFailureCheck: trainPredecessorFailureCheck,
           })
@@ -2651,7 +2683,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
             },
             readHeadChecks: (headSha) => checks(get, root, headSha),
             readAuthority: (pulls) =>
-              readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config)),
+              readEffectiveTrainAuthority(db, get, root, repo, pulls, fleetPolicy, slotsStore.list(config), {
+                query: repository(repo, id),
+              }),
             pendingAdvanceCheck,
             predecessorFailureCheck: sharedPredecessorFailureCheck,
             suppressNewNormalTrainStaging: turnInfo.suppressNewNormalTrainStaging,
@@ -2767,6 +2801,20 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       }
       const livePr = snapshot.pulls.find((p) => p.number === args.number)
       if (!livePr) throw Error(`Open PR #${args.number} not found in live snapshot.`)
+      let autoProvRes: Awaited<ReturnType<typeof verifyAutomatedPullProvenance>> | null = null
+      if (fleetPolicy.trustedAutomatedPullRules?.length) {
+        const localProv = collectPullImplementerProvenance(db, repo, livePr, allSlots)
+        if (!localProv.hasWorkerRecord) {
+          autoProvRes = await verifyAutomatedPullProvenance(
+            get,
+            'repos/' + repo,
+            repo,
+            livePr,
+            fleetPolicy,
+            { query: repository(repo, id) },
+          )
+        }
+      }
       return recordPullVerdict({
         db,
         repo,
@@ -2775,6 +2823,10 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         policy: fleetPolicy,
         main: { branch: snapshot.branch, sha: snapshot.main.sha, state: snapshot.main.state },
         pr: livePr,
+        automatedProvenance: autoProvRes?.verified ?? null,
+        ...(autoProvRes?.matchedRule && autoProvRes.reason
+          ? { automatedProvenanceReason: autoProvRes.reason }
+          : {}),
         args: {
           requestId: args.requestId!,
           number: args.number!,

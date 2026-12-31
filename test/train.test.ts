@@ -2436,3 +2436,232 @@ test('gate separates superseded REST check runs, exposes both fast and full poli
   assert.equal(unverifiedWithDispatch.existingFullDispatchDetected, true)
   assert.deepEqual(unverifiedWithDispatch.existingFullDispatchRunIds, [52812282150])
 })
+
+test('passing configured policy gate yields train.fast=passed & checksClassification=passed while failing closed on foreign/missing/skipped gates', async () => {
+  const { assessRepairPullFullCi, gate: checkGate } = await import('../delivery.ts')
+  const { repoPolicySchema } = await import('../repoPolicy.ts')
+  const testRepo = 'acme/widget'
+  const headSha = 'd710ab4a9b506825148ee4f34d2a2331b1b69ba8'
+  const baseSha = '2eb08e888c092bf171a5f8dda2205b5c3aa0b6c3'
+  const policyWithFull = repoPolicySchema.parse({
+    branch: 'main',
+    trainPolicy: true,
+    deferredCheckPolicy: {
+      checkName: 'CI gate',
+      appSlug: 'github-actions',
+      fastPattern: 'deferred to merge train',
+      fullPattern: 'full CI passed; deferred to merge train',
+      trainBranchPrefix: 'train/',
+      trainStatusContext: 'merge-keeper/train',
+    },
+  })
+  const policyWithoutFull = repoPolicySchema.parse({
+    branch: 'main',
+    trainPolicy: true,
+    deferredCheckPolicy: {
+      checkName: 'CI gate',
+      appSlug: 'github-actions',
+      fastPattern: 'deferred to merge train',
+      trainBranchPrefix: 'train/',
+    },
+  })
+
+  const makeCheck = (name: string, conclusion: string | null = 'SUCCESS', appSlug = 'github-actions') => ({
+    name,
+    conclusion,
+    checkSuite: { app: { slug: appSlug }, workflowRun: { databaseId: 9001, workflow: { name: 'CI' } } },
+  })
+  const passingJobs = Array.from({ length: 21 }, (_, i) => makeCheck(`check-${i + 1}`, 'SUCCESS'))
+  const passingGateCtx = makeCheck('CI gate', 'SUCCESS', 'github-actions')
+
+  // 1. All 22/22 checks including CI gate pass directly from configured app -> fast='passed', deferred=false.
+  const sigWithFull = trainSignal(
+    [...passingJobs, passingGateCtx],
+    true,
+    'changeset-release/main',
+    policyWithFull.deferredCheckPolicy!,
+  )
+  assert.equal(sigWithFull.fast, 'passed')
+  assert.equal(sigWithFull.deferred, false)
+  assert.equal(sigWithFull.scope, 'fast', 'when fullPattern is configured, passing gate alone stays scope=fast for repair safety')
+  assert.equal(sigWithFull.policyGateCount, 0)
+
+  const sigWithoutFull = trainSignal(
+    [...passingJobs, passingGateCtx],
+    true,
+    'changeset-release/main',
+    policyWithoutFull.deferredCheckPolicy!,
+  )
+  assert.equal(sigWithoutFull.fast, 'passed')
+  assert.equal(sigWithoutFull.deferred, false)
+  assert.equal(sigWithoutFull.scope, 'full')
+
+  // 2. Negative controls in trainSignal: missing gate, foreign app, skipped/neutral gate, non-gate failure.
+  assert.equal(
+    trainSignal(passingJobs, true, 'changeset-release/main', policyWithFull.deferredCheckPolicy!).fast,
+    'unknown',
+    'missing CI gate must fail closed to unknown',
+  )
+  assert.equal(
+    trainSignal(
+      [...passingJobs, makeCheck('CI gate', 'SUCCESS', 'evil-foreign-app')],
+      true,
+      'changeset-release/main',
+      policyWithFull.deferredCheckPolicy!,
+    ).fast,
+    'unknown',
+    'foreign-app CI gate must fail closed to unknown',
+  )
+  assert.equal(
+    trainSignal(
+      [...passingJobs, makeCheck('CI gate', 'SKIPPED', 'github-actions')],
+      true,
+      'changeset-release/main',
+      policyWithFull.deferredCheckPolicy!,
+    ).fast,
+    'unknown',
+    'skipped CI gate must fail closed to unknown',
+  )
+  assert.equal(
+    trainSignal(
+      [...passingJobs, makeCheck('unit-tests', 'FAILURE'), passingGateCtx],
+      true,
+      'changeset-release/main',
+      policyWithFull.deferredCheckPolicy!,
+    ).fast,
+    'failed',
+    'non-gate failure must never be masked by passing CI gate',
+  )
+
+  // 3. Repair PR fail-closed & orderPulls/gate() parity: assessRepairPullFullCi must NOT claim full_ci_completed
+  //    on scope=fast passedGate when fullPattern is configured, AND must report consistent actionable full-CI status
+  //    (with intentionalPolicyGateOnly=false) across both overview/orderPulls and bakery_gate!
+  const policyWithFullTrigger = repoPolicySchema.parse({
+    ...policyWithFull,
+    deferredCheckPolicy: {
+      ...policyWithFull.deferredCheckPolicy!,
+      fullCiTriggerLabel: 'ci: full',
+      fullCiWorkflowName: 'CI',
+    },
+  })
+  const repairFastGate = assessRepairPullFullCi({
+    repo: testRepo,
+    number: 1705,
+    headSha,
+    sameRepo: true,
+    draft: false,
+    labels: ['bakery:repair'],
+    checksClassification: 'passed',
+    train: sigWithFull,
+    deferredPolicy: policyWithFullTrigger.deferredCheckPolicy,
+    workflowRuns: [],
+  })
+  assert.equal(repairFastGate.status, 'ready_to_request_full_ci')
+  assert.equal(repairFastGate.fastChecksPassed, true)
+  assert.equal(repairFastGate.intentionalPolicyGateOnly, false)
+  assert.doesNotMatch(repairFastGate.guidance, /only the intentional fast policy gate failed/)
+
+  const repairFastOverview = assessRepairPullFullCi({
+    repo: testRepo,
+    number: 1705,
+    headSha,
+    sameRepo: true,
+    draft: false,
+    labels: ['bakery:repair'],
+    checksClassification: 'passed',
+    train: sigWithFull,
+    deferredPolicy: policyWithFullTrigger.deferredCheckPolicy,
+  })
+  assert.equal(repairFastOverview.status, 'verify_gate_before_full_ci')
+  assert.equal(repairFastOverview.fastChecksPassed, true)
+  assert.equal(repairFastOverview.intentionalPolicyGateOnly, false)
+  assert.doesNotMatch(repairFastOverview.guidance, /only the intentional fast policy gate failed/)
+
+  // 4. End-to-end gate() reconciliation: GraphQL + REST 22/22 passing checks -> checksClassification='passed' AND train.fast='passed'.
+  const runGate = async (restGateApp: string) => {
+    const get = async (path: string): Promise<any> => {
+      if (path === `repos/${testRepo}`) return { default_branch: 'main' }
+      if (path === `repos/${testRepo}/branches/main`) return { commit: { sha: baseSha } }
+      if (path === `repos/${testRepo}/pulls/1649`) {
+        return {
+          number: 1649,
+          title: 'chore: release packages',
+          draft: false,
+          user: { login: 'github-actions[bot]' },
+          html_url: `https://github.com/${testRepo}/pull/1649`,
+          merged: false,
+          state: 'open',
+          head: { sha: headSha, ref: 'changeset-release/main', repo: { full_name: testRepo } },
+          base: { ref: 'main', sha: baseSha },
+          merge_commit_sha: null,
+          labels: [],
+          mergeable: true,
+          mergeable_state: 'clean',
+          changed_files: 70,
+        }
+      }
+      if (path === `repos/${testRepo}/pulls/1649/reviews?per_page=100`) return []
+      if (path === `repos/${testRepo}/commits/${baseSha}/check-runs?filter=latest&per_page=100`) {
+        return {
+          total_count: 1,
+          check_runs: [{ id: 1, name: 'CI', conclusion: 'success', html_url: '', app: { slug: 'github-actions' } }],
+        }
+      }
+      if (path === `repos/${testRepo}/commits/${baseSha}/status?per_page=100`) return { total_count: 0, statuses: [] }
+      if (path === `repos/${testRepo}/commits/${headSha}/check-runs?filter=latest&per_page=100`) {
+        return {
+          total_count: 22,
+          check_runs: [
+            ...Array.from({ length: 21 }, (_, i) => ({
+              id: 100 + i,
+              name: `check-${i + 1}`,
+              conclusion: 'success',
+              html_url: '',
+              app: { slug: 'github-actions' },
+            })),
+            {
+              id: 200,
+              name: 'CI gate',
+              conclusion: 'success',
+              html_url: '',
+              app: { slug: restGateApp },
+            },
+          ],
+        }
+      }
+      if (path === `repos/${testRepo}/commits/${headSha}/status?per_page=100`) return { total_count: 0, statuses: [] }
+      throw Error(`unexpected REST path: ${path}`)
+    }
+    const query = async () => ({
+      pullRequest: {
+        commits: {
+          nodes: [
+            {
+              commit: {
+                oid: headSha,
+                statusCheckRollup: {
+                  contexts: {
+                    pageInfo: { hasPreviousPage: false },
+                    nodes: [...passingJobs, passingGateCtx],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+    })
+    return checkGate(get, testRepo, 1649, query, { policy: policyWithFull })
+  }
+
+  const goodGate = await runGate('github-actions')
+  assert.equal(goodGate.checksClassification, 'passed')
+  assert.equal(goodGate.train?.fast, 'passed')
+  assert.equal(goodGate.train?.deferred, false)
+  assert.equal(goodGate.train?.scope, 'fast')
+
+  // REST foreign app on CI gate must fail closed even if GraphQL reported github-actions.
+  const spoofedRestGate = await runGate('spoofed-app')
+  assert.equal(spoofedRestGate.train?.fast, 'unknown')
+  assert.equal(spoofedRestGate.train?.scope, 'unknown')
+})

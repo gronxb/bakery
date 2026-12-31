@@ -251,6 +251,15 @@ export async function checks(
       ...(c.detailsUrl ? { detailsUrl: c.detailsUrl } : {}),
       ...(c.url ? { url: c.url } : {}),
     }))
+  const policyGateItems = options?.policyCheckName
+    ? items
+        .filter((c) => c.name === options.policyCheckName)
+        .map((c) => ({
+          kind: c.kind,
+          result: c.result,
+          ...(c.app ? { app: c.app } : {}),
+        }))
+    : undefined
   return {
     sha,
     state,
@@ -260,6 +269,7 @@ export async function checks(
     incomplete,
     passed: items.filter((c) => c.result === 'success').map((c) => c.name),
     ...(skippedChecks.length ? { skippedChecks } : {}),
+    ...(policyGateItems ? { policyGateItems } : {}),
   } as {
     sha: string
     state: string
@@ -269,6 +279,7 @@ export async function checks(
     incomplete?: boolean
     passed?: string[]
     skippedChecks?: { name: string; app?: string; checkSuiteId?: number; detailsUrl?: string; url?: string }[]
+    policyGateItems?: { kind: 'check_run' | 'status'; result: string; app?: string }[]
   }
 }
 
@@ -2263,29 +2274,31 @@ export function assessRepairPullFullCi(input: {
       guidance: `Checks are still running on head ${shortSha}; wait for completion before requesting full CI.`,
     }
   }
-  if (checksClassification === 'passed' || (train?.fast === 'passed' && train.scope === 'full')) {
+  if ((!train && checksClassification === 'passed') || (train?.fast === 'passed' && train.scope === 'full')) {
     return {
       ...base,
       status: 'full_ci_completed',
       fastChecksPassed: true,
-      intentionalPolicyGateOnly: train?.scope === 'full',
+      intentionalPolicyGateOnly: Boolean(train?.deferred && train?.scope === 'full'),
       existingFullDispatchDetected: true,
       guidance: `Full CI already completed on head ${shortSha} (${oncePerShaKey}); do not trigger full CI again for this SHA.`,
     }
   }
   if (
-    checksClassification === 'checks_passed_awaiting_integration_policy' &&
+    (checksClassification === 'checks_passed_awaiting_integration_policy' || checksClassification === 'passed') &&
     train?.fast === 'passed' &&
     train.scope === 'fast'
   ) {
+    const intentionalGate = Boolean(train.deferred)
+    const gateNote = intentionalGate ? ' (intentional policy gate only)' : ' (full CI not yet verified)'
     if (!sameRepo) {
       return {
         ...base,
         status: 'fork_not_eligible',
         fastChecksPassed: true,
-        intentionalPolicyGateOnly: true,
+        intentionalPolicyGateOnly: intentionalGate,
         existingFullDispatchDetected,
-        guidance: `Fast checks passed on head ${shortSha} (intentional policy gate only), but cross-repository repair PRs are not eligible for repository full-CI triggers; maintainer audit required.`,
+        guidance: `Fast checks passed on head ${shortSha}${gateNote}, but cross-repository repair PRs are not eligible for repository full-CI triggers; maintainer audit required.`,
       }
     }
     if (draft) {
@@ -2293,9 +2306,9 @@ export function assessRepairPullFullCi(input: {
         ...base,
         status: 'draft',
         fastChecksPassed: true,
-        intentionalPolicyGateOnly: true,
+        intentionalPolicyGateOnly: intentionalGate,
         existingFullDispatchDetected,
-        guidance: `Fast checks passed on head ${shortSha} (intentional policy gate only); mark the repair PR ready before requesting full CI.`,
+        guidance: `Fast checks passed on head ${shortSha}${gateNote}; mark the repair PR ready before requesting full CI.`,
       }
     }
     if (conflicting) {
@@ -2303,9 +2316,9 @@ export function assessRepairPullFullCi(input: {
         ...base,
         status: 'merge_conflicts',
         fastChecksPassed: true,
-        intentionalPolicyGateOnly: true,
+        intentionalPolicyGateOnly: intentionalGate,
         existingFullDispatchDetected,
-        guidance: `Fast checks passed on head ${shortSha} (intentional policy gate only), but the repair PR has merge conflicts; resolve conflicts before requesting full CI.`,
+        guidance: `Fast checks passed on head ${shortSha}${gateNote}, but the repair PR has merge conflicts; resolve conflicts before requesting full CI.`,
       }
     }
     if (hasTriggerLabel || hasFullRunOnHead) {
@@ -2313,7 +2326,7 @@ export function assessRepairPullFullCi(input: {
         ...base,
         status: 'full_ci_already_requested',
         fastChecksPassed: true,
-        intentionalPolicyGateOnly: true,
+        intentionalPolicyGateOnly: intentionalGate,
         existingFullDispatchDetected: true,
         guidance: `Full CI was already requested or is running on head ${shortSha} (${oncePerShaKey}); do not trigger again for this exact SHA.`,
       }
@@ -2323,9 +2336,9 @@ export function assessRepairPullFullCi(input: {
         ...base,
         status: 'runs_unverified',
         fastChecksPassed: true,
-        intentionalPolicyGateOnly: true,
+        intentionalPolicyGateOnly: intentionalGate,
         existingFullDispatchDetected,
-        guidance: `Fast checks passed on head ${shortSha} (intentional policy gate only), but existing workflow runs could not be verified; inspect runs before requesting full CI.`,
+        guidance: `Fast checks passed on head ${shortSha}${gateNote}, but existing workflow runs could not be verified; inspect runs before requesting full CI.`,
       }
     }
     if (!triggerLabel && !workflowName && !customGuidance) {
@@ -2333,9 +2346,11 @@ export function assessRepairPullFullCi(input: {
         ...base,
         status: 'not_configured',
         fastChecksPassed: true,
-        intentionalPolicyGateOnly: true,
+        intentionalPolicyGateOnly: intentionalGate,
         existingFullDispatchDetected,
-        guidance: `Fast checks passed on head ${shortSha} and only the intentional fast policy gate failed (not a test failure). Configure deferredCheckPolicy.fullCiTriggerLabel or fullCiGuidance in the repository policy to specify the approved full-CI path.`,
+        guidance: intentionalGate
+          ? `Fast checks passed on head ${shortSha} and only the intentional fast policy gate failed (not a test failure). Configure deferredCheckPolicy.fullCiTriggerLabel or fullCiGuidance in the repository policy to specify the approved full-CI path.`
+          : `Fast checks passed on head ${shortSha}, but full CI has not been verified yet. Configure deferredCheckPolicy.fullCiTriggerLabel or fullCiGuidance in the repository policy to specify the approved full-CI path.`,
       }
     }
     const triggerDetail = [
@@ -2350,18 +2365,22 @@ export function assessRepairPullFullCi(input: {
         ...base,
         status: 'verify_gate_before_full_ci',
         fastChecksPassed: true,
-        intentionalPolicyGateOnly: true,
+        intentionalPolicyGateOnly: intentionalGate,
         existingFullDispatchDetected,
-        guidance: `Fast checks passed on head ${shortSha}; only the intentional fast policy gate failed (not a test failure). Confirm via bakery_gate (required checks and no duplicate full run on this head) before requesting the approved full-CI path once for this exact SHA (${oncePerShaKey}): ${triggerDetail}.`,
+        guidance: intentionalGate
+          ? `Fast checks passed on head ${shortSha}; only the intentional fast policy gate failed (not a test failure). Confirm via bakery_gate (required checks and no duplicate full run on this head) before requesting the approved full-CI path once for this exact SHA (${oncePerShaKey}): ${triggerDetail}.`
+          : `Fast checks passed on head ${shortSha}, but full CI has not been verified yet. Confirm via bakery_gate (required checks and no duplicate full run on this head) before requesting the approved full-CI path once for this exact SHA (${oncePerShaKey}): ${triggerDetail}.`,
       }
     }
     return {
       ...base,
       status: 'ready_to_request_full_ci',
       fastChecksPassed: true,
-      intentionalPolicyGateOnly: true,
+      intentionalPolicyGateOnly: intentionalGate,
       existingFullDispatchDetected: false,
-      guidance: `Fast checks passed on head ${shortSha}; only the intentional fast policy gate failed (not a test failure). Request the approved full-CI path once for this exact SHA (${oncePerShaKey}): ${triggerDetail}.`,
+      guidance: intentionalGate
+        ? `Fast checks passed on head ${shortSha}; only the intentional fast policy gate failed (not a test failure). Request the approved full-CI path once for this exact SHA (${oncePerShaKey}): ${triggerDetail}.`
+        : `Fast checks passed on head ${shortSha}, but full CI has not been verified yet. Request the approved full-CI path once for this exact SHA (${oncePerShaKey}): ${triggerDetail}.`,
     }
   }
   return {
@@ -2444,7 +2463,9 @@ export function orderPulls(
             labels: p.labels,
             checksClassification:
               p.train?.fast === 'passed' && !p.train.previousFailure
-                ? 'checks_passed_awaiting_integration_policy'
+                ? p.train.deferred
+                  ? 'checks_passed_awaiting_integration_policy'
+                  : 'passed'
                 : p.train?.fast === 'failed' || Boolean(p.train?.previousFailure) || failed
                   ? 'failed'
                   : p.train?.fast === 'running' || p.ci === 'PENDING' || p.ci === 'EXPECTED'
@@ -2828,6 +2849,7 @@ export async function openPulls(
       const checkRestFullGate = Boolean(
         deferredPolicy?.fullPattern &&
           train &&
+          train.deferred &&
           train.fast === 'passed' &&
           train.scope === 'fast' &&
           (isRepairPullLabels(prLabels) ||
@@ -3033,10 +3055,24 @@ export async function gate(
     }
   }
   if (deferredPolicy && train && train.fast === 'passed') {
-    train = await reconcileRestPolicyGateRuns(get, root, head, train, deferredPolicy, {
-      confirmed,
-      reviewUnknown: review === 'unknown',
-    })
+    if (train.deferred) {
+      train = await reconcileRestPolicyGateRuns(get, root, head, train, deferredPolicy, {
+        confirmed,
+        reviewUnknown: review === 'unknown',
+      })
+    } else {
+      const expectedApp = deferredPolicy.appSlug ?? 'github-actions'
+      const restGates = head.policyGateItems ?? []
+      const restPassingGateOk =
+        confirmed &&
+        head.state === 'passed' &&
+        review !== 'unknown' &&
+        restGates.length >= 1 &&
+        restGates.every((g) => g.kind === 'check_run' && g.result === 'success' && g.app === expectedApp)
+      if (!restPassingGateOk) {
+        train = { ...train, fast: 'unknown', scope: 'unknown' }
+      }
+    }
   }
   const [now, branchNow] = await Promise.all([get(path), branchTip(get, root, meta.default_branch)])
   const targetNow =
@@ -3088,7 +3124,9 @@ export async function gate(
     train?.fast === 'passed' && !train.previousFailure
       ? missingRequiredChecks.length
         ? 'missing_required_checks'
-        : 'checks_passed_awaiting_integration_policy'
+        : train.deferred
+          ? 'checks_passed_awaiting_integration_policy'
+          : 'passed'
       : head.state === 'passed' && missingRequiredChecks.length
         ? 'missing_required_checks'
         : head.state

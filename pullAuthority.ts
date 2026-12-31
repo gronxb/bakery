@@ -1,8 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import type { PullSummary } from './delivery.ts'
-import type { RepoPolicy } from './repoPolicy.ts'
-import { consumerVerificationIdRe, isExcludedPull } from './repoPolicy.ts'
+import type { RepoPolicy, TrustedAutomatedPullRule } from './repoPolicy.ts'
+import { consumerVerificationIdRe, isExcludedPull, isSafePolicyRegex } from './repoPolicy.ts'
 import { recordObservedAuthorityEvents, slotHost } from './telemetry.ts'
 import { missingRequiredTestCitations, requiredConsumersFor } from './triage.ts'
 import type { Approval, RepairAudit, TrainAuthorityResult } from './train.ts'
@@ -10,6 +10,41 @@ import { readTrainAuthority } from './train.ts'
 
 export type PullVerdictKind = 'approve' | 'repair_audit'
 export type PullVerdictDecision = 'pass' | 'reject'
+
+export type AutomatedPullGraphQlQuery = (fields: string, cursor?: string) => Promise<any>
+
+export type AutomatedPullProvenance = {
+  repo: string
+  number: number
+  head: string
+  base: string
+  target: string
+  source: string
+  ruleName: string
+  workflowPath: string
+  workflowRunId: number
+  actorLogin: string
+  pushSource: 'repo_activity' | 'timeline_force_push'
+  activityType: 'force_push' | 'branch_creation' | 'push'
+  pushedAt: string
+  commitCount: number
+}
+
+export type AutomatedPullProvenanceResult = {
+  matchedRule: string | null
+  verified: AutomatedPullProvenance | null
+  reason?: string
+}
+
+function normalizeBotLogin(raw?: string | null): string {
+  if (typeof raw !== 'string') return ''
+  return raw.trim().toLowerCase().replace(/\[bot\]$/, '')
+}
+
+function normalizeWorkflowPath(raw?: string | null): string {
+  if (typeof raw !== 'string') return ''
+  return raw.trim().replace(/^\.\//, '')
+}
 
 const sha40Re = /^[a-f0-9]{40}$/i
 const controlCharRe = /[\x00-\x1f\x7f]/
@@ -111,6 +146,9 @@ export type StoredPullVerdict = {
   rootCauseVerified?: boolean
   scopeBounded?: boolean
   fullCiVerified?: boolean
+  provenanceSource?: 'worker' | 'automated_workflow'
+  automatedRule?: string
+  automatedWorkflowRunId?: number
 }
 
 export type EnrolledSlotDescriptor = {
@@ -196,7 +234,479 @@ export type PullImplementerProvenance = {
   stems: Set<string>
   hosts: Set<string>
   devices: Set<string>
+  hasWorkerRecord: boolean
   provenanceVerified: boolean
+  provenanceSource?: 'worker' | 'automated_workflow'
+  automatedProvenance?: AutomatedPullProvenance
+}
+
+// Verify unforgeable GitHub platform provenance for an opted-in automated workflow-generated PR
+// (such as a release/versioning PR). Never trusts unsigned git commit authors or PR author login alone:
+// requires (1) explicit per-repo opt-in rule matching target/headRef/actor and EVERY non-truncated changed file,
+// (2) server-authenticated Bot push/force-push event for exact `pr.head` on `refs/heads/{pr.source}`,
+// (3) completed successful push workflow run on exact `pr.base` with `jobs > 0` bracketing the push timestamp,
+// and (4) linear PR commits starting directly from `pr.base` with zero foreign GitHub actors and commit timestamps
+// inside the verified workflow run window. Automated rules never apply to repair or draft PRs.
+export async function verifyAutomatedPullProvenance(
+  get: (path: string) => Promise<any>,
+  root: string,
+  repository: string,
+  pr: Pick<
+    PullSummary,
+    'number' | 'head' | 'base' | 'target' | 'source' | 'author' | 'draft' | 'labels' | 'files' | 'changedFiles'
+  >,
+  policy: Pick<RepoPolicy, 'branch' | 'excludePullLabels' | 'trustedAutomatedPullRules'>,
+  options?: { query?: AutomatedPullGraphQlQuery },
+): Promise<AutomatedPullProvenanceResult> {
+  const rules = policy.trustedAutomatedPullRules ?? []
+  if (!rules.length) {
+    return { matchedRule: null, verified: null, reason: 'no_trusted_automated_pull_rules' }
+  }
+  const repo = repository.toLowerCase()
+  const headLc = (pr.head ?? '').trim().toLowerCase()
+  const baseLc = (pr.base ?? '').trim().toLowerCase()
+  if (pr.draft) return { matchedRule: null, verified: null, reason: 'automated_pull_draft' }
+  if (isExcludedPull(pr.labels, policy)) return { matchedRule: null, verified: null, reason: 'automated_pull_excluded' }
+  if (isRepairPrLabels(pr.labels)) {
+    return { matchedRule: null, verified: null, reason: 'automated_pull_repair_not_allowed' }
+  }
+  if (!pr.source) return { matchedRule: null, verified: null, reason: 'automated_pull_cross_repository' }
+  if (!sha40Re.test(headLc) || !sha40Re.test(baseLc) || !pr.target) {
+    return { matchedRule: null, verified: null, reason: 'automated_pull_missing_revision' }
+  }
+
+  const authorNorm = normalizeBotLogin(pr.author)
+  const staticCandidates: TrustedAutomatedPullRule[] = []
+  for (const rule of rules) {
+    const expectedTarget = rule.targetBranch ?? policy.branch ?? 'main'
+    if (pr.target !== expectedTarget) continue
+    if (!authorNorm || normalizeBotLogin(rule.actorLogin) !== authorNorm) continue
+    try {
+      if (!isSafePolicyRegex(rule.headRefPattern) || !new RegExp(rule.headRefPattern).test(pr.source)) continue
+    } catch {
+      continue
+    }
+    staticCandidates.push(rule)
+  }
+  if (!staticCandidates.length) {
+    return { matchedRule: null, verified: null, reason: 'no_matching_rule' }
+  }
+
+  if (!Array.isArray(pr.files) || pr.files.length === 0) {
+    return { matchedRule: staticCandidates[0].name, verified: null, reason: 'automated_pull_files_unavailable' }
+  }
+  if (
+    typeof pr.changedFiles !== 'number' ||
+    !Number.isSafeInteger(pr.changedFiles) ||
+    pr.files.length !== pr.changedFiles ||
+    new Set(pr.files).size !== pr.files.length
+  ) {
+    return { matchedRule: staticCandidates[0].name, verified: null, reason: 'automated_pull_files_truncated' }
+  }
+
+  const scopedRules = staticCandidates.filter((rule) => {
+    try {
+      if (!rule.allowedPathPatterns.every((p) => isSafePolicyRegex(p))) return false
+      const patterns = rule.allowedPathPatterns.map((p) => new RegExp(p))
+      return pr.files.every((file) => patterns.some((re) => re.test(file)))
+    } catch {
+      return false
+    }
+  })
+  if (!scopedRules.length) {
+    return { matchedRule: staticCandidates[0].name, verified: null, reason: 'automated_pull_files_out_of_scope' }
+  }
+
+  const fullRef = 'refs/heads/' + pr.source
+  let activityEntries: any[] | null = null
+  try {
+    const res = await get(
+      `${root}/activity?ref=${encodeURIComponent(fullRef)}&direction=desc&per_page=30`,
+    )
+    if (Array.isArray(res)) {
+      activityEntries = res.filter(
+        (entry) =>
+          entry &&
+          entry.ref === fullRef &&
+          typeof entry.after === 'string' &&
+          sha40Re.test(entry.after),
+      )
+    }
+  } catch {
+    activityEntries = null
+  }
+
+  let timelineForcePush: { createdAt: string; actorType: string; actorLogin: string; afterOid: string } | null = null
+  let timelineFetched = false
+  const readTimelineForcePush = async () => {
+    if (timelineFetched) return timelineForcePush
+    timelineFetched = true
+    if (!options?.query) return null
+    try {
+      const data = await options.query(
+        `pullRequest(number:${pr.number}){timelineItems(last:10,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){nodes{... on HeadRefForcePushedEvent{createdAt actor{__typename login} afterCommit{oid}}}}}`,
+      )
+      const nodes = data?.pullRequest?.timelineItems?.nodes
+      if (!Array.isArray(nodes) || !nodes.length) return null
+      const last = nodes[nodes.length - 1]
+      if (
+        last &&
+        typeof last.createdAt === 'string' &&
+        typeof last.actor?.__typename === 'string' &&
+        typeof last.actor?.login === 'string' &&
+        typeof last.afterCommit?.oid === 'string'
+      ) {
+        timelineForcePush = {
+          createdAt: last.createdAt,
+          actorType: last.actor.__typename,
+          actorLogin: last.actor.login,
+          afterOid: last.afterCommit.oid,
+        }
+      }
+    } catch {
+      timelineForcePush = null
+    }
+    return timelineForcePush
+  }
+
+  let pushWorkflowRuns: any[] | null = null
+  let runsFetched = false
+  const readPushWorkflowRuns = async () => {
+    if (runsFetched) return pushWorkflowRuns
+    runsFetched = true
+    try {
+      const res = await get(
+        `${root}/actions/runs?event=push&branch=${encodeURIComponent(pr.target)}&head_sha=${encodeURIComponent(pr.base)}&per_page=30`,
+      )
+      pushWorkflowRuns = Array.isArray(res?.workflow_runs) ? res.workflow_runs : []
+    } catch {
+      pushWorkflowRuns = null
+    }
+    return pushWorkflowRuns
+  }
+
+  let prCommits: any[] | null = null
+  let commitsFetched = false
+  const readPrCommits = async () => {
+    if (commitsFetched) return prCommits
+    commitsFetched = true
+    try {
+      const res = await get(`${root}/pulls/${pr.number}/commits?per_page=30`)
+      prCommits = Array.isArray(res) ? res : null
+    } catch {
+      prCommits = null
+    }
+    return prCommits
+  }
+
+  let lastFailureReason = 'automated_pull_pusher_not_verified'
+  for (const rule of scopedRules) {
+    const expectedActor = normalizeBotLogin(rule.actorLogin)
+    let pushProof: {
+      pushSource: 'repo_activity' | 'timeline_force_push'
+      activityType: 'force_push' | 'branch_creation' | 'push'
+      actorLogin: string
+      pushedAt: string
+      pushedAtMs: number
+    } | null = null
+
+    if (activityEntries && activityEntries.length > 0) {
+      const sorted = [...activityEntries].sort((a, b) => {
+        const ta = Date.parse(String(a?.timestamp ?? ''))
+        const tb = Date.parse(String(b?.timestamp ?? ''))
+        if (Number.isSafeInteger(ta) && Number.isSafeInteger(tb) && ta !== tb) return tb - ta
+        return 0
+      })
+      const latest = sorted[0]
+      if (String(latest.after).toLowerCase() !== headLc) {
+        // GitHub /activity can briefly lag behind a force-push; accept GraphQL HeadRefForcePushedEvent
+        // ONLY when it matches exact `pr.head`, is a verified Bot matching `expectedActor`, and is strictly
+        // at or after the latest observed /activity timestamp (never overriding a newer human activity).
+        const fp = await readTimelineForcePush()
+        const latestActMs = Date.parse(String(latest.timestamp ?? ''))
+        const fpMs = fp ? Date.parse(fp.createdAt) : NaN
+        if (
+          fp &&
+          fp.afterOid.toLowerCase() === headLc &&
+          fp.actorType === 'Bot' &&
+          normalizeBotLogin(fp.actorLogin) === expectedActor &&
+          Number.isSafeInteger(fpMs) &&
+          Number.isSafeInteger(latestActMs) &&
+          fpMs >= latestActMs
+        ) {
+          pushProof = {
+            pushSource: 'timeline_force_push',
+            activityType: 'force_push',
+            actorLogin: fp.actorLogin,
+            pushedAt: fp.createdAt,
+            pushedAtMs: fpMs,
+          }
+        } else {
+          lastFailureReason = 'automated_pull_activity_head_mismatch'
+          continue
+        }
+      } else {
+        const actorType = String(latest.actor?.type ?? '')
+        const actorLogin = String(latest.actor?.login ?? '')
+        if (actorType !== 'Bot' || normalizeBotLogin(actorLogin) !== expectedActor) {
+          lastFailureReason = 'automated_pull_pusher_not_trusted_bot'
+          continue
+        }
+        const actType = String(latest.activity_type ?? '')
+        if (actType !== 'force_push' && actType !== 'branch_creation' && actType !== 'push') {
+          lastFailureReason = 'automated_pull_activity_type_unsupported'
+          continue
+        }
+        if (actType === 'push') {
+          // Incremental push must trace cleanly back to exact `pr.base` via authenticated Bot hops only.
+          let cursor = headLc
+          let reachedBase = false
+          const visited = new Set<string>()
+          for (let hop = 0; hop < sorted.length && !visited.has(cursor); hop++) {
+            visited.add(cursor)
+            const match = sorted.find((e) => String(e.after ?? '').toLowerCase() === cursor)
+            if (!match) break
+            if (
+              String(match.actor?.type ?? '') !== 'Bot' ||
+              normalizeBotLogin(String(match.actor?.login ?? '')) !== expectedActor
+            ) {
+              break
+            }
+            const beforeSha = String(match.before ?? '').toLowerCase()
+            if (beforeSha === baseLc) {
+              reachedBase = true
+              break
+            }
+            if (!sha40Re.test(beforeSha)) break
+            cursor = beforeSha
+          }
+          if (!reachedBase) {
+            lastFailureReason = 'automated_pull_unverified_incremental_push'
+            continue
+          }
+        }
+        const pushedAt = String(latest.timestamp ?? '')
+        const pushedAtMs = Date.parse(pushedAt)
+        if (!Number.isSafeInteger(pushedAtMs)) {
+          lastFailureReason = 'automated_pull_push_timestamp_missing'
+          continue
+        }
+        pushProof = {
+          pushSource: 'repo_activity',
+          activityType: actType,
+          actorLogin,
+          pushedAt,
+          pushedAtMs,
+        }
+      }
+    } else {
+      const fp = await readTimelineForcePush()
+      if (!fp) {
+        lastFailureReason = 'automated_pull_pusher_not_verified'
+        continue
+      }
+      if (fp.afterOid.toLowerCase() !== headLc) {
+        lastFailureReason = 'automated_pull_timeline_head_mismatch'
+        continue
+      }
+      if (fp.actorType !== 'Bot' || normalizeBotLogin(fp.actorLogin) !== expectedActor) {
+        lastFailureReason = 'automated_pull_pusher_not_trusted_bot'
+        continue
+      }
+      const pushedAtMs = Date.parse(fp.createdAt)
+      if (!Number.isSafeInteger(pushedAtMs)) {
+        lastFailureReason = 'automated_pull_push_timestamp_missing'
+        continue
+      }
+      pushProof = {
+        pushSource: 'timeline_force_push',
+        activityType: 'force_push',
+        actorLogin: fp.actorLogin,
+        pushedAt: fp.createdAt,
+        pushedAtMs,
+      }
+    }
+
+    const runs = await readPushWorkflowRuns()
+    if (!runs) {
+      lastFailureReason = 'automated_pull_workflow_runs_unavailable'
+      continue
+    }
+    const expectedWfPath = normalizeWorkflowPath(rule.workflowPath)
+    const matchingRuns = runs
+      .filter(
+        (run) =>
+          run &&
+          normalizeWorkflowPath(run.path) === expectedWfPath &&
+          run.event === 'push' &&
+          run.head_branch === pr.target &&
+          typeof run.head_sha === 'string' &&
+          run.head_sha.toLowerCase() === baseLc &&
+          run.status === 'completed' &&
+          run.conclusion === 'success' &&
+          typeof run.id === 'number' &&
+          Number.isSafeInteger(run.id) &&
+          run.id > 0,
+      )
+      .sort((a, b) => {
+        const ta = Date.parse(String(a.updated_at ?? a.created_at ?? ''))
+        const tb = Date.parse(String(b.updated_at ?? b.created_at ?? ''))
+        if (Number.isSafeInteger(ta) && Number.isSafeInteger(tb) && ta !== tb) return tb - ta
+        return Number(b.id) - Number(a.id)
+      })
+
+    let verifiedRun: { id: number; runStartMs: number; runEndMs: number } | null = null
+    for (const run of matchingRuns) {
+      const runStartMs = Date.parse(String(run.run_started_at ?? run.created_at ?? ''))
+      const runEndMs = Date.parse(String(run.updated_at ?? ''))
+      if (!Number.isSafeInteger(runStartMs) || !Number.isSafeInteger(runEndMs)) continue
+      if (pushProof.pushedAtMs < runStartMs - 60_000 || pushProof.pushedAtMs > runEndMs + 120_000) continue
+      let jobsRes: any
+      try {
+        jobsRes = await get(`${root}/actions/runs/${run.id}/jobs?per_page=100`)
+      } catch {
+        continue
+      }
+      const jobs = Array.isArray(jobsRes?.jobs) ? jobsRes.jobs : []
+      if (!jobs.length) continue
+      if (typeof jobsRes?.total_count === 'number' && jobsRes.total_count > jobs.length) continue
+      const badJob = jobs.some((j: any) =>
+        ['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure'].includes(
+          String(j?.conclusion ?? '').toLowerCase(),
+        ),
+      )
+      if (badJob) continue
+      const successJobs = jobs.filter(
+        (j: any) => String(j?.status ?? '') === 'completed' && String(j?.conclusion ?? '') === 'success',
+      )
+      if (!successJobs.length) continue
+      const datedSuccessJobs = successJobs.filter(
+        (j: any) =>
+          Number.isSafeInteger(Date.parse(String(j?.started_at ?? ''))) &&
+          Number.isSafeInteger(Date.parse(String(j?.completed_at ?? ''))),
+      )
+      if (
+        datedSuccessJobs.length > 0 &&
+        !datedSuccessJobs.some((j: any) => {
+          const js = Date.parse(String(j.started_at))
+          const je = Date.parse(String(j.completed_at))
+          return pushProof!.pushedAtMs >= js - 60_000 && pushProof!.pushedAtMs <= je + 120_000
+        })
+      ) {
+        continue
+      }
+      verifiedRun = { id: Number(run.id), runStartMs, runEndMs }
+      break
+    }
+
+    if (!verifiedRun) {
+      lastFailureReason = 'automated_pull_workflow_run_not_verified'
+      continue
+    }
+
+    const commits = await readPrCommits()
+    if (!commits || commits.length === 0 || commits.length >= 30) {
+      lastFailureReason = 'automated_pull_commits_unavailable'
+      continue
+    }
+    if (String(commits[commits.length - 1]?.sha ?? '').toLowerCase() !== headLc) {
+      lastFailureReason = 'automated_pull_commit_head_mismatch'
+      continue
+    }
+    let commitsOk = true
+    for (let i = 0; i < commits.length; i++) {
+      const c = commits[i]
+      const parents: { sha?: string }[] = Array.isArray(c?.parents) ? c.parents : []
+      if (parents.length !== 1) {
+        lastFailureReason = 'automated_pull_non_linear_commit'
+        commitsOk = false
+        break
+      }
+      const expectedParent = i === 0 ? baseLc : String(commits[i - 1]?.sha ?? '').toLowerCase()
+      if (String(parents[0]?.sha ?? '').toLowerCase() !== expectedParent) {
+        lastFailureReason = 'automated_pull_commit_parent_mismatch'
+        commitsOk = false
+        break
+      }
+      const ghAuthorLogin = typeof c?.author?.login === 'string' ? c.author.login : null
+      if (ghAuthorLogin && normalizeBotLogin(ghAuthorLogin) !== expectedActor) {
+        lastFailureReason = 'automated_pull_commit_actor_mismatch'
+        commitsOk = false
+        break
+      }
+      const ghCommitterLogin = typeof c?.committer?.login === 'string' ? c.committer.login : null
+      if (
+        ghCommitterLogin &&
+        normalizeBotLogin(ghCommitterLogin) !== expectedActor &&
+        ghCommitterLogin.toLowerCase() !== 'web-flow'
+      ) {
+        lastFailureReason = 'automated_pull_commit_actor_mismatch'
+        commitsOk = false
+        break
+      }
+      const committerDate = String(c?.commit?.committer?.date ?? '')
+      const committerMs = Date.parse(committerDate)
+      if (!Number.isSafeInteger(committerMs)) {
+        lastFailureReason = 'automated_pull_commit_timestamp_missing'
+        commitsOk = false
+        break
+      }
+      if (committerMs < verifiedRun.runStartMs - 120_000 || committerMs > verifiedRun.runEndMs + 120_000) {
+        lastFailureReason = 'automated_pull_commit_outside_workflow_window'
+        commitsOk = false
+        break
+      }
+    }
+    if (!commitsOk) continue
+
+    return {
+      matchedRule: rule.name,
+      verified: {
+        repo,
+        number: pr.number,
+        head: headLc,
+        base: baseLc,
+        target: pr.target,
+        source: pr.source,
+        ruleName: rule.name,
+        workflowPath: rule.workflowPath,
+        workflowRunId: verifiedRun.id,
+        actorLogin: pushProof.actorLogin,
+        pushSource: pushProof.pushSource,
+        activityType: pushProof.activityType,
+        pushedAt: pushProof.pushedAt,
+        commitCount: commits.length,
+      },
+    }
+  }
+
+  return {
+    matchedRule: scopedRules[0].name,
+    verified: null,
+    reason: lastFailureReason,
+  }
+}
+
+export async function resolveAutomatedPullProvenanceMap(
+  db: DatabaseSync | null,
+  get: (path: string) => Promise<any>,
+  root: string,
+  repository: string,
+  pulls: readonly PullSummary[],
+  policy: Pick<RepoPolicy, 'branch' | 'excludePullLabels' | 'trustedAutomatedPullRules'>,
+  slots: readonly EnrolledSlotDescriptor[],
+  query?: AutomatedPullGraphQlQuery,
+): Promise<Map<number, AutomatedPullProvenance>> {
+  const out = new Map<number, AutomatedPullProvenance>()
+  if (!policy.trustedAutomatedPullRules?.length || !pulls.length) return out
+  for (const pr of pulls) {
+    // Never let an automated workflow rule mask local worker/slot contamination.
+    const localProv = collectPullImplementerProvenance(db, repository, pr, slots)
+    if (localProv.hasWorkerRecord) continue
+    const res = await verifyAutomatedPullProvenance(get, root, repository, pr, policy, { query })
+    if (res.verified) out.set(pr.number, res.verified)
+  }
+  return out
 }
 
 // Gather ALL implementer/editor identities for a PR & its linked issues from SQLite
@@ -205,8 +715,10 @@ export type PullImplementerProvenance = {
 export function collectPullImplementerProvenance(
   db: DatabaseSync | null,
   repository: string,
-  pr: Pick<PullSummary, 'number' | 'head' | 'author' | 'issues'>,
+  pr: Pick<PullSummary, 'number' | 'head' | 'author' | 'issues'> &
+    Partial<Pick<PullSummary, 'base' | 'target'>>,
   slots: readonly EnrolledSlotDescriptor[],
+  automatedProvenance?: AutomatedPullProvenance | null,
 ): PullImplementerProvenance {
   const repo = repository.toLowerCase()
   const identities = new Set<string>()
@@ -345,12 +857,36 @@ export function collectPullImplementerProvenance(
     }
   }
 
+  const workerVerified = hasWorkerRecord && (hosts.size > 0 || devices.size > 0)
+  // Local worker records ALWAYS take precedence; an opted-in automated workflow provenance can only
+  // verify PRs with zero local worker/slot contamination and exact repo/number/head/base/target match.
+  const automatedMatches = Boolean(
+    !hasWorkerRecord &&
+      automatedProvenance &&
+      automatedProvenance.repo.toLowerCase() === repo &&
+      automatedProvenance.number === pr.number &&
+      automatedProvenance.head.toLowerCase() === pr.head.toLowerCase() &&
+      (!pr.base || automatedProvenance.base.toLowerCase() === pr.base.toLowerCase()) &&
+      (!pr.target || automatedProvenance.target === pr.target),
+  )
+  if (automatedMatches && automatedProvenance) {
+    addIdentity(automatedProvenance.actorLogin, false)
+    const normActor = normalizeBotLogin(automatedProvenance.actorLogin)
+    if (normActor) addIdentity(normActor, false)
+  }
+
   return {
     identities: [...identities].sort(),
     stems,
     hosts,
     devices,
-    provenanceVerified: hasWorkerRecord && (hosts.size > 0 || devices.size > 0),
+    hasWorkerRecord,
+    provenanceVerified: workerVerified || automatedMatches,
+    ...(workerVerified
+      ? { provenanceSource: 'worker' as const }
+      : automatedMatches && automatedProvenance
+        ? { provenanceSource: 'automated_workflow' as const, automatedProvenance }
+        : {}),
   }
 }
 
@@ -449,6 +985,9 @@ export type RecordPullVerdictResult = {
   githubLabelsModified: false
   verifiedFilesCount: number
   checksObservedCount: number
+  provenanceSource?: 'worker' | 'automated_workflow'
+  automatedRule?: string
+  automatedWorkflowRunId?: number
 }
 
 // Validate and durably record an independent reviewer or designated repair-auditor verdict
@@ -470,6 +1009,8 @@ export function recordPullVerdict(input: {
   main: { branch: string; sha: string; state: string }
   pr: PullSummary
   args: PullVerdictInput
+  automatedProvenance?: AutomatedPullProvenance | null
+  automatedProvenanceReason?: string
   now?: number
   wakeFile?: string
 }): RecordPullVerdictResult {
@@ -525,6 +1066,11 @@ export function recordPullVerdict(input: {
       githubLabelsModified: false,
       verifiedFilesCount: prior.verifiedFiles.length,
       checksObservedCount: prior.checksObserved.length,
+      ...(prior.provenanceSource ? { provenanceSource: prior.provenanceSource } : {}),
+      ...(prior.automatedRule ? { automatedRule: prior.automatedRule } : {}),
+      ...(prior.automatedWorkflowRunId !== undefined
+        ? { automatedWorkflowRunId: prior.automatedWorkflowRunId }
+        : {}),
     }
   }
 
@@ -557,10 +1103,14 @@ export function recordPullVerdict(input: {
   }
 
   // Enforce author / implementer / editor / host / device independence.
-  const provenance = collectPullImplementerProvenance(db, repo, pr, allSlots)
+  const provenance = collectPullImplementerProvenance(db, repo, pr, allSlots, input.automatedProvenance)
   const ind = isSlotIndependentOfPull(authenticatedSlot, provenance)
   if (!ind.independent) {
-    throw Error(`Independent review/audit violated (${ind.reason}); self-approval and same-host/device approval are blocked.`)
+    const detail =
+      ind.reason === 'pull_implementer_provenance_unknown' && input.automatedProvenanceReason
+        ? `${ind.reason}: ${input.automatedProvenanceReason}`
+        : ind.reason
+    throw Error(`Independent review/audit violated (${detail}); self-approval and same-host/device approval are blocked.`)
   }
 
   // Verify every listed file actually belongs to this live PR's diff (blocks fabricated/reused evidence).
@@ -735,6 +1285,13 @@ export function recordPullVerdict(input: {
         ...(parsed.rootCauseVerified !== undefined ? { rootCauseVerified: parsed.rootCauseVerified } : {}),
         ...(parsed.scopeBounded !== undefined ? { scopeBounded: parsed.scopeBounded } : {}),
         ...(parsed.fullCiVerified !== undefined ? { fullCiVerified: parsed.fullCiVerified } : {}),
+        ...(provenance.provenanceSource ? { provenanceSource: provenance.provenanceSource } : {}),
+        ...(provenance.automatedProvenance
+          ? {
+              automatedRule: provenance.automatedProvenance.ruleName,
+              automatedWorkflowRunId: provenance.automatedProvenance.workflowRunId,
+            }
+          : {}),
       }
       const inserted = db
         .prepare(
@@ -786,6 +1343,11 @@ export function recordPullVerdict(input: {
       githubLabelsModified: false,
       verifiedFilesCount: idempotentPrior.verifiedFiles.length,
       checksObservedCount: idempotentPrior.checksObserved.length,
+      ...(idempotentPrior.provenanceSource ? { provenanceSource: idempotentPrior.provenanceSource } : {}),
+      ...(idempotentPrior.automatedRule ? { automatedRule: idempotentPrior.automatedRule } : {}),
+      ...(idempotentPrior.automatedWorkflowRunId !== undefined
+        ? { automatedWorkflowRunId: idempotentPrior.automatedWorkflowRunId }
+        : {}),
     }
   }
   const saved = record!
@@ -830,6 +1392,11 @@ export function recordPullVerdict(input: {
     githubLabelsModified: false,
     verifiedFilesCount: saved.verifiedFiles.length,
     checksObservedCount: saved.checksObserved.length,
+    ...(saved.provenanceSource ? { provenanceSource: saved.provenanceSource } : {}),
+    ...(saved.automatedRule ? { automatedRule: saved.automatedRule } : {}),
+    ...(saved.automatedWorkflowRunId !== undefined
+      ? { automatedWorkflowRunId: saved.automatedWorkflowRunId }
+      : {}),
   }
 }
 
@@ -907,6 +1474,7 @@ export function evaluateBakeryPullAuthority(
     | 'consumerVerificationRules'
   >,
   slots: readonly EnrolledSlotDescriptor[],
+  automatedProvenanceByPr?: ReadonlyMap<number, AutomatedPullProvenance>,
 ): { approvals: Approval[]; repairAudits: RepairAudit[] } {
   if (!db || policy.trainApprovalMode !== 'independent_subagent') {
     return { approvals: [], repairAudits: [] }
@@ -920,15 +1488,22 @@ export function evaluateBakeryPullAuthority(
     if (!pr.head || !pr.base || !pr.target || pr.draft || isExcludedPull(pr.labels, policy)) continue
     const rows = listPullVerdicts(db, repo, { number: pr.number })
     if (!rows.length) continue
-    const provenance = collectPullImplementerProvenance(db, repo, pr, slots)
+    const provenance = collectPullImplementerProvenance(
+      db,
+      repo,
+      pr,
+      slots,
+      automatedProvenanceByPr?.get(pr.number),
+    )
     const headPushedMs = pr.headPushedAt ? Date.parse(pr.headPushedAt) : NaN
     const headCommittedMs = pr.headAt ? Date.parse(pr.headAt) : NaN
     const isRepairPr = isRepairPrLabels(pr.labels)
 
     for (const row of rows) {
       // Exact head + target binding (any change invalidates immediately).
-      // Base requires exact match for repair_audit; ordinary `approve` (and matching `reject`) may carry
-      // across an unbroken chain of Bakery-landed disjoint official trains with zero file overlap.
+      // Base requires exact match for repair_audit and automated workflow PRs; ordinary worker-implemented
+      // `approve` (and matching `reject`) may carry across an unbroken chain of Bakery-landed disjoint
+      // official trains with zero file overlap.
       if (row.head.toLowerCase() !== pr.head.toLowerCase() || row.target !== pr.target) {
         continue
       }
@@ -937,6 +1512,7 @@ export function evaluateBakeryPullAuthority(
         !exactBase &&
         row.kind === 'approve' &&
         !isRepairPr &&
+        provenance.provenanceSource !== 'automated_workflow' &&
         isDisjointLandedTrainChain(db, repo, row.base, pr.base, pr.files)
       // Always preserve authentic `reject` (`withdraw`) events on the exact (head, target) even after base moves.
       if (!exactBase && !carriedAcrossDisjointTrain && row.verdict !== 'reject') {
@@ -1062,6 +1638,7 @@ export async function readEffectiveTrainAuthority(
   pulls: readonly PullSummary[],
   policy: Pick<
     RepoPolicy,
+    | 'branch'
     | 'trainApprovalMode'
     | 'trainAuthorizedActors'
     | 'repairAuditors'
@@ -1069,14 +1646,40 @@ export async function readEffectiveTrainAuthority(
     | 'repairAuditorSlots'
     | 'excludePullLabels'
     | 'consumerVerificationRules'
+    | 'trustedAutomatedPullRules'
   >,
   slots: readonly EnrolledSlotDescriptor[],
+  options?: { query?: AutomatedPullGraphQlQuery },
 ): Promise<TrainAuthorityResult> {
   const githubAuth = await readTrainAuthority(get, root, pulls, policy)
   if (policy.trainApprovalMode !== 'independent_subagent' || !db) {
     return githubAuth
   }
-  const bakeryAuth = evaluateBakeryPullAuthority(db, repository, pulls, policy, slots)
+  // Only verify automated workflow provenance for PRs that actually have recorded Bakery verdicts
+  // and match an opted-in per-repo rule without local worker contamination.
+  const pullsWithVerdicts = policy.trustedAutomatedPullRules?.length
+    ? pulls.filter((pr) => listPullVerdicts(db, repository.toLowerCase(), { number: pr.number }).length > 0)
+    : []
+  const automatedProvenanceByPr = pullsWithVerdicts.length
+    ? await resolveAutomatedPullProvenanceMap(
+        db,
+        get,
+        root,
+        repository,
+        pullsWithVerdicts,
+        policy,
+        slots,
+        options?.query,
+      )
+    : undefined
+  const bakeryAuth = evaluateBakeryPullAuthority(
+    db,
+    repository,
+    pulls,
+    policy,
+    slots,
+    automatedProvenanceByPr,
+  )
   return {
     approvals: [...githubAuth.approvals, ...bakeryAuth.approvals],
     repairAudits: [...githubAuth.repairAudits, ...bakeryAuth.repairAudits],

@@ -186,6 +186,25 @@ export const toolCacheRuleSchema = z.object({
 })
 export type ToolCacheRule = z.infer<typeof toolCacheRuleSchema>
 
+export const trustedAutomatedPullRuleSchema = z.object({
+  name: z.string().regex(/^[a-z][a-z0-9_-]{0,47}$/),
+  workflowPath: z
+    .string()
+    .trim()
+    .min(1)
+    .max(256)
+    .refine(isSafeRelativeManifestPath, 'workflowPath must be a safe repository-relative workflow file path'),
+  targetBranch: z
+    .string()
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9/_-]*$/)
+    .optional(),
+  headRefPattern: regexPatternSchema(256),
+  actorLogin: z.string().trim().min(1).max(100),
+  allowedPathPatterns: z.array(regexPatternSchema(256)).min(1).max(32),
+  allowRepair: z.literal(false).optional(),
+})
+export type TrustedAutomatedPullRule = z.infer<typeof trustedAutomatedPullRuleSchema>
+
 export const repoPolicyFields = {
   branch: z
     .string()
@@ -209,6 +228,7 @@ export const repoPolicyFields = {
   trainApprovalMode: z.enum(['github_labels', 'independent_subagent']).optional(),
   trainReviewerSlots: z.array(z.string().trim().min(1).max(100)).max(64).optional(),
   repairAuditorSlots: z.array(z.string().trim().min(1).max(100)).max(64).optional(),
+  trustedAutomatedPullRules: z.array(trustedAutomatedPullRuleSchema).max(16).optional(),
   trainWriterAuth: z.enum(['installation', 'local_gh']).optional(),
   trainWriterAccount: z.string().trim().min(1).max(100).optional(),
   trainBranchPattern: regexPatternSchema(128).optional(),
@@ -557,18 +577,31 @@ export function trainSignal(
 ) {
   const deduped = dedupeSupersededCheckRuns(contexts, policy.checkName)
   const ok = (c: Context) => ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(c.conclusion ?? c.state)
+  const expectedApp = policy.appSlug ?? 'github-actions'
   const gateContexts = deduped.filter((c) => c.name === policy.checkName)
   const verifiedGates = gateContexts
     .map((ctx) => ({ ctx, kind: policyGateKind(ctx, policy) }))
     .filter((g): g is { ctx: Context; kind: 'fast' | 'full' } => g.kind !== null)
+  const passedGates = gateContexts.filter(
+    (ctx) => ctx.conclusion === 'SUCCESS' && ctx.checkSuite?.app?.slug === expectedApp,
+  )
   const trainPrefix = policy.trainBranchPrefix ?? 'train/'
-  // Every policy gate check run on this head must be a verified policy gate from the configured app.
-  // Any unannotated, pending, cancelled, or foreign gate check fails closed.
+  // Every policy gate check run on this head must be either:
+  // - a verified deferred policy gate failure from the configured app (`deferred`), or
+  // - a verified passing policy gate (`SUCCESS`) from the configured app (`passedGate`), e.g. when the
+  //   workflow completed its gate check directly without deferring.
+  // Any unannotated failure, pending, cancelled, skipped/neutral gate, missing gate, or foreign app fails closed.
   const deferred =
     complete &&
     !source?.startsWith(trainPrefix) &&
     gateContexts.length >= 1 &&
     verifiedGates.length === gateContexts.length
+  const passedGate =
+    !deferred &&
+    complete &&
+    !source?.startsWith(trainPrefix) &&
+    gateContexts.length >= 1 &&
+    passedGates.length === gateContexts.length
   const verifiedSet = new Set(deferred ? verifiedGates.map((g) => g.ctx) : [])
   const failedTrain = policy.trainStatusContext
     ? deduped.find((c) => c.context === policy.trainStatusContext && !ok(c))
@@ -582,14 +615,18 @@ export function trainSignal(
       ? 'failed'
       : pending
         ? 'running'
-        : deferred && rest.some((c) => c.conclusion === 'SUCCESS')
+        : (deferred || passedGate) && rest.some((c) => c.conclusion === 'SUCCESS')
           ? 'passed'
           : 'unknown'
   const scope: 'full' | 'fast' | 'unknown' =
     fast === 'passed'
-      ? verifiedGates.some((g) => g.kind === 'full')
-        ? 'full'
-        : 'fast'
+      ? deferred
+        ? verifiedGates.some((g) => g.kind === 'full')
+          ? 'full'
+          : 'fast'
+        : policy.fullPattern
+          ? 'fast'
+          : 'full'
       : 'unknown'
   const policyGateRuns: PolicyGateRun[] = deferred
     ? verifiedGates.map((g) => ({

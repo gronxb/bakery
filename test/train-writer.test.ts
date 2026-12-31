@@ -10982,3 +10982,544 @@ test('speculative child train promotion waits bounded grace window on transient 
     'downstream_rider_invalidated:#1610:mergeable_unknown_timeout',
   )
 })
+
+test('trustedAutomatedPullRules verifies unforgeable GitHub platform provenance for automated release PRs and rejects every spoofing/tampering attack', async (t) => {
+  const {
+    collectPullImplementerProvenance,
+    evaluateBakeryPullAuthority,
+    isDisjointLandedTrainChain,
+    readEffectiveTrainAuthority,
+    recordPullVerdict,
+    verifyAutomatedPullProvenance,
+  } = await import('../pullAuthority.ts')
+  const { repoPolicySchema } = await import('../repoPolicy.ts')
+
+  const repo = 'acme/widget'
+  const root = `repos/${repo}`
+  const headSha = 'd710ab4a9b506825148ee4f34d2a2331b1b69ba8'
+  const baseSha = '2eb08e888c092bf171a5f8dda2205b5c3aa0b6c3'
+  const nextBaseSha = '3eb08e888c092bf171a5f8dda2205b5c3aa0b6c4'
+  const prevSha = '4729634670000000000000000000000000000000'
+
+  const policy = repoPolicySchema.parse({
+    branch: 'main',
+    trainPolicy: true,
+    trainApprovalMode: 'independent_subagent',
+    trainReviewerSlots: ['win-sgkang-1', 'air-macbook-2', 'macmini-1'],
+    trustedAutomatedPullRules: [
+      {
+        name: 'changeset-release',
+        workflowPath: '.github/workflows/release.yml',
+        targetBranch: 'main',
+        headRefPattern: '^changeset-release/main$',
+        actorLogin: 'github-actions',
+        allowedPathPatterns: [
+          '^package\\.json$',
+          '^packages/[^/]+/package\\.json$',
+          '^packages/[^/]+/CHANGELOG\\.md$',
+          '^\\.changeset/[^/]+\\.md$',
+          '^pnpm-lock\\.yaml$',
+        ],
+      },
+    ],
+  })
+
+  const releaseFiles = [
+    'packages/core/package.json',
+    'packages/core/CHANGELOG.md',
+    '.changeset/release-notes.md',
+  ]
+  const basePr = {
+    number: 1649,
+    title: 'chore: version packages',
+    url: `https://github.com/${repo}/pull/1649`,
+    author: 'github-actions',
+    draft: false,
+    head: headSha,
+    base: baseSha,
+    prBaseSha: baseSha,
+    target: 'main',
+    source: 'changeset-release/main',
+    labels: [] as string[],
+    issues: [] as number[],
+    files: releaseFiles,
+    changedFiles: releaseFiles.length,
+    ci: 'SUCCESS',
+    failedChecks: [] as string[],
+    review: 'UNKNOWN',
+    mergeable: 'MERGEABLE',
+    headAt: '2026-12-31T19:42:35Z',
+    headPushedAt: '2026-12-31T19:42:39Z',
+    train: {
+      fast: 'passed' as const,
+      deferred: false,
+      scope: 'fast' as const,
+      policyGateCount: 0,
+      policyGateRuns: [],
+      previousFailure: null,
+    },
+  }
+
+  const slots = [
+    { slot: 'win-sgkang-1@u1', roles: ['review', 'windows'], device: 'win-box', revoked: false },
+    { slot: 'air-macbook-2@u2', roles: ['review', 'macos'], device: 'air-box', revoked: false },
+    { slot: 'macmini-1@u3', roles: ['build', 'review'], device: 'mini-box', revoked: false },
+  ]
+
+  const makeMockGitHub = (overrides?: {
+    activity?: any[] | Error
+    timelineNodes?: any[]
+    runs?: any[]
+    jobs?: any[]
+    commits?: any[]
+  }) => {
+    const calls: string[] = []
+    const get = async (path: string): Promise<any> => {
+      calls.push(path)
+      if (path.startsWith(`${root}/activity?`)) {
+        if (overrides?.activity instanceof Error) throw overrides.activity
+        if (overrides?.activity !== undefined) return overrides.activity
+        return [
+          {
+            id: 901,
+            ref: 'refs/heads/changeset-release/main',
+            activity_type: 'force_push',
+            before: prevSha,
+            after: headSha,
+            timestamp: '2026-12-31T19:42:39Z',
+            actor: { login: 'github-actions[bot]', type: 'Bot' },
+          },
+        ]
+      }
+      if (path.startsWith(`${root}/actions/runs?`)) {
+        return {
+          workflow_runs:
+            overrides?.runs ?? [
+              {
+                id: 53027057280,
+                path: '.github/workflows/release.yml',
+                event: 'push',
+                head_branch: 'main',
+                head_sha: baseSha,
+                status: 'completed',
+                conclusion: 'success',
+                run_started_at: '2026-12-31T19:41:50Z',
+                updated_at: '2026-12-31T19:42:45Z',
+              },
+            ],
+        }
+      }
+      if (path.includes('/actions/runs/') && path.includes('/jobs')) {
+        const jobs =
+          overrides?.jobs ?? [
+            {
+              id: 7771,
+              name: 'Version Packages pull request',
+              status: 'completed',
+              conclusion: 'success',
+              started_at: '2026-12-31T19:42:20Z',
+              completed_at: '2026-12-31T19:42:42Z',
+            },
+          ]
+        return { total_count: jobs.length, jobs }
+      }
+      if (path.startsWith(`${root}/pulls/1649/commits`)) {
+        return (
+          overrides?.commits ?? [
+            {
+              sha: headSha,
+              parents: [{ sha: baseSha }],
+              author: null,
+              committer: null,
+              commit: {
+                committer: { date: '2026-12-31T19:42:35Z' },
+              },
+            },
+          ]
+        )
+      }
+      if (path.startsWith(`${root}/issues/1649/events`)) return []
+      if (path.startsWith(`${root}/pulls/1649/reviews`)) return []
+      throw Error(`unexpected REST path: ${path}`)
+    }
+    const query = async (fields: string) => {
+      calls.push('graphql:' + fields.slice(0, 40))
+      return {
+        pullRequest: {
+          timelineItems: {
+            nodes:
+              overrides?.timelineNodes ?? [
+                {
+                  createdAt: '2026-12-31T19:42:39Z',
+                  actor: { __typename: 'Bot', login: 'github-actions' },
+                  afterCommit: { oid: headSha },
+                },
+              ],
+          },
+        },
+      }
+    }
+    return { get, query, calls }
+  }
+
+  // 1. Happy path A: REST /activity Bot force_push + completed release.yml push run + linear unsigned bot commit.
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const ghOk = makeMockGitHub()
+  const provOk = await verifyAutomatedPullProvenance(ghOk.get, root, repo, basePr, policy, { query: ghOk.query })
+  assert.equal(provOk.matchedRule, 'changeset-release')
+  assert.ok(provOk.verified)
+  assert.equal(provOk.verified.pushSource, 'repo_activity')
+  assert.equal(provOk.verified.workflowRunId, 53027057280)
+  assert.equal(provOk.verified.commitCount, 1)
+
+  const verdictRes = recordPullVerdict({
+    db,
+    repo,
+    authenticatedSlot: slots[0],
+    allSlots: slots,
+    policy,
+    main: { branch: 'main', sha: baseSha, state: 'passed' },
+    pr: basePr,
+    automatedProvenance: provOk.verified,
+    now: Date.parse('2026-12-31T19:45:00Z'),
+    args: {
+      requestId: '11111111-1111-4111-8111-111111111649',
+      number: 1649,
+      kind: 'approve',
+      verdict: 'pass',
+      head: headSha,
+      base: baseSha,
+      target: 'main',
+      summary: 'Verified 70 release version bumps, changelog entries, and 22/22 green CI checks on exact head.',
+      verifiedFiles: releaseFiles,
+      checksObserved: ['CI gate', 'release-compatibility'],
+      stopped: true,
+    },
+  })
+  assert.equal(verdictRes.recorded, true)
+  assert.equal(verdictRes.provenanceSource, 'automated_workflow')
+  assert.equal(verdictRes.automatedRule, 'changeset-release')
+  assert.equal(verdictRes.automatedWorkflowRunId, 53027057280)
+
+  // readEffectiveTrainAuthority verifies live automated provenance and produces an authorized approval.
+  const effAuth = await readEffectiveTrainAuthority(db, ghOk.get, root, repo, [basePr], policy, slots, {
+    query: ghOk.query,
+  })
+  assert.equal(effAuth.approvals.length, 1)
+  assert.equal(effAuth.approvals[0].authorized, true)
+  assert.equal(effAuth.approvals[0].actor, 'win-sgkang-1@u1')
+
+  // 2. Happy path B: GraphQL HeadRefForcePushedEvent fallback when /activity is unavailable or lagging behind force-push.
+  const ghTimeline = makeMockGitHub({ activity: Error('403 forbidden') })
+  const provTimeline = await verifyAutomatedPullProvenance(ghTimeline.get, root, repo, basePr, policy, {
+    query: ghTimeline.query,
+  })
+  assert.ok(provTimeline.verified)
+  assert.equal(provTimeline.verified.pushSource, 'timeline_force_push')
+
+  const ghLagging = makeMockGitHub({
+    activity: [
+      {
+        id: 900,
+        ref: 'refs/heads/changeset-release/main',
+        activity_type: 'force_push',
+        before: baseSha,
+        after: prevSha,
+        timestamp: '2026-12-31T19:00:00Z',
+        actor: { login: 'github-actions[bot]', type: 'Bot' },
+      },
+    ],
+  })
+  const provLagging = await verifyAutomatedPullProvenance(ghLagging.get, root, repo, basePr, policy, {
+    query: ghLagging.query,
+  })
+  assert.ok(provLagging.verified)
+  assert.equal(provLagging.verified.pushSource, 'timeline_force_push')
+
+  // Unparseable /activity timestamp with mismatched head MUST fail closed (never fall open to GraphQL timeline!).
+  const ghBadActTs = makeMockGitHub({
+    activity: [
+      {
+        id: 900,
+        ref: 'refs/heads/changeset-release/main',
+        activity_type: 'force_push',
+        before: baseSha,
+        after: prevSha,
+        timestamp: 'not-a-timestamp',
+        actor: { login: 'gronxb', type: 'User' },
+      },
+    ],
+  })
+  const provBadActTs = await verifyAutomatedPullProvenance(ghBadActTs.get, root, repo, basePr, policy, {
+    query: ghBadActTs.query,
+  })
+  assert.equal(provBadActTs.verified, null)
+  assert.equal(provBadActTs.reason, 'automated_pull_activity_head_mismatch')
+
+  // 3. Attack 1: Human pushes spoofed unsigned commit onto changeset-release/main -> REJECTED!
+  const ghHumanPush = makeMockGitHub({
+    activity: [
+      {
+        id: 902,
+        ref: 'refs/heads/changeset-release/main',
+        activity_type: 'force_push',
+        before: prevSha,
+        after: headSha,
+        timestamp: '2026-12-31T19:42:39Z',
+        actor: { login: 'gronxb', type: 'User' },
+      },
+    ],
+  })
+  const provHuman = await verifyAutomatedPullProvenance(ghHumanPush.get, root, repo, basePr, policy, {
+    query: ghHumanPush.query,
+  })
+  assert.equal(provHuman.verified, null)
+  assert.equal(provHuman.reason, 'automated_pull_pusher_not_trusted_bot')
+  assert.throws(
+    () =>
+      recordPullVerdict({
+        db,
+        repo,
+        authenticatedSlot: slots[1],
+        allSlots: slots,
+        policy,
+        main: { branch: 'main', sha: baseSha, state: 'passed' },
+        pr: basePr,
+        automatedProvenance: provHuman.verified,
+        automatedProvenanceReason: provHuman.reason,
+        now: Date.parse('2026-12-31T19:46:00Z'),
+        args: {
+          requestId: '22222222-2222-4222-8222-222222222649',
+          number: 1649,
+          kind: 'approve',
+          verdict: 'pass',
+          head: headSha,
+          base: baseSha,
+          target: 'main',
+          summary: 'Attempted approval on spoofed human push onto release branch must be rejected.',
+          verifiedFiles: releaseFiles,
+          checksObserved: ['CI gate'],
+          stopped: true,
+        },
+      }),
+    /pull_implementer_provenance_unknown: automated_pull_pusher_not_trusted_bot/,
+  )
+
+  // 4. Attack 2: Out-of-scope file change rejected with ZERO GitHub API calls!
+  const ghScope = makeMockGitHub()
+  const badScopePr = {
+    ...basePr,
+    files: [...releaseFiles, 'packages/core/src/backdoor.ts'],
+    changedFiles: releaseFiles.length + 1,
+  }
+  const provBadScope = await verifyAutomatedPullProvenance(ghScope.get, root, repo, badScopePr, policy, {
+    query: ghScope.query,
+  })
+  assert.equal(provBadScope.verified, null)
+  assert.equal(provBadScope.reason, 'automated_pull_files_out_of_scope')
+  assert.equal(ghScope.calls.length, 0, 'out-of-scope rejection must not make GitHub API calls')
+
+  // 5. Attack 3: Failed / 0-job / wrong-head_sha / outside-window workflow runs -> all REJECTED!
+  for (const badRunCase of [
+    { label: '0 jobs', overrides: { jobs: [] } },
+    {
+      label: 'wrong head_sha',
+      overrides: {
+        runs: [
+          {
+            id: 53027057281,
+            path: '.github/workflows/release.yml',
+            event: 'push',
+            head_branch: 'main',
+            head_sha: prevSha,
+            status: 'completed',
+            conclusion: 'success',
+            run_started_at: '2026-12-31T19:41:50Z',
+            updated_at: '2026-12-31T19:42:45Z',
+          },
+        ],
+      },
+    },
+    {
+      label: 'timestamp outside window',
+      overrides: {
+        runs: [
+          {
+            id: 53027057282,
+            path: '.github/workflows/release.yml',
+            event: 'push',
+            head_branch: 'main',
+            head_sha: baseSha,
+            status: 'completed',
+            conclusion: 'success',
+            run_started_at: '2026-12-31T18:00:00Z',
+            updated_at: '2026-12-31T18:05:00Z',
+          },
+        ],
+      },
+    },
+  ]) {
+    const ghBadRun = makeMockGitHub(badRunCase.overrides)
+    const res = await verifyAutomatedPullProvenance(ghBadRun.get, root, repo, basePr, policy, { query: ghBadRun.query })
+    assert.equal(res.verified, null, badRunCase.label)
+    assert.equal(res.reason, 'automated_pull_workflow_run_not_verified', badRunCase.label)
+  }
+
+  // 6. Attack 4: Smuggled commit (old timestamp / foreign GitHub user / merge commit / wrong parent) -> REJECTED!
+  for (const badCommitCase of [
+    {
+      reason: 'automated_pull_commit_outside_workflow_window',
+      commits: [
+        {
+          sha: headSha,
+          parents: [{ sha: baseSha }],
+          author: null,
+          committer: null,
+          commit: { committer: { date: '2026-12-31T17:00:00Z' } },
+        },
+      ],
+    },
+    {
+      reason: 'automated_pull_commit_actor_mismatch',
+      commits: [
+        {
+          sha: headSha,
+          parents: [{ sha: baseSha }],
+          author: { login: 'gronxb' },
+          committer: null,
+          commit: { committer: { date: '2026-12-31T19:42:35Z' } },
+        },
+      ],
+    },
+    {
+      reason: 'automated_pull_non_linear_commit',
+      commits: [
+        {
+          sha: headSha,
+          parents: [{ sha: baseSha }, { sha: prevSha }],
+          author: null,
+          committer: null,
+          commit: { committer: { date: '2026-12-31T19:42:35Z' } },
+        },
+      ],
+    },
+    {
+      reason: 'automated_pull_commit_parent_mismatch',
+      commits: [
+        {
+          sha: headSha,
+          parents: [{ sha: prevSha }],
+          author: null,
+          committer: null,
+          commit: { committer: { date: '2026-12-31T19:42:35Z' } },
+        },
+      ],
+    },
+  ]) {
+    const ghBadCommit = makeMockGitHub({ commits: badCommitCase.commits })
+    const res = await verifyAutomatedPullProvenance(ghBadCommit.get, root, repo, basePr, policy, {
+      query: ghBadCommit.query,
+    })
+    assert.equal(res.verified, null)
+    assert.equal(res.reason, badCommitCase.reason)
+  }
+
+  // 7. Attack 5: Local worker contamination MUST take precedence over automatedProvenance!
+  db.exec('CREATE TABLE IF NOT EXISTS inspections (repo TEXT, number INTEGER, payload TEXT)')
+  db.prepare('INSERT INTO inspections(repo, number, payload) VALUES(?, ?, ?)').run(
+    repo,
+    1649,
+    JSON.stringify({ mode: 'edit', owner: 'macmini-1@u3', newHead: headSha }),
+  )
+  const contaminatedProv = collectPullImplementerProvenance(db, repo, basePr, slots, provOk.verified)
+  assert.equal(contaminatedProv.hasWorkerRecord, true)
+  assert.equal(contaminatedProv.provenanceSource, 'worker')
+  assert.ok(contaminatedProv.hosts.has('macmini'), 'local editor host must remain blocked')
+
+  // 8. Attack 6: Repair PR, draft PR, cross-repo fork, truncated files, and unconfigured policy all fail closed!
+  for (const [label, mutatedPr, expectedReason] of [
+    ['repair label', { ...basePr, labels: ['bakery:repair'] }, 'automated_pull_repair_not_allowed'],
+    ['draft', { ...basePr, draft: true }, 'automated_pull_draft'],
+    ['cross-repo fork', { ...basePr, source: null }, 'automated_pull_cross_repository'],
+    ['truncated files', { ...basePr, changedFiles: 70 }, 'automated_pull_files_truncated'],
+    ['missing changedFiles', { ...basePr, changedFiles: undefined }, 'automated_pull_files_truncated'],
+  ] as [string, Omit<typeof basePr, 'source' | 'changedFiles'> & { source: string | null; changedFiles?: number }, string][]) {
+    const ghMut = makeMockGitHub()
+    const res = await verifyAutomatedPullProvenance(ghMut.get, root, repo, mutatedPr, policy, { query: ghMut.query })
+    assert.equal(res.verified, null, label)
+    assert.equal(res.reason, expectedReason, label)
+    assert.equal(ghMut.calls.length, 0, `${label} must fail closed before API calls`)
+  }
+  const ghNoOptIn = makeMockGitHub()
+  const noOptInRes = await verifyAutomatedPullProvenance(
+    ghNoOptIn.get,
+    root,
+    repo,
+    basePr,
+    { branch: 'main' },
+    { query: ghNoOptIn.query },
+  )
+  assert.equal(noOptInRes.verified, null)
+  assert.equal(noOptInRes.reason, 'no_trusted_automated_pull_rules')
+  assert.equal(ghNoOptIn.calls.length, 0)
+
+  // 9. Attack 7: Base drift invalidation — automated PR approval NEVER carries across a moved base!
+  const dbClean = new DatabaseSync(':memory:')
+  t.after(() => dbClean.close())
+  recordPullVerdict({
+    db: dbClean,
+    repo,
+    authenticatedSlot: slots[0],
+    allSlots: slots,
+    policy,
+    main: { branch: 'main', sha: baseSha, state: 'passed' },
+    pr: basePr,
+    automatedProvenance: provOk.verified,
+    now: Date.parse('2026-12-31T19:45:00Z'),
+    args: {
+      requestId: '33333333-3333-4333-8333-333333333649',
+      number: 1649,
+      kind: 'approve',
+      verdict: 'pass',
+      head: headSha,
+      base: baseSha,
+      target: 'main',
+      summary: 'Verified exact release PR diff and checks on baseSha before base drift test.',
+      verifiedFiles: releaseFiles,
+      checksObserved: ['CI gate'],
+      stopped: true,
+    },
+  })
+  // Seed a disjoint landed train from baseSha -> nextBaseSha with touchedFiles so isDisjointLandedTrainChain is genuinely true.
+  dbClean.exec('CREATE TABLE IF NOT EXISTS train_runs (id INTEGER PRIMARY KEY, repo TEXT, state TEXT, payload TEXT, updated_at INTEGER)')
+  dbClean.prepare('INSERT INTO train_runs(id, repo, state, payload, updated_at) VALUES(1, ?, ?, ?, ?)').run(
+    repo,
+    'landed',
+    JSON.stringify({
+      id: 1,
+      repo,
+      state: 'landed',
+      baseSha,
+      mergeSha: nextBaseSha,
+      touchedFiles: ['docs/unrelated.md'],
+      riders: [{ number: 1700, files: ['docs/unrelated.md'] }],
+    }),
+    Date.parse('2026-12-31T19:46:00Z'),
+  )
+  assert.equal(
+    isDisjointLandedTrainChain(dbClean, repo, baseSha, nextBaseSha, releaseFiles),
+    true,
+    'precondition: disjoint landed train chain must be valid so the automated_workflow guard is actually tested',
+  )
+  const movedPr = { ...basePr, base: nextBaseSha }
+  const movedAuth = evaluateBakeryPullAuthority(
+    dbClean,
+    repo,
+    [movedPr],
+    policy,
+    slots,
+    new Map([[1649, { ...provOk.verified, base: nextBaseSha }]]),
+  )
+  assert.equal(movedAuth.approvals.length, 0, 'automated workflow PR approval must never carry across a moved base')
+})
