@@ -3997,3 +3997,371 @@ test('live coordinator candidate_acceptance + verify_direct enforces fleet_slots
   })
   assert.match(out, /LIVE_RETROACTIVE_DESCENDANT_CONSUMER_VERIFY_OK/)
 })
+
+test('official landed train pending tip (normal & repair via isOfficialTrainMergedSha): unlocks 4/4 pre-verification across live/cache board, candidate_status, CLI status, and candidate_take while preserving publicationHold, author isolation, and all fail-closed negative controls', async (t) => {
+  const { execFileSync } = await import('node:child_process')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { fleetSlots } = await import('../fleet.ts')
+
+  const repo = 'org/repo'
+  const { home } = workspace(t, repo, {
+    directVerify: true,
+    repairMode: 'direct',
+    branch: 'main',
+    trainPolicy: true,
+    trainExecution: true,
+    trainAuthorizedActors: ['reviewer-a'],
+  })
+  const data = join(
+    home,
+    ...(process.platform === 'win32' ? [] : ['Library', 'Application Support']),
+    'Bakery Preview',
+  )
+  const fleetFile = join(home, 'fleet.json')
+  writeFileSync(
+    fleetFile,
+    JSON.stringify({
+      repo,
+      directory: join(home, 'unused.git'),
+      remote: 'https://github.com/org/repo.git',
+      target: 'main',
+      gates: ['review', 'linux', 'macos', 'windows'],
+    }),
+  )
+  const dbPath = join(data, 'coordination.sqlite')
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const slots = fleetSlots(db, repo)
+  const builder1 = slots.enroll({ name: 'mini-1', roles: ['build', 'review'] })
+  const lin1 = slots.enroll({ name: 'lin-1', roles: ['linux'] })
+  const air1 = slots.enroll({ name: 'air-1', roles: ['macos'] })
+  const win1 = slots.enroll({ name: 'win-1', roles: ['windows'] })
+  const air2 = slots.enroll({ name: 'air-2', roles: ['review'] })
+
+  const oldBaseSha = '1000000000000000000000000000000000000000'
+  const normalTrainTipSha = '2eb08e8800000000000000000000000000001702'
+  const repairTrainTipSha = '3eb08e8800000000000000000000000000001703'
+  const extTipSha = '9eb08e8800000000000000000000000000009999'
+  const mismatchedSha = '8eb08e8800000000000000000000000000008888'
+  const makeIssuePayload = (num: number, path: string) => ({
+    number: num,
+    title: `Issue #${num}`,
+    state: 'open',
+    updated_at: 'r1',
+    repository_url: 'https://api.github.com/repos/org/repo',
+    labels: [{ name: 'bakery:ready' }],
+    assignees: [],
+    sub_issues_summary: { total: 0 },
+    body: '```bakery\n' + JSON.stringify({ paths: [path], devices: [], dependsOn: [] }) + '\n```',
+  })
+  const baseIssues = [
+    makeIssuePayload(1664, 'src/a.ts'),
+    makeIssuePayload(1665, 'src/old.ts'),
+    makeIssuePayload(1666, 'src/r.ts'),
+    makeIssuePayload(1667, 'src/ext.ts'),
+  ]
+  const stateFile = join(home, 'repair-pr.json')
+  writeFileSync(
+    stateFile,
+    JSON.stringify({
+      mainSha: normalTrainTipSha,
+      mainConclusion: 'pending',
+      openPulls: [],
+      issues: baseIssues,
+    }),
+  )
+
+  const fixtureUrl = new URL('./fixtures/github.ts', import.meta.url).href
+  const cliMainPath = fileURLToPath(new URL('../cli/main.ts', import.meta.url))
+  const coordinatorUrl = new URL('../coordinator.ts', import.meta.url).href
+  const candidatesUrl = new URL('../candidates.ts', import.meta.url).href
+  const landingUrl = new URL('../landing.ts', import.meta.url).href
+  const queueUrl = new URL('../queue.ts', import.meta.url).href
+  const fleetUrl = new URL('../fleet.ts', import.meta.url).href
+  const trainWriterUrl = new URL('../trainWriter.ts', import.meta.url).href
+  const mobileDataUrl = new URL('../src/mobileData.ts', import.meta.url).href
+
+  const script = `
+    import assert from 'node:assert/strict'
+    import { execFileSync } from 'node:child_process'
+    import { randomUUID } from 'node:crypto'
+    import { writeFileSync } from 'node:fs'
+    import { DatabaseSync } from 'node:sqlite'
+    import { coordinate } from ${JSON.stringify(coordinatorUrl)}
+    import { candidates } from ${JSON.stringify(candidatesUrl)}
+    import { integrate } from ${JSON.stringify(landingUrl)}
+    import { reservations } from ${JSON.stringify(queueUrl)}
+    import { recordObservedBoardContext } from ${JSON.stringify(fleetUrl)}
+    import { activeTrainRun } from ${JSON.stringify(trainWriterUrl)}
+    import { row } from ${JSON.stringify(mobileDataUrl)}
+
+    const repo = ${JSON.stringify(repo)}
+    const dbPath = ${JSON.stringify(dbPath)}
+    const stateFile = ${JSON.stringify(stateFile)}
+    const baseIssues = ${JSON.stringify(baseIssues)}
+    const cliMainPath = ${JSON.stringify(cliMainPath)}
+    const oldBaseSha = ${JSON.stringify(oldBaseSha)}
+    const normalTrainTipSha = ${JSON.stringify(normalTrainTipSha)}
+    const repairTrainTipSha = ${JSON.stringify(repairTrainTipSha)}
+    const extTipSha = ${JSON.stringify(extTipSha)}
+    const mismatchedSha = ${JSON.stringify(mismatchedSha)}
+    const builder1 = ${JSON.stringify(builder1.slot)}
+    const lin1 = ${JSON.stringify(lin1.slot)}
+    const air1 = ${JSON.stringify(air1.slot)}
+    const win1 = ${JSON.stringify(win1.slot)}
+    const air2 = ${JSON.stringify(air2.slot)}
+
+    const readCliStatus = () =>
+      JSON.parse(execFileSync(process.execPath, [cliMainPath, 'status', repo], { env: process.env, encoding: 'utf8' }))
+
+    const db = new DatabaseSync(dbPath)
+    activeTrainRun(db, repo) // ensure train_runs table exists
+    const q = candidates(db, repo, { gates: ['review', 'linux', 'macos', 'windows'] })
+    const jobs = reservations(db, repo)
+    const makeTicket = (number, path) =>
+      row({
+        number,
+        title: 'Issue #' + number,
+        state: 'open',
+        status: { name: 'Todo' },
+        updated_at: 'r1',
+        repository_url: 'https://api.github.com/repos/' + repo,
+        labels: [{ name: 'bakery:ready' }],
+        assignees: [],
+        sub_issues_summary: { total: 0 },
+        body: '\`\`\`bakery\\n' + JSON.stringify({ paths: [path], devices: [], dependsOn: [] }) + '\\n\`\`\`',
+      })
+
+    // Seed direct candidate #1664 chained on normalTrainTipSha (2eb08e88).
+    const t1664 = makeTicket(1664, 'src/a.ts')
+    const c1664 = jobs.claim([t1664], 1664, builder1, randomUUID(), 'r1', t1664.scope)
+    const head1664 = '7135898a00000000000000000000000000001664'
+    const cand1664 = q.submit(c1664, head1664, normalTrainTipSha, { core: false, files: ['src/a.ts'] })
+    q.stageBatch({ candidateIds: [cand1664], parent: normalTrainTipSha, head: head1664, commits: { [cand1664]: head1664 }, core: false })
+
+    // === 1. Negative baseline (before exact landed train row exists: non-landed/mismatched train SHA) -> 3/4 held! ===
+    db.prepare('INSERT INTO train_runs(repo, state, payload, updated_at) VALUES(?,?,?,?)').run(
+      repo,
+      'aborted',
+      JSON.stringify({ id: 1, trainNumber: 1700, repo, state: 'aborted', repair: false, mergeSha: normalTrainTipSha, riders: [] }),
+      Date.now() - 20_000,
+    )
+    db.prepare('INSERT INTO train_runs(repo, state, payload, updated_at) VALUES(?,?,?,?)').run(
+      repo,
+      'landed',
+      JSON.stringify({ id: 2, trainNumber: 1701, repo, state: 'landed', repair: false, mergeSha: mismatchedSha, riders: [] }),
+      Date.now() - 10_000,
+    )
+    recordObservedBoardContext(db, repo, { branch: 'main', mainSha: normalTrainTipSha, mainState: 'pending' })
+
+    const preLin = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1664 }, lin1)
+    const preMac = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1664 }, air1)
+    const preWin = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1664 }, win1)
+    assert.equal(preLin.check?.gate, 'linux')
+    assert.equal(preMac.check?.gate, 'macos')
+    assert.equal(preWin.check?.gate, 'windows')
+    // 4th final gate (review) MUST wait when 2eb08e88 is NOT an exact landed official train mergeSha!
+    const preRevWait = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1664 }, air2)
+    assert.equal(preRevWait.next, 'wait', 'non-landed/mismatched SHA holds 4th final gate at 3/4')
+    const preLiveBoard = await coordinate('next', { repo })
+    const preB = preLiveBoard.recovery.candidates.batches.find((b) => b.head === head1664)
+    assert.equal(preB?.holdReason, 'final_gate_awaits_main_ci')
+    assert.equal(preB?.claimableGatesCount, 0)
+    const preStatus = await coordinate('candidate_status', { repo })
+    assert.ok(preStatus.metrics?.heldVerifications?.reasons?.includes('final_gate_awaits_main_ci'))
+    const preCli = readCliStatus()
+    assert.ok(preCli.metrics?.heldVerifications?.reasons?.includes('final_gate_awaits_main_ci'))
+
+    // === 2. Record exact landed normal official train #1702 (mergeSha = 2eb08e88) -> 4/4 unlocked with 100% parity! ===
+    db.prepare('INSERT INTO train_runs(repo, state, payload, updated_at) VALUES(?,?,?,?)').run(
+      repo,
+      'landed',
+      JSON.stringify({ id: 3, trainNumber: 1702, repo, state: 'landed', repair: false, mergeSha: normalTrainTipSha, riders: [] }),
+      Date.now(),
+    )
+    const postLiveBoard = await coordinate('next', { repo })
+    const postB = postLiveBoard.recovery.candidates.batches.find((b) => b.head === head1664)
+    assert.equal(postB?.holdReason, undefined, 'live board unblocks 4th gate on landed official train pending tip')
+    assert.equal(postB?.claimableGatesCount, 1, 'remaining 4th review gate is claimable')
+    assert.equal(postB?.reservedFinalGateCount, undefined)
+    assert.equal(postLiveBoard.recovery.saturation.laneScopes.writer.allowed, false, 'writerLane keeps landing strictly held while main CI pending')
+    assert.ok(['held_main_pending', 'held_concurrency'].includes(postLiveBoard.recovery.saturation.laneScopes.writer.status))
+
+    const postCachedBoard = await coordinate('next', { repo, mode: 'cache' })
+    const postCachedB = postCachedBoard.recovery.candidates.batches.find((b) => b.head === head1664)
+    assert.equal(postCachedB?.holdReason, undefined, 'cached board matches live board')
+    assert.equal(postCachedB?.claimableGatesCount, 1)
+    assert.equal(postCachedBoard.recovery.saturation.laneScopes.writer.allowed, false)
+    assert.equal(postCachedBoard.recovery.saturation.laneScopes.writer.status, 'held_main_pending')
+    assert.equal(postCachedBoard.recovery.saturation.laneScopes.writer.reason, 'waiting_on_official_train_main_ci')
+
+    const postStatus = await coordinate('candidate_status', { repo })
+    assert.equal(postStatus.metrics?.heldVerifications?.batches, 0, 'candidate_status agrees: 0 held batches')
+    assert.equal(postStatus.metrics?.gates?.review?.runnableWaiting, 1)
+    assert.equal(postStatus.metrics?.gates?.review?.heldWaiting, 0)
+
+    const postCli = readCliStatus()
+    assert.equal(postCli.metrics?.heldVerifications?.batches, 0, 'CLI status agrees: 0 held batches')
+    assert.equal(postCli.metrics?.gates?.review?.runnableWaiting, 1)
+
+    // Author slot (builder1, even with review role!) MUST STILL be rejected by author isolation!
+    const authorRevAttempt = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1664 }, builder1)
+    assert.equal(authorRevAttempt.next, 'wait', 'author slot cannot take 4th review gate even on official train pending tip')
+
+    // Independent review slot air2 claims the 4th gate cleanly!
+    const postRev = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1664 }, air2)
+    assert.equal(postRev.check?.gate, 'review', 'independent air-2 claims 4th review gate on official train pending tip')
+
+    // Complete all 4/4 gates -> landing.ts:publicationHold MUST STILL strictly hold landing while main CI is pending!
+    for (const res of [preLin, preMac, preWin, postRev]) {
+      q.report(res.check.agent, res.check.fence, res.check.head, 'pass', 1, 'passed')
+    }
+    let advanced = 0
+    const mockGit = {
+      exclusive: async (fn) => fn(),
+      tip: () => normalTrainTipSha,
+      cleanupStaleTmpPacks: () => {},
+      ensureLocalCommit: () => {},
+      anchorTip: () => {},
+      prune: () => {},
+      listCheckRefs: () => [],
+      hasAncestor: (a, d) => a === d,
+      advance: () => {
+        advanced++
+      },
+    }
+    const pubHold = await integrate(q, mockGit, async () => {}, {
+      continuousLanding: true,
+      targetChecks: async () => ({ sha: normalTrainTipSha, state: 'pending' }),
+    })
+    assert.equal(pubHold.next, 'wait', 'publicationHold MUST strictly block landing onto pending official train tip')
+    assert.equal(pubHold.reason, 'target_ci')
+    assert.equal(advanced, 0)
+
+    // === 3. Negative control: old-base unchained batch (parent = oldBaseSha) MUST NOT get 4/4 bypass! ===
+    const tOld = makeTicket(1665, 'src/old.ts')
+    const cOld = jobs.claim([tOld], 1665, builder1, randomUUID(), 'r1', tOld.scope)
+    const headOld = '7135898a00000000000000000000000000001665'
+    const candOld = q.submit(cOld, headOld, oldBaseSha, { core: false, files: ['src/old.ts'] })
+    q.stageBatch({ candidateIds: [candOld], parent: oldBaseSha, head: headOld, commits: { [candOld]: headOld }, core: false })
+    for (const [slot, gate] of [[lin1, 'linux'], [air1, 'macos'], [win1, 'windows']]) {
+      const ch = q.take(slot, randomUUID(), [gate], undefined, undefined, { targetHead: headOld })
+      q.report(ch.agent, ch.fence, ch.head, 'pass', 1, 'ok')
+    }
+    const oldRevWait = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: headOld }, air2)
+    assert.equal(oldRevWait.next, 'wait', 'unchained old-base batch MUST NOT receive official-train pending 4/4 bypass')
+
+    // === 4. Official REPAIR train landed tip (repair = true, state = 'landed') ALSO unlocks 4/4 preverify! ===
+    db.prepare('INSERT INTO train_runs(repo, state, payload, updated_at) VALUES(?,?,?,?)').run(
+      repo,
+      'landed',
+      JSON.stringify({ id: 4, trainNumber: 1703, repo, state: 'landed', repair: true, mergeSha: repairTrainTipSha, riders: [] }),
+      Date.now(),
+    )
+    writeFileSync(stateFile, JSON.stringify({ mainSha: repairTrainTipSha, mainConclusion: 'pending', openPulls: [], issues: baseIssues }))
+    recordObservedBoardContext(db, repo, { branch: 'main', mainSha: repairTrainTipSha, mainState: 'pending' })
+    const t1666 = makeTicket(1666, 'src/r.ts')
+    const c1666 = jobs.claim([t1666], 1666, builder1, randomUUID(), 'r1', t1666.scope)
+    const head1666 = '7135898a00000000000000000000000000001666'
+    const cand1666 = q.submit(c1666, head1666, repairTrainTipSha, { core: false, files: ['src/r.ts'] })
+    q.stageBatch({ candidateIds: [cand1666], parent: repairTrainTipSha, head: head1666, commits: { [cand1666]: head1666 }, core: false })
+    const rBoard = await coordinate('next', { repo })
+    const rB = rBoard.recovery.candidates.batches.find((b) => b.head === head1666)
+    assert.equal(rB?.claimableGatesCount, 4, 'official repair train pending tip unlocks 4/4 preverify on board')
+    assert.equal(rB?.reservedFinalGateCount, undefined)
+    const rLin = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1666 }, lin1)
+    const rMac = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1666 }, air1)
+    const rWin = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1666 }, win1)
+    const rRev = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1666 }, air2)
+    assert.deepEqual([rLin.check?.gate, rMac.check?.gate, rWin.check?.gate, rRev.check?.gate], ['linux', 'macos', 'windows', 'review'])
+    for (const res of [rLin, rMac, rWin, rRev]) q.report(res.check.agent, res.check.fence, res.check.head, 'released', 0, 'release')
+
+    // === 5. Higher-priority negative controls on repairTrainTipSha ===
+    // 5a. Active official train in flight -> active_train_in_flight takes precedence over 4/4 preverify!
+    const activeRow = {
+      id: 5,
+      trainNumber: 1704,
+      repo,
+      baseSha: repairTrainTipSha,
+      targetBranch: 'main',
+      trainBranch: 'train/1704',
+      trainHead: '5'.repeat(40),
+      trainPullNumber: 1704,
+      trainPullUrl: 'https://github.com/org/repo/pull/1704',
+      repair: false,
+      riders: [],
+      state: 'checking',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }
+    db.prepare('INSERT INTO train_runs(repo, state, payload, updated_at) VALUES(?,?,?,?)').run(
+      repo,
+      'checking',
+      JSON.stringify(activeRow),
+      Date.now(),
+    )
+    const activeTrainTake = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1666 }, lin1)
+    assert.equal(activeTrainTake.next, 'wait', 'active official train blocks direct claims even on landed train tip')
+    const activeTrainBoard = await coordinate('next', { repo })
+    assert.equal(
+      activeTrainBoard.recovery.candidates.batches.find((b) => b.head === head1666)?.holdReason,
+      'active_train_in_flight',
+    )
+    db.prepare("UPDATE train_runs SET state='aborted', payload=? WHERE id=5").run(
+      JSON.stringify({ ...activeRow, state: 'aborted' }),
+    )
+
+    // 5b. Active predecessorFailure -> blocks OS gates (only review allowed)!
+    recordObservedBoardContext(db, repo, {
+      branch: 'main',
+      mainSha: repairTrainTipSha,
+      mainState: 'pending',
+      predecessorFailure: {
+        sha: normalTrainTipSha,
+        state: 'failed',
+        failingChecks: ['Apple Host'],
+        suspectIssues: [1702],
+        affectedDescendants: [repairTrainTipSha],
+        detectedAt: Date.now(),
+      },
+    })
+    const predLinWait = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1666 }, lin1)
+    assert.equal(predLinWait.next, 'wait', 'predecessorFailure blocks linux gate even on official train tip')
+    const predRevOk = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1666 }, air2)
+    assert.equal(predRevOk.check?.gate, 'review', 'predecessorFailure keeps independent review runnable')
+    q.report(predRevOk.check.agent, predRevOk.check.fence, predRevOk.check.head, 'released', 0, 'release')
+    recordObservedBoardContext(db, repo, { branch: 'main', mainSha: repairTrainTipSha, mainState: 'pending', predecessorFailure: null })
+
+    // 5c. Failed main -> main_ci_failed blocks ALL normal gates (including review)!
+    writeFileSync(stateFile, JSON.stringify({ mainSha: repairTrainTipSha, mainConclusion: 'failure', openPulls: [], issues: baseIssues }))
+    const failRevWait = await coordinate('candidate_take', { repo, requestId: randomUUID(), head: head1666 }, air2)
+    assert.equal(failRevWait.next, 'wait', 'failed main blocks all normal gates even on official train tip')
+
+    // 5d. External pending tip (extTipSha not in train_runs) -> strictly 3/4 held!
+    writeFileSync(stateFile, JSON.stringify({ mainSha: extTipSha, mainConclusion: 'pending', openPulls: [], issues: baseIssues }))
+    const tExt = makeTicket(1667, 'src/ext.ts')
+    const cExt = jobs.claim([tExt], 1667, builder1, randomUUID(), 'r1', tExt.scope)
+    const headExt = '7135898a00000000000000000000000000001667'
+    const candExt = q.submit(cExt, headExt, extTipSha, { core: false, files: ['src/ext.ts'] })
+    q.stageBatch({ candidateIds: [candExt], parent: extTipSha, head: headExt, commits: { [candExt]: headExt }, core: false })
+    const extBoard = await coordinate('next', { repo })
+    const extB = extBoard.recovery.candidates.batches.find((b) => b.head === headExt)
+    assert.equal(extB?.claimableGatesCount, 3, 'external pending tip reserves 4th final gate (3/4)')
+    assert.equal(extB?.reservedFinalGateCount, 1)
+
+    db.close()
+    console.log('LIVE_OFFICIAL_TRAIN_PENDING_PREVERIFY_OK')
+  `
+
+  const out = execFileSync(process.execPath, ['--import', fixtureUrl, '--input-type=module', '-e', script], {
+    env: {
+      ...process.env,
+      HOME: home,
+      LOCALAPPDATA: home,
+      BAKERY_COORDINATOR: repo,
+      BAKERY_FLEET_FILE: fleetFile,
+    },
+    encoding: 'utf8',
+  })
+  assert.match(out, /LIVE_OFFICIAL_TRAIN_PENDING_PREVERIFY_OK/)
+})

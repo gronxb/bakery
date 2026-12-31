@@ -534,7 +534,7 @@ if (args.action === 'worker') {
       )
       const writer = readWriterHeartbeat(db, repoSlug)
       const observedBoard = readObservedBoardContext(db, repoSlug)
-      const { activeTrainRun } = await import('../trainWriter.ts')
+      const { activeTrainRun, isOfficialTrainMergedSha } = await import('../trainWriter.ts')
       const status = queue.status()
       const metricsCtx = buildQueueMetricsContext({
         batches: queue.batches(),
@@ -561,6 +561,9 @@ if (args.action === 'worker') {
         writer,
         lastLandedHead: status.lastLandedHead,
         lastLandedRepairHead: status.lastLandedRepairHead,
+        officialTrainTip: Boolean(
+          observedBoard.context?.mainSha && isOfficialTrainMergedSha(db, repoSlug, observedBoard.context.mainSha),
+        ),
         predecessorFailureActive: Boolean(
           observedBoard.context &&
             !observedBoard.stale &&

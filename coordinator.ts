@@ -1555,6 +1555,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           (s) => s.toLowerCase() === liveMain.sha.toLowerCase(),
         ),
     )
+    const officialTrainTip = Boolean(liveMain?.sha && isOfficialTrainMergedSha(db, repo, liveMain.sha))
     const metricsCtx = buildQueueMetricsContext({
       batches: queue.batches(),
       records: queue.receipts(),
@@ -1572,6 +1573,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       pushQueue,
       lastLandedHead: status.lastLandedHead,
       lastLandedRepairHead: status.lastLandedRepairHead,
+      officialTrainTip,
       predecessorFailureActive,
       activeTrainInFlight: Boolean(
         effectivePolicy.trainPolicy &&
@@ -1589,6 +1591,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       slots,
       hostContention,
       ...(config?.continuousLanding ? { continuousLanding: true } : {}),
+      ...(officialTrainTip && liveMain?.sha ? { officialTrainTipSha: liveMain.sha } : {}),
       ...(pushQueue ? { pushQueue } : {}),
     } as DirectSnapshot
   }
@@ -2111,6 +2114,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         writer,
         lastLandedHead: status.lastLandedHead,
         lastLandedRepairHead: status.lastLandedRepairHead,
+        officialTrainTip: Boolean(
+          observedBoard.context?.mainSha && isOfficialTrainMergedSha(db, repo, observedBoard.context.mainSha),
+        ),
         predecessorFailureActive: Boolean(
           observedBoard.context &&
             !observedBoard.stale &&
@@ -2904,13 +2910,15 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         const ownPendingTip =
           Boolean(config.continuousLanding) &&
           Boolean(latestLanded && !latestLanded.repair && latestLanded.head === tip)
-        // Own landed direct repair pending tip (with zero active predecessor failure) allows 4/4 pre-verification ONLY;
-        // landing itself remains strictly held in landing.ts:publicationHold() until repair push CI passes.
+        // Own landed direct repair OR official landed train pending tip (with zero active predecessor failure
+        // and no active train in flight) allows 4/4 pre-verification ONLY on valid chained normal batches;
+        // landing itself remains strictly held in landing.ts:publicationHold() until main push CI passes.
         const ownPendingRepairPreverify = Boolean(
           latestLanded && latestLanded.repair && latestLanded.head === tip,
         )
+        const ownPendingTrainPreverify = isOfficialTrainMergedSha(db, repo, tip)
         const chainedToTip = new Set<string>()
-        if (ownPendingRepairPreverify) {
+        if (ownPendingRepairPreverify || ownPendingTrainPreverify) {
           const tipParents = new Set<string>([tip])
           let progressed = true
           while (progressed) {
@@ -2928,7 +2936,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           batchFilter: (b: { id?: string; repair?: boolean }, unclaimed: readonly string[]) =>
             !b.repair &&
             (ownPendingTip ||
-              (ownPendingRepairPreverify && Boolean(b.id && chainedToTip.has(b.id))) ||
+              ((ownPendingRepairPreverify || ownPendingTrainPreverify) && Boolean(b.id && chainedToTip.has(b.id))) ||
               unclaimed.length > 1),
           gateFilter: legacyGateFilter,
         }
@@ -5462,6 +5470,7 @@ export type DirectSnapshot = ReturnType<ReturnType<typeof createCandidates>['sta
   slots: Omit<ReturnType<ReturnType<typeof createFleetSlots>['list']>[number], 'device'>[]
   hostContention?: import('./telemetry.ts').HostContentionSnapshot[]
   continuousLanding?: boolean
+  officialTrainTipSha?: string
   pushQueue?: MainPushQueueStatus
 }
 
@@ -7077,6 +7086,10 @@ export function dashboard(
     !effectivePredecessorFailure &&
     Boolean(direct?.lastLandedRepairHead) &&
     direct?.lastLandedRepairHead === delivery.main.sha
+  const ownPendingTrainPreverify =
+    !effectivePredecessorFailure &&
+    Boolean(direct?.officialTrainTipSha) &&
+    direct!.officialTrainTipSha!.toLowerCase() === delivery.main.sha.toLowerCase()
   const activeOfficialTrainHold = Boolean(
     options?.activeTrain &&
       (options.trainExecutor
@@ -7104,7 +7117,13 @@ export function dashboard(
     if (main === 'action_required') return 'main_ci_action_required'
     if (effectivePredecessorFailure) return 'predecessor_sha_failed'
     if (activeOfficialTrainHold) return 'active_train_in_flight'
-    if (main === 'pending' && !ownPendingLanding && !ownPendingRepairPreverify && unclaimed.length === 1)
+    if (
+      main === 'pending' &&
+      !ownPendingLanding &&
+      !ownPendingRepairPreverify &&
+      !ownPendingTrainPreverify &&
+      unclaimed.length === 1
+    )
       return 'final_gate_awaits_main_ci'
     return null
   }
@@ -7139,7 +7158,8 @@ export function dashboard(
               !b.repair &&
               main === 'pending' &&
               !ownPendingLanding &&
-              !ownPendingRepairPreverify
+              !ownPendingRepairPreverify &&
+              !ownPendingTrainPreverify
             const maxClaimable =
               hold !== null
                 ? 0
@@ -7553,9 +7573,11 @@ export function dashboard(
                     status: 'held_main_pending',
                     reason: ownPendingRepairPreverify
                       ? 'waiting_on_repair_main_ci'
-                      : direct?.continuousLanding
-                        ? 'waiting_on_external_main_ci'
-                        : 'waiting_on_main_ci',
+                      : ownPendingTrainPreverify
+                        ? 'waiting_on_official_train_main_ci'
+                        : direct?.continuousLanding
+                          ? 'waiting_on_external_main_ci'
+                          : 'waiting_on_main_ci',
                   }
                 : isDirectFleet(direct) ||
                     Boolean(options?.writerHeartbeat?.heartbeat?.directLanding) ||
@@ -8404,6 +8426,7 @@ export function dashboard(
           main === 'pending' &&
           !ownPendingLanding &&
           !ownPendingRepairPreverify &&
+          !ownPendingTrainPreverify &&
           unclaimedAll.length >= 2
         const reservedFinalGateCount =
           holdReason === 'final_gate_awaits_main_ci' ? unclaimedAll.length : reserveFinalGate ? 1 : 0

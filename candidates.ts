@@ -484,6 +484,7 @@ export function buildQueueMetricsContext(input: {
   pushQueue?: { safeToAdvance: boolean; reason?: string }
   lastLandedHead?: string
   lastLandedRepairHead?: string
+  officialTrainTip?: boolean
   predecessorFailureActive?: boolean
   activeTrainInFlight?: boolean
   continuousLanding?: boolean
@@ -523,6 +524,9 @@ export function buildQueueMetricsContext(input: {
       input.lastLandedRepairHead &&
       mainSha &&
       input.lastLandedRepairHead === mainSha,
+  )
+  const ownPendingTrainPreverify = Boolean(
+    !input.predecessorFailureActive && input.officialTrainTip && mainSha,
   )
   const consumerRules = input.consumerRules ?? policy.consumerVerificationRules ?? []
   const receiptPassesConsumers = (
@@ -577,7 +581,7 @@ export function buildQueueMetricsContext(input: {
       if (b.repair) reason = 'final_gate_awaits_main_ci'
       else if (input.predecessorFailureActive) reason = 'predecessor_sha_failed'
       else if (input.activeTrainInFlight) reason = 'active_train_in_flight'
-      else if (!ownPendingLanding && !ownPendingRepairPreverify && unclaimed.length === 1)
+      else if (!ownPendingLanding && !ownPendingRepairPreverify && !ownPendingTrainPreverify && unclaimed.length === 1)
         reason = 'final_gate_awaits_main_ci'
     } else if (mainState === 'passed' && b.repair) {
       reason = 'repair_not_needed'
