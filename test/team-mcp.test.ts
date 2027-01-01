@@ -4365,3 +4365,144 @@ test('official landed train pending tip (normal & repair via isOfficialTrainMerg
   })
   assert.match(out, /LIVE_OFFICIAL_TRAIN_PENDING_PREVERIFY_OK/)
 })
+
+test('live coordinator preflight surfaces policySourceDrift and fleetParseError and gates all readiness flags', async (t) => {
+  const { execFileSync } = await import('node:child_process')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { pathToFileURL } = await import('node:url')
+  const { resolve } = await import('node:path')
+  const { fleetSlots, recordWriterHeartbeat } = await import('../fleet.ts')
+
+  const repo = 'acme/preflight-drift'
+  const ruleA = {
+    name: 'rule-alpha',
+    whenPathMatches: '^packages/alpha/.*\\.ts$',
+    gates: ['macos'],
+    requiredConsumers: ['starter-a'],
+    hint: 'Verify starter-a.',
+  }
+  const ruleB = {
+    name: 'rule-beta',
+    whenPathMatches: '^packages/core/platform\\.js$',
+    gates: ['linux', 'review'],
+    requiredConsumers: ['cli-inventory'],
+    requiredTests: ['packages/cli/test/inventory.test.ts'],
+    hint: 'Verify cli-inventory.',
+  }
+
+  const { home } = workspace(t, repo, {
+    branch: 'main',
+    trainPolicy: true,
+    trainExecution: true,
+    trainApprovalMode: 'independent_subagent',
+    trainReviewerSlots: ['win-1'],
+    repairAuditorSlots: ['air-1'],
+    trainMergeMethod: 'squash',
+    repairMode: 'direct',
+    directVerify: true,
+    consumerVerificationRules: [ruleA, ruleB],
+  })
+  const data = join(
+    home,
+    ...(process.platform === 'win32' ? [] : ['Library', 'Application Support']),
+    'Bakery Preview',
+  )
+  mkdirSync(join(data, 'fleet'), { recursive: true })
+  const defaultFleetPath = join(data, 'fleet', 'fleet.json')
+
+  const dbPath = join(data, 'coordination.sqlite')
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const slots = fleetSlots(db, repo)
+  slots.enroll({ name: 'win-1', roles: ['review', 'windows'], device: 'win-box' })
+  slots.enroll({ name: 'air-1', roles: ['audit', 'macos'], device: 'air-box' })
+  recordWriterHeartbeat(db, repo, {
+    instanceId: 'writer-test-1',
+    watch: true,
+    directLanding: true,
+    trainPolicy: true,
+    trainExecution: true,
+    trainWriterAuth: 'local_gh',
+    trainWriterVerified: true,
+    installationTrainEnabled: false,
+    buildId: 'test-build',
+    lastOutcome: 'idle',
+  })
+
+  const mainSha = '2000000000000000000000000000000000000001'
+  writeFileSync(
+    join(home, 'repair-pr.json'),
+    JSON.stringify({
+      mainSha,
+      mainConclusion: 'success',
+      openPulls: [],
+      issues: [],
+    }),
+  )
+  const fixtureUrl = new URL('./fixtures/github.ts', import.meta.url).href
+  const coordUrl = pathToFileURL(resolve('coordinator.ts')).href
+  const policyUrl = pathToFileURL(resolve('repoPolicy.ts')).href
+
+  const script = `
+    import assert from 'node:assert/strict'
+    import { writeFileSync } from 'node:fs'
+    import { coordinate } from ${JSON.stringify(coordUrl)}
+    import { clearRepoPolicyCache } from ${JSON.stringify(policyUrl)}
+
+    const repo = ${JSON.stringify(repo)}
+    const fleetPath = ${JSON.stringify(defaultFleetPath)}
+    const ruleA = ${JSON.stringify(ruleA)}
+    const ruleB = ${JSON.stringify(ruleB)}
+
+    // 1. Aligned fleet.json -> no drift, readiness flags reflect healthy prerequisites.
+    writeFileSync(fleetPath, JSON.stringify({ repo, branch: 'main', consumerVerificationRules: [ruleA, ruleB] }))
+    clearRepoPolicyCache()
+    const aligned = await coordinate('preflight', { repo })
+    assert.equal(aligned.policySourceDrift.hasDrift, false)
+    assert.equal(aligned.policySourceDrift.fleetSource, 'default_data_dir')
+    assert.equal(aligned.readyForFutureDirectRepair, true)
+    assert.equal(aligned.readyForIndependentSubagentAttestation, true)
+
+    // 2. Drifted consumerVerificationRules in default_data_dir fleet.json (BAKERY_FLEET_FILE unset!) ->
+    //    preflight surfaces policy_source_drift:consumerVerificationRules AND gates ALL readiness flags to false!
+    writeFileSync(fleetPath, JSON.stringify({ repo, branch: 'main', consumerVerificationRules: [ruleA] }))
+    clearRepoPolicyCache()
+    const drifted = await coordinate('preflight', { repo })
+    assert.equal(drifted.policySourceDrift.hasDrift, true)
+    assert.equal(drifted.policySourceDrift.fleetSource, 'default_data_dir')
+    assert.deepEqual(drifted.policySourceDrift.driftedKeys, ['consumerVerificationRules'])
+    assert.ok(drifted.blockingGaps.includes('policy_source_drift:consumerVerificationRules'))
+    assert.ok(drifted.nextSteps.some((s) => /Policy source drift detected.*consumerVerificationRules/.test(s)))
+    assert.equal(drifted.readyForAutoTrain, false)
+    assert.equal(drifted.readyForIndependentSubagentAttestation, false)
+    assert.equal(drifted.readyForFutureDirectRepair, false)
+
+    // 3. Matching-repo invalid schema in default_data_dir fleet.json -> fleetParseError + blockingGap + nextSteps + readiness false!
+    writeFileSync(fleetPath, JSON.stringify({ repo, trainMaxSize: 'bad-schema' }))
+    clearRepoPolicyCache()
+    const badSchema = await coordinate('preflight', { repo })
+    assert.equal(badSchema.policySourceDrift.fleetParseError, true)
+    assert.equal(badSchema.policySourceDrift.fleetSource, 'default_data_dir')
+    assert.ok(badSchema.blockingGaps.includes('fleet_policy_file_unreadable'))
+    assert.ok(badSchema.nextSteps.some((s) => /failed JSON or schema validation/.test(s)))
+    assert.equal(badSchema.readyForAutoTrain, false)
+    assert.equal(badSchema.readyForIndependentSubagentAttestation, false)
+    assert.equal(badSchema.readyForFutureDirectRepair, false)
+
+    console.log('LIVE_PREFLIGHT_POLICY_DRIFT_OK')
+  `
+
+  const cleanEnv = { ...process.env }
+  delete cleanEnv.BAKERY_FLEET_FILE
+  delete cleanEnv.BAKERY_REPO_POLICY_FILE
+  const out = execFileSync(process.execPath, ['--import', fixtureUrl, '--input-type=module', '-e', script], {
+    env: {
+      ...cleanEnv,
+      HOME: home,
+      LOCALAPPDATA: home,
+      BAKERY_COORDINATOR: repo,
+    },
+    encoding: 'utf8',
+  })
+  assert.match(out, /LIVE_PREFLIGHT_POLICY_DRIFT_OK/)
+})

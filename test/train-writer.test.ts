@@ -11523,3 +11523,152 @@ test('trustedAutomatedPullRules verifies unforgeable GitHub platform provenance 
   )
   assert.equal(movedAuth.approvals.length, 0, 'automated workflow PR approval must never carry across a moved base')
 })
+
+test('diagnosePolicySourceDrift detects duplicated diverging keys across per-repo policy and fleet config without leaking secrets or paths', async (t) => {
+  const { clearRepoPolicyCache, diagnosePolicySourceDrift } = await import('../repoPolicy.ts')
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const tmp = mkdtempSync(join(tmpdir(), 'bakery-drift-'))
+  t.after(() => {
+    clearRepoPolicyCache()
+    rmSync(tmp, { recursive: true, force: true })
+  })
+  mkdirSync(join(tmp, 'policies'), { recursive: true })
+  mkdirSync(join(tmp, 'fleet'), { recursive: true })
+
+  const repo = 'acme/widget'
+  const ruleA = {
+    name: 'rule-alpha',
+    whenPathMatches: '^packages/alpha/.*\\.ts$',
+    gates: ['macos'],
+    requiredConsumers: ['starter-a'],
+    hint: 'Verify starter-a.',
+  }
+  const ruleB = {
+    name: 'rule-beta',
+    whenPathMatches: '^packages/core/platform\\.js$',
+    gates: ['linux', 'review'],
+    requiredConsumers: ['cli-inventory'],
+    requiredTests: ['packages/cli/test/inventory.test.ts'],
+    hint: 'Verify cli-inventory.',
+  }
+
+  writeFileSync(
+    join(tmp, 'policies', 'acme__widget.json'),
+    JSON.stringify({
+      repo,
+      branch: 'main',
+      trainMaxSize: 1,
+      consumerVerificationRules: [ruleA, ruleB],
+    }),
+  )
+  const fleetPath = join(tmp, 'fleet', 'fleet.json')
+  writeFileSync(
+    fleetPath,
+    JSON.stringify({
+      repo,
+      branch: 'main',
+      directory: '/private/secret/checkout',
+      remote: 'https://github.com/acme/widget.git',
+      tokens: { 'slot-1': 'a'.repeat(64) },
+      consumerVerificationRules: [ruleA],
+    }),
+  )
+
+  // 1. Default dataDir/fleet/fleet.json fallback detects drift even when BAKERY_FLEET_FILE is unset!
+  const prevFleetEnv = process.env.BAKERY_FLEET_FILE
+  delete process.env.BAKERY_FLEET_FILE
+  t.after(() => {
+    if (prevFleetEnv === undefined) delete process.env.BAKERY_FLEET_FILE
+    else process.env.BAKERY_FLEET_FILE = prevFleetEnv
+  })
+  const defaultDrift = diagnosePolicySourceDrift(repo, { dataDirOverride: tmp })
+  assert.equal(defaultDrift.hasDrift, true)
+  assert.equal(defaultDrift.fleetSource, 'default_data_dir')
+  assert.deepEqual(defaultDrift.driftedKeys, ['consumerVerificationRules'])
+  assert.equal(defaultDrift.details.length, 1)
+  assert.match(defaultDrift.details[0].perRepoSummary, /rule-alpha, rule-beta/)
+  assert.match(defaultDrift.details[0].fleetSummary, /rule-alpha/)
+  const serialized = JSON.stringify(defaultDrift)
+  assert.doesNotMatch(serialized, /\/private\/secret\/checkout/)
+  assert.doesNotMatch(serialized, /aaaaaaaaaaaaaaaa/)
+
+  // 2. Explicit fleetFile also detects drift; unrelated repo returns none.
+  const explicitDrift = diagnosePolicySourceDrift(repo, { dataDirOverride: tmp, fleetFile: fleetPath })
+  assert.equal(explicitDrift.hasDrift, true)
+  assert.equal(explicitDrift.fleetSource, 'env')
+  const unrelated = diagnosePolicySourceDrift('other/repo', { dataDirOverride: tmp, fleetFile: fleetPath })
+  assert.equal(unrelated.hasDrift, false)
+  assert.equal(unrelated.fleetSource, 'none')
+
+  // 3. Aligning consumerVerificationRules (even with different key order) clears drift; disjoint keys (trainMaxSize) are not drift.
+  writeFileSync(
+    fleetPath,
+    JSON.stringify({
+      branch: 'main',
+      repo,
+      consumerVerificationRules: [
+        { hint: ruleA.hint, requiredConsumers: ruleA.requiredConsumers, gates: ruleA.gates, whenPathMatches: ruleA.whenPathMatches, name: ruleA.name },
+        ruleB,
+      ],
+    }),
+  )
+  clearRepoPolicyCache()
+  const aligned = diagnosePolicySourceDrift(repo, { dataDirOverride: tmp })
+  assert.equal(aligned.hasDrift, false)
+  assert.deepEqual(aligned.driftedKeys, [])
+
+  // 4. Malformed explicit fleetFile reports fleetParseError cleanly.
+  const badFleetPath = join(tmp, 'fleet', 'bad.json')
+  writeFileSync(badFleetPath, '{not valid json')
+  const bad = diagnosePolicySourceDrift(repo, { dataDirOverride: tmp, fleetFile: badFleetPath })
+  assert.equal(bad.hasDrift, false)
+  assert.equal(bad.fleetParseError, true)
+
+  // 5. Matching-repo invalid schema in default_data_dir fleet/fleet.json (BAKERY_FLEET_FILE unset) reports fleetParseError!
+  writeFileSync(
+    fleetPath,
+    JSON.stringify({
+      repo,
+      trainMaxSize: 'not-a-number',
+    }),
+  )
+  clearRepoPolicyCache()
+  const badSchemaDefault = diagnosePolicySourceDrift(repo, { dataDirOverride: tmp })
+  assert.equal(badSchemaDefault.hasDrift, false)
+  assert.equal(badSchemaDefault.fleetSource, 'default_data_dir')
+  assert.equal(badSchemaDefault.fleetParseError, true)
+
+  // 6. BAKERY_REPO_POLICY_FILE (even without policies/<repo>.json) is compared against fleet config.
+  const tmpPolicyOnly = mkdtempSync(join(tmpdir(), 'bakery-drift-envpol-'))
+  t.after(() => rmSync(tmpPolicyOnly, { recursive: true, force: true }))
+  mkdirSync(join(tmpPolicyOnly, 'fleet'), { recursive: true })
+  const envPolicyPath = join(tmpPolicyOnly, 'repo-policy.json')
+  writeFileSync(
+    envPolicyPath,
+    JSON.stringify({
+      [repo]: {
+        branch: 'main',
+        consumerVerificationRules: [ruleA, ruleB],
+      },
+    }),
+  )
+  writeFileSync(
+    join(tmpPolicyOnly, 'fleet', 'fleet.json'),
+    JSON.stringify({
+      repo,
+      branch: 'main',
+      consumerVerificationRules: [ruleA],
+    }),
+  )
+  clearRepoPolicyCache()
+  const envPolDrift = diagnosePolicySourceDrift(repo, {
+    dataDirOverride: tmpPolicyOnly,
+    policyFile: envPolicyPath,
+  })
+  assert.equal(envPolDrift.hasDrift, true)
+  assert.equal(envPolDrift.fleetSource, 'default_data_dir')
+  assert.deepEqual(envPolDrift.driftedKeys, ['consumerVerificationRules'])
+})

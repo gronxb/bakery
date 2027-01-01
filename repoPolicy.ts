@@ -391,6 +391,49 @@ export function resolveGates(gates?: readonly string[]): string[] {
   return unique
 }
 
+function readNonFleetRepoPolicy(
+  repo: string,
+  options?: { dataDirOverride?: string; policyFile?: string },
+): RepoPolicy | null {
+  const baseDir = options?.dataDirOverride ?? dataDir
+  let merged: RepoPolicy | null = null
+
+  const perRepoPath = join(baseDir, 'policies', repo.replace('/', '__') + '.json')
+  const perRepoRaw = readCachedJsonStrict(perRepoPath, 'per-repo policy file')
+  if (perRepoRaw !== null) {
+    const parsed = parseStrictPolicy(perRepoRaw, 'per-repo policy file')
+    if (parsed.repo && parsed.repo.toLowerCase() !== repo)
+      throw Error('Per-repo policy file repository mismatch.')
+    merged = mergePolicies(merged ?? {}, parsed)
+  }
+
+  const policyFile = options?.policyFile !== undefined ? options.policyFile : process.env.BAKERY_REPO_POLICY_FILE
+  if (policyFile) {
+    const raw = readCachedJsonStrict(policyFile, 'BAKERY_REPO_POLICY_FILE')
+    if (raw !== null) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        throw Error('Invalid repository policy in BAKERY_REPO_POLICY_FILE: expected JSON object.')
+      const obj = raw as Record<string, unknown>
+      if (typeof obj.repo === 'string') {
+        if (obj.repo.toLowerCase() === repo)
+          merged = mergePolicies(merged ?? {}, parseStrictPolicy(obj, 'BAKERY_REPO_POLICY_FILE'))
+      } else {
+        // Validate only the entry matching `repo` so an unrelated repo typo cannot wipe out other repos.
+        for (const [slug, entry] of Object.entries(obj)) {
+          if (slug.toLowerCase() === repo) {
+            merged = mergePolicies(
+              merged ?? {},
+              parseStrictPolicy(entry, `BAKERY_REPO_POLICY_FILE[${slug}]`),
+            )
+          }
+        }
+      }
+    }
+  }
+
+  return merged
+}
+
 // Resolve explicit per-repository policy without hardcoding any target repository slug.
 // Missing policy files return `{}` (fail-closed defaults). Present policy files with malformed JSON
 // or invalid schema for the matching repository throw fail-closed instead of silently dropping guards.
@@ -402,37 +445,7 @@ export function resolveGates(gates?: readonly string[]): string[] {
 export function repoPolicy(repository: string, override?: RepoPolicy | null): RepoPolicy {
   if (!isValidRepoSlug(repository)) return {}
   const repo = repository.toLowerCase()
-  let merged: RepoPolicy = {}
-
-  const perRepoPath = join(dataDir, 'policies', repo.replace('/', '__') + '.json')
-  const perRepoRaw = readCachedJsonStrict(perRepoPath, 'per-repo policy file')
-  if (perRepoRaw !== null) {
-    const parsed = parseStrictPolicy(perRepoRaw, 'per-repo policy file')
-    if (parsed.repo && parsed.repo.toLowerCase() !== repo)
-      throw Error('Per-repo policy file repository mismatch.')
-    merged = mergePolicies(merged, parsed)
-  }
-
-  const policyFile = process.env.BAKERY_REPO_POLICY_FILE
-  if (policyFile) {
-    const raw = readCachedJsonStrict(policyFile, 'BAKERY_REPO_POLICY_FILE')
-    if (raw !== null) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw))
-        throw Error('Invalid repository policy in BAKERY_REPO_POLICY_FILE: expected JSON object.')
-      const obj = raw as Record<string, unknown>
-      if (typeof obj.repo === 'string') {
-        if (obj.repo.toLowerCase() === repo)
-          merged = mergePolicies(merged, parseStrictPolicy(obj, 'BAKERY_REPO_POLICY_FILE'))
-      } else {
-        // Validate only the entry matching `repo` so an unrelated repo typo cannot wipe out other repos.
-        for (const [slug, entry] of Object.entries(obj)) {
-          if (slug.toLowerCase() === repo) {
-            merged = mergePolicies(merged, parseStrictPolicy(entry, `BAKERY_REPO_POLICY_FILE[${slug}]`))
-          }
-        }
-      }
-    }
-  }
+  let merged: RepoPolicy = readNonFleetRepoPolicy(repo) ?? {}
 
   const fleetFile = process.env.BAKERY_FLEET_FILE
   if (fleetFile) {
@@ -461,6 +474,137 @@ export function repoPolicy(repository: string, override?: RepoPolicy | null): Re
 
 export function clearRepoPolicyCache() {
   fileCache.clear()
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']'
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    return '{' + entries.map(([k, v]) => JSON.stringify(k) + ':' + canonicalJson(v)).join(',') + '}'
+  }
+  return JSON.stringify(value)
+}
+
+function summarizePolicyValue(value: unknown): string {
+  if (Array.isArray(value)) {
+    const names = value
+      .map((item) =>
+        item && typeof item === 'object' && typeof (item as { name?: unknown }).name === 'string'
+          ? (item as { name: string }).name
+          : null,
+      )
+      .filter((n): n is string => n !== null)
+    if (names.length === value.length && names.length > 0) {
+      return `${value.length} item(s): ${names.join(', ')}`
+    }
+    return `${value.length} item(s)`
+  }
+  if (value && typeof value === 'object') {
+    return `object(${Object.keys(value as Record<string, unknown>).sort().join(', ')})`
+  }
+  return String(value)
+}
+
+export type PolicySourceDriftDetail = {
+  key: string
+  perRepoSummary: string
+  fleetSummary: string
+}
+
+export type PolicySourceDriftDiagnosis = {
+  hasDrift: boolean
+  fleetSource: 'override' | 'env' | 'default_data_dir' | 'none'
+  driftedKeys: string[]
+  details: PolicySourceDriftDetail[]
+  fleetParseError?: boolean
+}
+
+// Detect policy keys duplicated across `policies/<owner>__<repo>.json` and the matching fleet config
+// (`BAKERY_FLEET_FILE` or default `dataDir/fleet/fleet.json`) with diverging values.
+// Never exposes private filesystem paths, tokens, or unrelated repositories.
+export function diagnosePolicySourceDrift(
+  repository: string,
+  options?: { fleetFile?: string; fleetOverride?: RepoPolicy | null; dataDirOverride?: string; policyFile?: string },
+): PolicySourceDriftDiagnosis {
+  if (!isValidRepoSlug(repository)) {
+    return { hasDrift: false, fleetSource: 'none', driftedKeys: [], details: [] }
+  }
+  const repo = repository.toLowerCase()
+  const baseDir = options?.dataDirOverride ?? dataDir
+  const perRepoPolicy = readNonFleetRepoPolicy(repo, {
+    dataDirOverride: baseDir,
+    ...(options?.policyFile !== undefined ? { policyFile: options.policyFile } : {}),
+  })
+
+  let fleetSource: PolicySourceDriftDiagnosis['fleetSource'] = 'none'
+  let fleetPolicy: RepoPolicy | null = null
+  let fleetParseError = false
+
+  if (options?.fleetOverride) {
+    fleetSource = 'override'
+    fleetPolicy = parseStrictPolicy(options.fleetOverride, 'fleet override')
+  } else {
+    const explicitPath = options?.fleetFile ?? process.env.BAKERY_FLEET_FILE
+    const candidatePath = explicitPath || join(baseDir, 'fleet', 'fleet.json')
+    const candidateSource: PolicySourceDriftDiagnosis['fleetSource'] = explicitPath
+      ? 'env'
+      : 'default_data_dir'
+    if (existsSync(candidatePath)) {
+      let matchedRepo = false
+      try {
+        const raw = readCachedJsonStrict(candidatePath, 'fleet policy file')
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          const obj = raw as Record<string, unknown>
+          if (typeof obj.repo === 'string' && obj.repo.toLowerCase() === repo) {
+            matchedRepo = true
+            fleetPolicy = parseStrictPolicy(obj, 'fleet policy file')
+            fleetSource = candidateSource
+          }
+        }
+      } catch {
+        if (explicitPath || matchedRepo) {
+          fleetSource = candidateSource
+          fleetParseError = true
+        }
+      }
+    }
+  }
+
+  if (!perRepoPolicy || !fleetPolicy) {
+    return {
+      hasDrift: false,
+      fleetSource,
+      driftedKeys: [],
+      details: [],
+      ...(fleetParseError ? { fleetParseError: true } : {}),
+    }
+  }
+
+  const driftedKeys: string[] = []
+  const details: PolicySourceDriftDetail[] = []
+  for (const key of Object.keys(repoPolicyFields).sort()) {
+    const perRepoVal = (perRepoPolicy as Record<string, unknown>)[key]
+    const fleetVal = (fleetPolicy as Record<string, unknown>)[key]
+    if (perRepoVal === undefined || fleetVal === undefined) continue
+    if (canonicalJson(perRepoVal) !== canonicalJson(fleetVal)) {
+      driftedKeys.push(key)
+      details.push({
+        key,
+        perRepoSummary: summarizePolicyValue(perRepoVal),
+        fleetSummary: summarizePolicyValue(fleetVal),
+      })
+    }
+  }
+
+  return {
+    hasDrift: driftedKeys.length > 0,
+    fleetSource,
+    driftedKeys,
+    details,
+    ...(fleetParseError ? { fleetParseError: true } : {}),
+  }
 }
 
 type Context = {

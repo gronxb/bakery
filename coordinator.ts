@@ -13,6 +13,7 @@ import {
 import { capacityFull, team, type Member } from './team.ts'
 import {
   classifyCompareLineage,
+  diagnosePolicySourceDrift,
   effectiveRepairMode,
   isExcludedPull,
   isProtectedPullBranch,
@@ -765,6 +766,9 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       }
     }
     const effectivePolicy = repoPolicy(repo, fleetCfg)
+    const policySourceDrift = diagnosePolicySourceDrift(repo, {
+      ...(fleetCfg ? { fleetOverride: fleetCfg } : {}),
+    })
     const localConf = coordinator(repo, id)
     const { readLocalWriterHeartbeat } = await import('./fleet.ts')
     const writerHeartbeat = readLocalWriterHeartbeat(repo, { db: localConf ? db : null })
@@ -857,6 +861,15 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       directRepairAfterShaLineage,
     })
     const blockingGaps: string[] = [...trainExecutor.missingPrerequisites]
+    if (policySourceDrift.hasDrift) {
+      for (const key of policySourceDrift.driftedKeys) {
+        const code = `policy_source_drift:${key}`
+        if (!blockingGaps.includes(code)) blockingGaps.push(code)
+      }
+    }
+    if (policySourceDrift.fleetParseError) {
+      blockingGaps.push('fleet_policy_file_unreadable')
+    }
     if (!repoMetaVerified) blockingGaps.push('github_repo_metadata_unverifiable')
     if (!snapshotVerified) blockingGaps.push('github_board_snapshot_unverifiable')
     if (
@@ -894,8 +907,10 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
           (p) => !p.author || p.author.trim().toLowerCase() !== reviewerApp.botLogin!.toLowerCase(),
         ),
     )
+    const policySourcesAligned = !policySourceDrift.hasDrift && !policySourceDrift.fleetParseError
     const readyForAutoTrain = Boolean(
-      repoMetaVerified &&
+      policySourcesAligned &&
+        repoMetaVerified &&
         snapshotVerified &&
         trainExecutor.active &&
         mergeMethodAllowed &&
@@ -903,14 +918,15 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         trainExecutor.hasEligibleNonAuthorRepairAuditor !== false,
     )
     const readyForIndependentSubagentAttestation =
-      trainApprovalMode === 'independent_subagent'
+      policySourcesAligned &&
+      (trainApprovalMode === 'independent_subagent'
         ? Boolean(
             snapshotVerified &&
               independentReviewAuthority?.hasEligibleReviewerSlot &&
               independentReviewAuthority?.hasEligibleRepairAuditorSlot &&
               independentReviewAuthority?.hasDistinctReviewerAndAuditorPair,
           )
-        : reviewerBotAuthorized
+        : reviewerBotAuthorized)
     const directRepairLineageValidForFuture =
       !effectivePolicy.directRepairAfterSha ||
       (snapshotVerified &&
@@ -925,13 +941,24 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
       blockingGaps.push(`direct_repair_after_sha_lineage:${directRepairAfterShaLineage}`)
     }
     const readyForFutureDirectRepair = Boolean(
-      (directLanding ||
-        writerApp.capabilities.directLanding ||
-        (writerHeartbeat.liveness === 'live' && writerHeartbeat.heartbeat?.directLanding)) &&
+      policySourcesAligned &&
+        (directLanding ||
+          writerApp.capabilities.directLanding ||
+          (writerHeartbeat.liveness === 'live' && writerHeartbeat.heartbeat?.directLanding)) &&
         effectivePolicy.repairMode === 'direct' &&
         directRepairLineageValidForFuture,
     )
     const nextSteps: string[] = []
+    if (policySourceDrift.fleetParseError) {
+      nextSteps.push(
+        'Fleet policy file for this repository failed JSON or schema validation; fix the fleet configuration before enabling automated coordination.',
+      )
+    }
+    if (policySourceDrift.hasDrift) {
+      nextSteps.push(
+        `Policy source drift detected between per-repo policy file and fleet config on key(s): ${policySourceDrift.driftedKeys.join(', ')}. Fleet config overrides per-repo policy in host/worker/integrate paths while standalone stdio readers without BAKERY_FLEET_FILE see per-repo policy. Align both files or remove duplicated policy keys from fleet config so per-repo policy is the single source of truth.`,
+      )
+    }
     if (!effectivePolicy.trainExecution) {
       nextSteps.push('Keep PR write authority separate from independent non-author approval; opt in with trainExecution: true only after verifying prerequisites.')
     }
@@ -1004,6 +1031,7 @@ export async function coordinate(action: string, args: Args, slot?: string): Pro
         openRepairPulls,
       },
       trainExecutor,
+      policySourceDrift,
       readyForAutoTrain,
       readyForIndependentSubagentAttestation,
       readyForFutureDirectRepair,
