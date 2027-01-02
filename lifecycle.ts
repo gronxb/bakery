@@ -102,7 +102,7 @@ export async function verifiedDelivery(proof: DeliveryProof, get: Get, options?:
     get(root + '/pulls/' + number),
     get(root + '/commits/' + main),
     get(root + '/branches/' + encodeURIComponent(branchName)),
-    checks(get, root, main),
+    checks(get, root, main, { defaultBranch: { repo: targetRepo, branch: branchName } }),
     get(root + '/issues/' + issue + '/timeline?per_page=100'),
   ])
   let unresolvedRequiredChecks = requiredChecks.filter((name) => !(ci.passed ?? []).includes(name))

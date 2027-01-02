@@ -2665,3 +2665,477 @@ test('passing configured policy gate yields train.fast=passed & checksClassifica
   assert.equal(spoofedRestGate.train?.fast, 'unknown')
   assert.equal(spoofedRestGate.train?.scope, 'unknown')
 })
+
+test('default-branch mainChecks, verifyDirect confirmCI, and verifiedDelivery supersede workflow_dispatch failures only when the same workflow push run succeeded on (branch, sha)', async () => {
+  const { checks, mainChecks } = await import('../delivery.ts')
+  const { verifiedDelivery } = await import('../lifecycle.ts')
+  const { acceptDirect, verifyDirect } = await import('../direct.ts')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { candidates } = await import('../candidates.ts')
+
+  const testRepo = 'acme/widget'
+  const root = `repos/${testRepo}`
+  const baseSha = '1000000000000000000000000000000000000000'
+  const sha = '2000000000000000000000000000000000000001'
+  const dispatchRunId = 5001
+  const pushCiRunId = 5002
+  const pushMacRunId = 5003
+  const otherDispatchRunId = 5004
+
+  const makeCheckRun = (
+    id: number,
+    name: string,
+    conclusion: string | null,
+    suiteId: number,
+    runId: number,
+    appSlug = 'github-actions',
+  ) => ({
+    id,
+    name,
+    conclusion,
+    html_url: `https://github.com/${testRepo}/runs/${id}`,
+    details_url: `https://github.com/${testRepo}/actions/runs/${runId}/job/${id}`,
+    app: { slug: appSlug },
+    check_suite: { id: suiteId },
+  })
+
+  const makeRun = (overrides: Record<string, unknown>) => ({
+    id: pushCiRunId,
+    workflow_id: 101,
+    path: '.github/workflows/ci.yml',
+    event: 'push',
+    head_branch: 'main',
+    head_sha: sha,
+    status: 'completed',
+    conclusion: 'success',
+    check_suite_id: 8002,
+    html_url: `https://github.com/${testRepo}/actions/runs/${pushCiRunId}`,
+    ...overrides,
+  })
+
+  const baseDispatchRuns = [
+    makeRun({
+      id: dispatchRunId,
+      workflow_id: 101,
+      path: '.github/workflows/ci.yml',
+      event: 'workflow_dispatch',
+      head_branch: 'feat/precheck',
+      status: 'completed',
+      conclusion: 'failure',
+      check_suite_id: 8001,
+      html_url: `https://github.com/${testRepo}/actions/runs/${dispatchRunId}`,
+    }),
+  ]
+  const greenPushRuns = [
+    makeRun({ id: pushCiRunId, workflow_id: 101, path: '.github/workflows/ci.yml', check_suite_id: 8002 }),
+    makeRun({
+      id: pushMacRunId,
+      workflow_id: 102,
+      path: '.github/workflows/macos.yml',
+      check_suite_id: 8002, // Realistic GitHub behavior: multiple push workflows share one check_suite_id!
+      html_url: `https://github.com/${testRepo}/actions/runs/${pushMacRunId}`,
+    }),
+  ]
+  const baseCheckRuns = [
+    makeCheckRun(901, 'CI gate', 'failure', 8001, dispatchRunId),
+    makeCheckRun(902, 'dispatch-only-check', 'success', 8001, dispatchRunId),
+    makeCheckRun(903, 'CI gate', 'success', 8002, pushCiRunId),
+    makeCheckRun(904, 'unit-tests', 'success', 8002, pushCiRunId),
+    makeCheckRun(905, 'macOS build', 'success', 8002, pushMacRunId),
+  ]
+
+  const issue10 = {
+    number: 10,
+    title: 'Fix issue 10',
+    state: 'closed',
+    state_reason: 'completed',
+    updated_at: 'r1',
+    closed_at: '2026-12-31T20:00:00Z',
+    repository_url: `https://api.github.com/${root}`,
+    html_url: `https://github.com/${testRepo}/issues/10`,
+    labels: [{ name: 'bakery:ready' }],
+    assignees: [],
+    body: '```bakery\n{"paths":["src/a.ts"],"devices":[],"dependsOn":[]}\n```',
+  }
+
+  const makeGet = (cfg: {
+    checkRuns?: any[]
+    statuses?: any[]
+    allRuns?: any[]
+    allRunsTotal?: number
+    pushRuns?: any[]
+  }) => {
+    return async (path: string): Promise<any> => {
+      if (path === `${root}/commits/${sha}/check-runs?filter=latest&per_page=100`) {
+        const list = cfg.checkRuns ?? baseCheckRuns
+        return { total_count: list.length, check_runs: list }
+      }
+      if (path === `${root}/commits/${sha}/status?per_page=100`) {
+        const list = cfg.statuses ?? []
+        return { total_count: list.length, statuses: list }
+      }
+      if (path === `${root}/actions/runs?head_sha=${sha}&per_page=100`) {
+        const list = cfg.allRuns ?? [...baseDispatchRuns, ...greenPushRuns]
+        return { total_count: cfg.allRunsTotal ?? list.length, workflow_runs: list }
+      }
+      if (path === `${root}/actions/runs?event=push&branch=main&head_sha=${sha}&per_page=100`) {
+        const list = cfg.pushRuns ?? greenPushRuns
+        return { total_count: list.length, workflow_runs: list }
+      }
+      if (path === `${root}/actions/runs/${pushCiRunId}/jobs?per_page=1` || path === `${root}/actions/runs/${pushMacRunId}/jobs?per_page=1`) {
+        return { total_count: 2, jobs: [{ id: 1 }] }
+      }
+      if (path === `${root}/branches/main`) return { commit: { sha } }
+      if (path === `${root}/commits/${sha}`) return { sha, parents: [{ sha: baseSha }], commit: { message: 'fix: sample' } }
+      if (path.startsWith(`${root}/compare/`)) return { status: 'identical' }
+      if (path === `${root}/pulls/42`) {
+        return {
+          number: 42,
+          state: 'closed',
+          merged: true,
+          merge_commit_sha: sha,
+          head: { sha },
+          base: { ref: 'main', sha: baseSha },
+        }
+      }
+      if (path === `${root}/issues/10/timeline?per_page=100`) return []
+      if (path === `${root}/issues/10`) return issue10
+      throw Error(`unexpected REST path: ${path}`)
+    }
+  }
+
+  // 1. Happy path: workflow_dispatch CI gate failure on `sha` is superseded by succeeding push run of same workflow on (main, sha).
+  const happyGet = makeGet({})
+  const mainOk = await mainChecks(happyGet, root, sha, testRepo, 'main', {
+    requiredMainWorkflows: ['.github/workflows/ci.yml', '.github/workflows/macos.yml'],
+    requiredMainChecks: ['CI gate', 'macOS build'],
+  })
+  assert.equal(mainOk.state, 'passed')
+  assert.deepEqual(mainOk.problems, [])
+  assert.equal(mainOk.supersededProblems?.length, 1)
+  assert.equal(mainOk.supersededProblems?.[0].id, 901)
+  assert.equal(mainOk.supersededProblems?.[0].supersededById, 904)
+  // Superseded workflow_dispatch passing jobs must ALSO be excluded from `passed` so they cannot satisfy requiredMainChecks!
+  assert.ok(!(mainOk.passed ?? []).includes('dispatch-only-check'))
+  const missingDispatchOnly = await mainChecks(happyGet, root, sha, testRepo, 'main', {
+    requiredMainWorkflows: ['.github/workflows/ci.yml'],
+    requiredMainChecks: ['dispatch-only-check'],
+  })
+  assert.equal(missingDispatchOnly.state, 'unknown')
+  assert.deepEqual(missingDispatchOnly.missingRequiredChecks, ['dispatch-only-check'])
+
+  // 2. End-to-end verifiedDelivery() & verifyDirect() (confirmCI) both accept `sha` when push succeeded!
+  await verifiedDelivery(
+    { repo: testRepo, main: sha, head: sha, number: 42, issue: 10, base: baseSha, revision: 'r1' },
+    happyGet,
+    { repo: testRepo, branch: 'main', requiredMainChecks: ['CI gate', 'macOS build'] },
+  )
+
+  const db = new DatabaseSync(':memory:')
+  try {
+    const q = candidates(db, testRepo, { gates: ['review', 'linux', 'macos', 'windows'] })
+    const scope = { paths: ['src/a.ts'], devices: [], dependsOn: [] }
+    const claim = { number: 10, owner: 'mini-1@u1', scope, assignment: null, parentUrl: null }
+    db.prepare('INSERT INTO candidates VALUES(?,?,?)').run(
+      testRepo,
+      'cand-10',
+      JSON.stringify({ id: 'cand-10', claim, state: 'complete', landedSha: sha, landedAt: 1 }),
+    )
+    db.prepare('INSERT INTO candidate_batches VALUES(?,?,?)').run(
+      testRepo,
+      'batch-10',
+      JSON.stringify({
+        id: 'batch-10',
+        candidateIds: ['cand-10'],
+        issues: [10],
+        authors: ['mini-1@u1'],
+        commits: { 'cand-10': sha },
+        state: 'landed',
+        head: sha,
+        landedAt: 1,
+      }),
+    )
+    for (const [slot, gate] of [
+      ['win-1@u2', 'review'],
+      ['lin-1@u3', 'linux'],
+      ['air-1@u4', 'macos'],
+      ['win-2@u5', 'windows'],
+    ] as const) {
+      db.prepare('INSERT INTO candidate_checks(repo,request,payload) VALUES(?,?,?)').run(
+        testRepo,
+        gate,
+        JSON.stringify({ id: 'batch-10', head: sha, gate, agent: slot, outcome: 'pass', count: 1, evidence: 'checked' }),
+      )
+    }
+    const { createHash } = await import('node:crypto')
+    const issueDigest = createHash('sha256')
+      .update(
+        JSON.stringify([
+          'Fix issue 10',
+          '```bakery\n{"paths":["src/a.ts"],"devices":[],"dependsOn":[]}\n```',
+          '2026-12-31T20:00:00Z',
+        ]),
+      )
+      .digest('hex')
+    const addedLabels: string[] = []
+    await acceptDirect(
+      q,
+      { number: 10, landed: sha, head: sha, count: 1, issueDigest, evidence: 'verified on main' },
+      'win-1@u2',
+      happyGet,
+    )
+    // While the default-branch push run of the same workflow is still in_progress, verifyDirect MUST reject
+    // as pending WITHOUT recording an append-only originalShaFailure in postMergeAudit!
+    const inProgressGet = makeGet({
+      allRuns: [
+        ...baseDispatchRuns,
+        makeRun({ id: pushCiRunId, status: 'in_progress', conclusion: null }),
+        greenPushRuns[1],
+      ],
+      pushRuns: [
+        makeRun({ id: pushCiRunId, status: 'in_progress', conclusion: null }),
+        greenPushRuns[1],
+      ],
+      checkRuns: [
+        makeCheckRun(901, 'CI gate', 'failure', 8001, dispatchRunId),
+        makeCheckRun(902, 'dispatch-only-check', 'success', 8001, dispatchRunId),
+        makeCheckRun(903, 'CI gate', null, 8002, pushCiRunId),
+        makeCheckRun(905, 'macOS build', 'success', 8002, pushMacRunId),
+      ],
+    })
+    await assert.rejects(
+      verifyDirect(
+        q,
+        { number: 10, landed: sha, head: sha },
+        {
+          get: inProgressGet,
+          guard: async () => {},
+          add: async (_n, name) => {
+            addedLabels.push(name)
+            issue10.labels.push({ name })
+          },
+          remove: async (_n, name) => {
+            issue10.labels = issue10.labels.filter((l) => l.name !== name)
+          },
+        },
+        {
+          repo: testRepo,
+          branch: 'main',
+          requiredMainWorkflows: ['.github/workflows/ci.yml', '.github/workflows/macos.yml'],
+          requiredMainChecks: ['CI gate', 'macOS build'],
+        },
+      ),
+    )
+    const candAfterInProgress = q.list().find((c) => c.id === 'cand-10')
+    assert.equal(
+      candAfterInProgress?.postMergeAudit?.originalState,
+      undefined,
+      'in-progress push CI must never poison append-only postMergeAudit with a false failure',
+    )
+
+    // Once push CI completes green, verifyDirect succeeds cleanly on the exact same candidate!
+    const directRes = await verifyDirect(
+      q,
+      { number: 10, landed: sha, head: sha },
+      {
+        get: happyGet,
+        guard: async () => {},
+        add: async (_n, name) => {
+          addedLabels.push(name)
+          issue10.labels.push({ name })
+        },
+        remove: async (_n, name) => {
+          issue10.labels = issue10.labels.filter((l) => l.name !== name)
+        },
+      },
+      {
+        repo: testRepo,
+        branch: 'main',
+        requiredMainWorkflows: ['.github/workflows/ci.yml', '.github/workflows/macos.yml'],
+        requiredMainChecks: ['CI gate', 'macOS build'],
+      },
+    )
+    assert.equal(directRes.head, sha)
+    assert.ok(addedLabels.includes('bakery:verified'))
+  } finally {
+    db.close()
+  }
+
+  // 3. PR head checks() WITHOUT defaultBranch option MUST NEVER suppress workflow_dispatch failures!
+  const prHeadRes = await checks(happyGet, root, sha)
+  assert.equal(prHeadRes.state, 'failed')
+  assert.ok(prHeadRes.problems.some((p) => p.id === 901))
+
+  // 3b. All-green workflow_dispatch (zero failures!) with `dispatch-only-check: success` alongside a passing
+  //     push run that did NOT run `dispatch-only-check` must STILL strip `dispatch-only-check` from `passed`!
+  const allGreenDispatchGet = makeGet({
+    allRuns: [
+      makeRun({
+        id: dispatchRunId,
+        workflow_id: 101,
+        path: '.github/workflows/ci.yml',
+        event: 'workflow_dispatch',
+        head_branch: 'feat/precheck',
+        status: 'completed',
+        conclusion: 'success',
+        check_suite_id: 8001,
+      }),
+      ...greenPushRuns,
+    ],
+    checkRuns: [
+      makeCheckRun(901, 'CI gate', 'success', 8001, dispatchRunId),
+      makeCheckRun(902, 'dispatch-only-check', 'success', 8001, dispatchRunId),
+      makeCheckRun(903, 'CI gate', 'success', 8002, pushCiRunId),
+      makeCheckRun(904, 'unit-tests', 'success', 8002, pushCiRunId),
+      makeCheckRun(905, 'macOS build', 'success', 8002, pushMacRunId),
+    ],
+  })
+  const allGreenMissing = await mainChecks(allGreenDispatchGet, root, sha, testRepo, 'main', {
+    requiredMainWorkflows: ['.github/workflows/ci.yml'],
+    requiredMainChecks: ['dispatch-only-check'],
+  })
+  assert.equal(allGreenMissing.state, 'unknown')
+  assert.deepEqual(allGreenMissing.missingRequiredChecks, ['dispatch-only-check'])
+
+  // 3c. In-progress push run on (main, sha) with zero terminal push failures -> state='pending' (never false 'failed' or 'passed')!
+  const pendingPushRes = await mainChecks(
+    makeGet({
+      allRuns: [
+        ...baseDispatchRuns,
+        makeRun({ id: pushCiRunId, status: 'in_progress', conclusion: null }),
+      ],
+      pushRuns: [makeRun({ id: pushCiRunId, status: 'in_progress', conclusion: null })],
+      checkRuns: [
+        makeCheckRun(901, 'CI gate', 'failure', 8001, dispatchRunId),
+        makeCheckRun(902, 'dispatch-only-check', 'success', 8001, dispatchRunId),
+      ],
+    }),
+    root,
+    sha,
+    testRepo,
+    'main',
+    { requiredMainWorkflows: ['.github/workflows/ci.yml'] },
+  )
+  assert.equal(pendingPushRes.state, 'pending', 'in-progress push run demotes same-workflow dispatch failure to pending')
+  assert.ok(!(pendingPushRes.passed ?? []).includes('dispatch-only-check'))
+
+  // 3d. In-progress push run that ALREADY has a real failing job in its own run MUST stay state='failed'!
+  const failingInProgressPushRes = await mainChecks(
+    makeGet({
+      allRuns: [
+        ...baseDispatchRuns,
+        makeRun({ id: pushCiRunId, status: 'in_progress', conclusion: null }),
+      ],
+      pushRuns: [makeRun({ id: pushCiRunId, status: 'in_progress', conclusion: null })],
+      checkRuns: [
+        makeCheckRun(901, 'CI gate', 'failure', 8001, dispatchRunId),
+        makeCheckRun(904, 'unit-tests', 'failure', 8002, pushCiRunId),
+      ],
+    }),
+    root,
+    sha,
+    testRepo,
+    'main',
+    { requiredMainWorkflows: ['.github/workflows/ci.yml'] },
+  )
+  assert.equal(failingInProgressPushRes.state, 'failed')
+
+  // 4. Negative controls — every one must FAIL CLOSED (keep workflow_dispatch failure in problems):
+  const failCases: { label: string; cfg: Parameters<typeof makeGet>[0] }[] = [
+    {
+      label: 'no push run yet',
+      cfg: { allRuns: baseDispatchRuns, pushRuns: [], checkRuns: baseCheckRuns.slice(0, 2) },
+    },
+    {
+      label: 'push run failed',
+      cfg: {
+        allRuns: [
+          ...baseDispatchRuns,
+          makeRun({ id: pushCiRunId, status: 'completed', conclusion: 'failure' }),
+        ],
+        pushRuns: [makeRun({ id: pushCiRunId, status: 'completed', conclusion: 'failure' })],
+      },
+    },
+    {
+      label: 'older push succeeded, newer push failed',
+      cfg: {
+        allRuns: [
+          ...baseDispatchRuns,
+          makeRun({ id: pushCiRunId, status: 'completed', conclusion: 'success' }),
+          makeRun({ id: pushCiRunId + 10, status: 'completed', conclusion: 'failure', check_suite_id: 8009 }),
+        ],
+        pushRuns: [
+          makeRun({ id: pushCiRunId, status: 'completed', conclusion: 'success' }),
+          makeRun({ id: pushCiRunId + 10, status: 'completed', conclusion: 'failure', check_suite_id: 8009 }),
+        ],
+      },
+    },
+    {
+      label: 'different workflow failed in workflow_dispatch',
+      cfg: {
+        allRuns: [
+          ...baseDispatchRuns,
+          makeRun({
+            id: otherDispatchRunId,
+            workflow_id: 202,
+            path: '.github/workflows/e2e.yml',
+            event: 'workflow_dispatch',
+            head_branch: 'feat/precheck',
+            status: 'completed',
+            conclusion: 'failure',
+            check_suite_id: 8004,
+          }),
+          ...greenPushRuns,
+        ],
+        checkRuns: [
+          ...baseCheckRuns,
+          makeCheckRun(906, 'e2e-suite', 'failure', 8004, otherDispatchRunId),
+        ],
+      },
+    },
+    {
+      label: 'push run succeeded on a different branch (not main)',
+      cfg: {
+        allRuns: [
+          ...baseDispatchRuns,
+          makeRun({ id: pushCiRunId, head_branch: 'release/v1', status: 'completed', conclusion: 'success' }),
+        ],
+        pushRuns: [],
+      },
+    },
+    {
+      label: '0-job empty push run (no passing check runs in push suite)',
+      cfg: {
+        checkRuns: [makeCheckRun(901, 'CI gate', 'failure', 8001, dispatchRunId)],
+      },
+    },
+    {
+      label: 'third-party app failure on sha',
+      cfg: {
+        checkRuns: [
+          ...baseCheckRuns,
+          makeCheckRun(907, 'third-party-gate', 'failure', 8001, dispatchRunId, 'external-ci'),
+        ],
+      },
+    },
+    {
+      label: 'StatusContext failure on sha',
+      cfg: {
+        statuses: [{ context: 'external/status', state: 'failure', target_url: '', id: 77 }],
+      },
+    },
+    {
+      label: 'truncated actions/runs list (total_count > length)',
+      cfg: {
+        allRunsTotal: 150,
+      },
+    },
+  ]
+
+  for (const fc of failCases) {
+    const res = await mainChecks(makeGet(fc.cfg), root, sha, testRepo, 'main', {
+      requiredMainWorkflows: ['.github/workflows/ci.yml'],
+    })
+    assert.equal(res.state, 'failed', `expected fail-closed state=failed for: ${fc.label}`)
+  }
+})

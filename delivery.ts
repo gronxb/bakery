@@ -43,7 +43,10 @@ type WorkflowRunAttribution = {
   path?: string
   name?: string
   event?: string
+  head_branch?: string
   head_sha?: string
+  status?: string
+  conclusion?: string | null
 }
 
 // Fail-closed deduplication of superseded REST check runs on the exact same commit SHA
@@ -169,6 +172,226 @@ function attachWorkflowKeys(
     return key ? { ...item, workflowKey: key } : item
   })
 }
+
+function normalizeWorkflowRunPath(raw?: string | null): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim().replace(/^\.\//, '')
+  return trimmed || undefined
+}
+
+function canonicalWorkflowId(run: WorkflowRunAttribution): string | undefined {
+  if (typeof run.workflow_id === 'number' && Number.isSafeInteger(run.workflow_id) && run.workflow_id > 0) {
+    return 'wf:' + run.workflow_id
+  }
+  const path = normalizeWorkflowRunPath(run.path)
+  return path ? 'path:' + path.toLowerCase() : undefined
+}
+
+function sameWorkflowAttribution(a: WorkflowRunAttribution, b: WorkflowRunAttribution): boolean {
+  const hasIdA = typeof a.workflow_id === 'number' && Number.isSafeInteger(a.workflow_id) && a.workflow_id > 0
+  const hasIdB = typeof b.workflow_id === 'number' && Number.isSafeInteger(b.workflow_id) && b.workflow_id > 0
+  const pathA = normalizeWorkflowRunPath(a.path)?.toLowerCase()
+  const pathB = normalizeWorkflowRunPath(b.path)?.toLowerCase()
+  if (hasIdA && hasIdB) {
+    if (a.workflow_id !== b.workflow_id) return false
+    if (pathA && pathB && pathA !== pathB) return false
+    return true
+  }
+  return Boolean(pathA && pathB && pathA === pathB)
+}
+
+function extractRepoPinnedRunId(item: CheckItem, repoLc: string): { matched: boolean; runId?: number; foreign?: boolean } {
+  for (const candidate of [item.url, item.detailsUrl]) {
+    if (!candidate) continue
+    const m = candidate.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/actions\/runs\/([1-9][0-9]*)(?:\/|$|\?)/i)
+    if (!m) continue
+    if (m[1].toLowerCase() !== repoLc) return { matched: false, foreign: true }
+    return { matched: true, runId: Number(m[2]) }
+  }
+  return { matched: false }
+}
+
+function matchWorkflowRunForCheckItem(
+  item: CheckItem,
+  repoLc: string,
+  shaRuns: readonly WorkflowRunAttribution[],
+): WorkflowRunAttribution | null {
+  if (item.kind !== 'check_run' || item.app?.toLowerCase() !== 'github-actions') return null
+  const urlAttr = extractRepoPinnedRunId(item, repoLc)
+  if (urlAttr.foreign) return null
+  if (urlAttr.matched && typeof urlAttr.runId === 'number') {
+    const byId = shaRuns.find((r) => typeof r.id === 'number' && r.id === urlAttr.runId)
+    if (!byId) return null
+    if (
+      typeof item.checkSuiteId === 'number' &&
+      item.checkSuiteId > 0 &&
+      typeof byId.check_suite_id === 'number' &&
+      byId.check_suite_id > 0 &&
+      byId.check_suite_id !== item.checkSuiteId
+    ) {
+      return null
+    }
+    return byId
+  }
+  if (typeof item.checkSuiteId !== 'number' || !Number.isSafeInteger(item.checkSuiteId) || item.checkSuiteId <= 0) {
+    return null
+  }
+  const suiteMatches = shaRuns.filter((r) => r.check_suite_id === item.checkSuiteId)
+  if (!suiteMatches.length) return null
+  const distinctKeys = new Set(
+    suiteMatches.map((r) => `${String(r.event ?? '')}::${canonicalWorkflowId(r) ?? ''}`),
+  )
+  const distinctIds = new Set(suiteMatches.map((r) => r.id))
+  if (distinctKeys.size !== 1 || distinctIds.size !== 1 || !canonicalWorkflowId(suiteMatches[0])) {
+    return null
+  }
+  return suiteMatches[0]
+}
+
+// Fail-closed default-branch supersession:
+// When evaluating the default branch on commit `sha`:
+// 1. If the LATEST `push` run of the exact same workflow W on `(branch, sha)` has a valid positive
+//    numeric `id`, has completed with `conclusion === 'success'`, has at least one passing check run
+//    in its own run, and has zero problems in its own run, then GitHub Actions check runs provably
+//    attributed to a `workflow_dispatch` run of W are excluded from default-branch `active` items
+//    (and any non-passing ones are recorded in `supersededProblems`).
+// 2. If the LATEST `push` run of W on `(branch, sha)` has a valid positive numeric `id`, is actively
+//    in flight (`status !== 'completed'` and `conclusion == null`), and has zero terminal non-pending
+//    problems in its own run, then `workflow_dispatch` passing/skipped/neutral check runs of W are
+//    excluded (never satisfying `requiredMainChecks`) and `workflow_dispatch` problem check runs of W
+//    are demoted to `result: 'pending'` (staying fail-closed `pending`, never falsely `passed` and
+//    never falsely `failed` / poisoning append-only post-merge failure audits while push CI runs).
+// Missing/failed/cancelled push runs, different workflows, third-party apps, StatusContexts,
+// ambiguous check_suite_id attributions, or truncated run lists always fail closed.
+export function dedupeDefaultBranchWorkflowDispatchRuns(
+  items: readonly CheckItem[],
+  input: {
+    repo: string
+    branch: string
+    sha: string
+    workflowRuns: readonly WorkflowRunAttribution[]
+  },
+): { active: CheckItem[]; supersededProblems: SupersededCheckProblem[] } {
+  const repoLc = input.repo.trim().toLowerCase()
+  const shaLc = input.sha.trim().toLowerCase()
+  const shaRuns = input.workflowRuns.filter(
+    (r) => typeof r.head_sha === 'string' && r.head_sha.toLowerCase() === shaLc,
+  )
+  if (!shaRuns.length) return { active: [...items], supersededProblems: [] }
+
+  // Map every GitHub Actions check_run to its unambiguously attributed workflow run on `sha`.
+  const itemRun = new Map<CheckItem, WorkflowRunAttribution>()
+  for (const item of items) {
+    const matched = matchWorkflowRunForCheckItem(item, repoLc, shaRuns)
+    if (matched) itemRun.set(item, matched)
+  }
+
+  // Group `push` runs on exact `(branch, sha)` by canonical workflow identity and pick the latest per workflow.
+  const allBranchPushRuns = shaRuns.filter((r) => r.event === 'push' && r.head_branch === input.branch)
+  const pushRunsByWorkflow = new Map<string, WorkflowRunAttribution[]>()
+  for (const r of allBranchPushRuns) {
+    const wfKey = canonicalWorkflowId(r)
+    if (!wfKey) continue
+    const list = pushRunsByWorkflow.get(wfKey)
+    if (list) list.push(r)
+    else pushRunsByWorkflow.set(wfKey, [r])
+  }
+
+  const winningPushRuns: { run: WorkflowRunAttribution; supersededById: number }[] = []
+  const inFlightPushRuns: WorkflowRunAttribution[] = []
+  for (const group of pushRunsByWorkflow.values()) {
+    group.sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
+    const latest = group[0]
+    if (!latest || typeof latest.id !== 'number' || !Number.isSafeInteger(latest.id) || latest.id <= 0) {
+      continue
+    }
+    // Guard against partial payloads where a newer push run matched by `path` bucketed under a different key.
+    if (
+      allBranchPushRuns.some(
+        (r) =>
+          r !== latest &&
+          sameWorkflowAttribution(r, latest) &&
+          typeof r.id === 'number' &&
+          r.id > latest.id!,
+      )
+    ) {
+      continue
+    }
+    const latestItems = items.filter((item) => {
+      const attributed = itemRun.get(item)
+      return Boolean(
+        attributed &&
+          typeof attributed.id === 'number' &&
+          attributed.id === latest.id &&
+          sameWorkflowAttribution(attributed, latest),
+      )
+    })
+    if (latest.status === 'completed' && latest.conclusion === 'success') {
+      const passingLatest = latestItems.filter((c) => c.result === 'success')
+      const problemLatest = latestItems.some((c) => !['success', 'skipped', 'neutral'].includes(c.result))
+      if (!passingLatest.length || problemLatest) continue
+      winningPushRuns.push({
+        run: latest,
+        supersededById: Math.max(...passingLatest.map((c) => c.id)),
+      })
+    } else if (latest.status !== 'completed' && latest.conclusion == null) {
+      const hasTerminalProblem = latestItems.some(
+        (c) => !['success', 'skipped', 'neutral', 'pending'].includes(c.result),
+      )
+      if (!hasTerminalProblem) {
+        inFlightPushRuns.push(latest)
+      }
+    }
+  }
+
+  if (!winningPushRuns.length && !inFlightPushRuns.length) {
+    return { active: [...items], supersededProblems: [] }
+  }
+
+  const active: CheckItem[] = []
+  const supersededProblems: SupersededCheckProblem[] = []
+  for (const item of items) {
+    const run = itemRun.get(item)
+    if (run && run.event === 'workflow_dispatch') {
+      const winner = winningPushRuns.find((w) => sameWorkflowAttribution(run, w.run))
+      if (winner) {
+        if (!['success', 'skipped', 'neutral'].includes(item.result)) {
+          supersededProblems.push({ ...item, supersededById: winner.supersededById })
+        }
+        continue
+      }
+      const inFlight = inFlightPushRuns.find((p) => sameWorkflowAttribution(run, p))
+      if (inFlight) {
+        if (!['success', 'skipped', 'neutral'].includes(item.result)) {
+          active.push({ ...item, result: 'pending' })
+        }
+        continue
+      }
+    }
+    active.push(item)
+  }
+  return { active, supersededProblems }
+}
+
+function hasDefaultBranchDispatchCandidate(items: readonly CheckItem[]): boolean {
+  const suites = new Set<number>()
+  const runIds = new Set<string>()
+  for (const item of items) {
+    if (item.kind !== 'check_run' || item.app?.toLowerCase() !== 'github-actions') continue
+    if (!['success', 'skipped', 'neutral'].includes(item.result)) return true
+    if (typeof item.checkSuiteId === 'number' && Number.isSafeInteger(item.checkSuiteId) && item.checkSuiteId > 0) {
+      suites.add(item.checkSuiteId)
+      if (suites.size >= 2) return true
+    } else {
+      const m = (item.url || item.detailsUrl || '').match(/\/actions\/runs\/([1-9][0-9]*)(?:\/|$|\?)/i)
+      if (m) {
+        runIds.add(m[1])
+        if (runIds.size >= 2) return true
+      }
+    }
+  }
+  return false
+}
 type Pull = {
   number: number
   title: string
@@ -188,7 +411,11 @@ export async function checks(
   get: Get,
   root: string,
   sha: string,
-  options?: { policyCheckName?: string; workflowRuns?: readonly WorkflowRunAttribution[] | null },
+  options?: {
+    policyCheckName?: string
+    workflowRuns?: readonly WorkflowRunAttribution[] | null
+    defaultBranch?: { repo: string; branch: string }
+  },
 ) {
   const path = root + '/commits/' + sha
   const [runs, statuses] = await Promise.all([
@@ -209,24 +436,40 @@ export async function checks(
     rawItems.push({ kind: 'status', name: s.context, result: s.state, url: s.target_url, id: s.id })
   const incomplete =
     runs.total_count > runs.check_runs.length || statuses.total_count > statuses.statuses.length
-  if (hasSupersededRestCandidate(rawItems, options?.policyCheckName)) {
-    let wfRuns: readonly WorkflowRunAttribution[] | null =
-      options?.workflowRuns !== undefined ? options.workflowRuns : null
-    if (options?.workflowRuns === undefined) {
-      try {
-        const res = await get(root + '/actions/runs?head_sha=' + encodeURIComponent(sha) + '&per_page=100')
-        const list = Array.isArray(res?.workflow_runs) ? (res.workflow_runs as WorkflowRunAttribution[]) : null
-        const total = typeof res?.total_count === 'number' ? res.total_count : list?.length ?? 0
-        wfRuns = list && list.length < 100 && total <= list.length ? list : null
-      } catch {
-        wfRuns = null
-      }
-    }
-    if (wfRuns) {
-      rawItems = attachWorkflowKeys(rawItems, sha, wfRuns)
+  const needsRestDedupe = hasSupersededRestCandidate(rawItems, options?.policyCheckName)
+  const needsDefaultBranchDispatch = Boolean(
+    options?.defaultBranch && hasDefaultBranchDispatchCandidate(rawItems),
+  )
+  let wfRuns: readonly WorkflowRunAttribution[] | null =
+    options?.workflowRuns !== undefined ? options.workflowRuns : null
+  if ((needsRestDedupe || needsDefaultBranchDispatch) && options?.workflowRuns === undefined) {
+    try {
+      const res = await get(root + '/actions/runs?head_sha=' + encodeURIComponent(sha) + '&per_page=100')
+      const list = Array.isArray(res?.workflow_runs) ? (res.workflow_runs as WorkflowRunAttribution[]) : null
+      const total = typeof res?.total_count === 'number' ? res.total_count : list?.length ?? 0
+      wfRuns = list && list.length < 100 && total <= list.length ? list : null
+    } catch {
+      wfRuns = null
     }
   }
-  const { active: items, supersededProblems } = dedupeSupersededRestCheckRuns(rawItems, options?.policyCheckName)
+  if (needsRestDedupe && wfRuns) {
+    rawItems = attachWorkflowKeys(rawItems, sha, wfRuns)
+  }
+  const restDeduped = dedupeSupersededRestCheckRuns(rawItems, options?.policyCheckName)
+  let items = restDeduped.active
+  let supersededProblems = restDeduped.supersededProblems
+  if (options?.defaultBranch && wfRuns) {
+    const dispatchDeduped = dedupeDefaultBranchWorkflowDispatchRuns(items, {
+      repo: options.defaultBranch.repo,
+      branch: options.defaultBranch.branch,
+      sha,
+      workflowRuns: wfRuns,
+    })
+    items = dispatchDeduped.active
+    if (dispatchDeduped.supersededProblems.length) {
+      supersededProblems = [...supersededProblems, ...dispatchDeduped.supersededProblems]
+    }
+  }
   const problems = items.filter((c) => !['success', 'skipped', 'neutral'].includes(c.result))
   const state =
     incomplete || !items.length
@@ -432,12 +675,17 @@ export async function mainChecks(
     inspectPushRuns?: boolean
   },
 ): Promise<MainChecksResult> {
-  const base = await checks(get, root, sha)
   const policy = repoPolicy(repo)
   const requiredWorkflows = options?.requiredMainWorkflows ?? policy.requiredMainWorkflows ?? []
   const requiredChecks = options?.requiredMainChecks ?? policy.requiredMainChecks ?? []
   const serialWorkflows = options?.serialMainWorkflows ?? policy.serialMainWorkflows ?? []
   const expectedBranch = policy.branch ?? branch
+  const base = await checks(
+    get,
+    root,
+    sha,
+    branch === expectedBranch ? { defaultBranch: { repo, branch } } : undefined,
+  )
   const shouldInspectRuns = Boolean(
     requiredWorkflows.length ||
       requiredChecks.length ||

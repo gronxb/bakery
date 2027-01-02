@@ -443,7 +443,7 @@ export async function verifyDirect(
   }
   async function confirmCI() {
     const [ci, runs] = await Promise.all([
-      checks(io.get, root, head),
+      checks(io.get, root, head, { defaultBranch: { repo: targetRepo, branch: branchName } }),
       io.get(
         root +
           '/actions/runs?event=push&branch=' +
